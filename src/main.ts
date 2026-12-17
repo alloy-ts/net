@@ -29,11 +29,18 @@ export type BlobPropertyBag = net.BlobPropertyBag;
 export type DeleteOptions = net.DeleteOptions;
 export type HeaderPair = net.HeaderPair;
 
-export { Request, Headers, fetch } from "./request.ts";
-export type { RequestOpts, RequestInit } from "./request.ts";
-export { Response } from "./response.ts";
-export type { ResponseInit } from "./response.ts";
-export { File, Blob } from "./fs/file.ts";
+// Web facades are defined in Rust (src/web.rs) as subclasses of the global
+// built-ins; this file only re-exports them and names their types.
+const web = net.web();
+export const { Request, Response, File, Blob, Headers, fetch } = web;
+export type Request = InstanceType<typeof web.Request>;
+export type Response = InstanceType<typeof web.Response>;
+export type File = InstanceType<typeof web.File>;
+export type Blob = InstanceType<typeof web.Blob>;
+export type Headers = InstanceType<typeof web.Headers>;
+export type RequestInit = globalThis.RequestInit;
+export type RequestOpts = globalThis.RequestInit & { type?: string };
+export type ResponseInit = globalThis.ResponseInit;
 // Node adapters preserve EventEmitter, stream, callback, and error semantics.
 // `net` is this package's namespace, so Node's is `nodeNet`.
 export * as nodeNet from "node:net";

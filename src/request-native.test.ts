@@ -1,7 +1,7 @@
 /**
  * MDN Request conformance for the *native* NAPI class.
  *
- * The public `Request` in request.ts is a Web facade, so these assertions pin
+ * The public `Request` from web.rs is a Web facade, so these assertions pin
  * the internal buffered transport object instead:
  * https://developer.mozilla.org/en-US/docs/Web/API/Request
  */

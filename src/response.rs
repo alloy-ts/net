@@ -1,6 +1,6 @@
 //! Web Fetch API compatible `Response` implementation.
 //!
-//! Native buffered response objects. The public Web-compatible facade is `response.ts`.
+//! Native buffered response objects. The public Web-compatible facade is defined in `web.rs`.
 //! See <https://developer.mozilla.org/en-US/docs/Web/API/Response> and
 //! <https://fetch.spec.whatwg.org/#response-class>.
 //!
@@ -12,7 +12,7 @@
 //! |--------|--------|
 //! | `body: ReadableStream<Buffer> \| null` | ✅ getter; `null` when there is no body |
 //! | `bodyUsed: boolean` | ✅ true only once a body consumer has run |
-//! | `headers: Record<string,string>` | ⚠️ plain record (keys lower-cased); the TS facade wraps it in a `Headers` object |
+//! | `headers: Record<string,string>` | ⚠️ plain record (keys lower-cased); the `web.rs` facade wraps it in a `Headers` object |
 //! | `ok: boolean` | ✅ `200 <= status < 300` |
 //! | `redirected: boolean` | ✅ |
 //! | `status: number` | ✅ |
@@ -28,10 +28,10 @@
 //! ## Known limitations (native binding level)
 //!
 //! * `headers` is returned as a plain `Record` rather than a `Headers` instance;
-//!   callers that need a `Headers` object use the `response.ts` facade instead.
+//!   callers that need a `Headers` object use the `web.rs` facade instead.
 //! * The constructor accepts `string | Buffer` bodies only (not `Blob`,
 //!   `FormData`, `URLSearchParams`, or `ReadableStream`); those are handled by the
-//!   JS facade. `ResponseInit.headers` accepts a record only.
+//!   facade in `web.rs`. `ResponseInit.headers` accepts a record only.
 //! * `body` yields a fresh `ReadableStream` per access (so `response.body ===
 //!   response.body` is `false`); the shared `bodyUsed` flag still reflects
 //!   consumption across every accessor, so `clone()` throws after any read.

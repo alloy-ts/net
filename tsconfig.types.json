@@ -6,10 +6,7 @@
   },
   "include": [
     "src/server-types.test.ts",
-    "src/main.ts",
-    "src/request.ts",
-    "src/response.ts",
-    "src/fs/file.ts"
+    "src/main.ts"
   ],
   "exclude": ["examples", "node_modules"]
 }
