@@ -533,8 +533,7 @@ impl Server {
             {
                 router_kind = kind;
             }
-            if strict
-                && let Ok(value) = options.get_named_property::<Unknown>("getPath")
+            if let Ok(value) = options.get_named_property::<Unknown>("getPath")
                 && is_defined(&value)
             {
                 get_path = Some(store_fn(&env, value)?);
@@ -948,6 +947,20 @@ impl Server {
                         if let Ok(value) = ctx.first_arg::<Unknown>()
                             && let Ok(bytes) = copy_bytes(ctx.env, value)
                         {
+                            if bytes.len() as u64 > MAX_BODY_BYTES {
+                                if let Some(reference) = execution.lock_recover().take() {
+                                    let _ = reference.unref(ctx.env);
+                                }
+                                return web_response(
+                                    ctx.env,
+                                    413,
+                                    vec![(
+                                        "content-type".to_owned(),
+                                        "text/plain; charset=UTF-8".to_owned(),
+                                    )],
+                                    b"Payload Too Large".to_vec(),
+                                );
+                            }
                             prepared.body = bytes;
                         }
                         let execution = execution.lock_recover().take();
@@ -1013,9 +1026,16 @@ impl Server {
         {
             return env.spawn_future(async { Err(Error::from_reason("server already started")) });
         }
-        install_timer(env, &self.view.inner)?;
         let inner = self.view.inner.clone();
-        env.spawn_future(async move { axum_start(inner, Router::new()).await })
+        let timer_inner = inner.clone();
+        env.spawn_future_with_callback(
+            async move { axum_start(inner, Router::new()).await },
+            move |env, port| {
+                clear_timer(env, &timer_inner);
+                install_timer(env, &timer_inner)?;
+                Ok(port)
+            },
+        )
     }
 
     #[napi]
@@ -1329,8 +1349,14 @@ fn make_next(
             let Some((net_ctx, net_next)) = slot.lock_recover().take() else {
                 return Err(Error::from_reason("next() called multiple times"));
             };
+            let state = net_ctx.env.state.clone();
             let promise = ctx.env.spawn_future(async move {
-                net_next.run(net_ctx).await;
+                let response = net_next.run(net_ctx).await;
+                let mut state = state.lock_recover();
+                state.finalized = true;
+                state.res_status = response.status;
+                state.res_headers = response.headers;
+                state.res_body = response.body;
                 Ok(())
             })?;
             Ok(own(promise.to_unknown()))
@@ -1369,8 +1395,7 @@ fn build_context(env: &Env, ctx: &NetContext<JsEnv>) -> Result<Object<'static>> 
     object.set_named_property("req", req_object)?;
     object.set_named_property("env", json_to_js(env, &ctx.env.env_value)?)?;
     let execution = state
-        .lock()
-        .unwrap()
+        .lock_recover()
         .execution
         .as_ref()
         .and_then(|reference| reference.get(env).ok());
@@ -1459,8 +1484,7 @@ fn attach_context_methods(env: &Env, object: &mut Object, ctx: &NetContext<JsEnv
         env.create_function_from_closure("get", move |ctx| {
             let key: String = ctx.first_arg()?;
             let value = get_state
-                .lock()
-                .unwrap()
+                .lock_recover()
                 .vars
                 .get(&key)
                 .cloned()
@@ -1672,6 +1696,10 @@ fn header_value(
 
 fn header_set(headers: &mut Vec<(String, String)>, name: &str, value: &str, append: bool) {
     if append {
+        if name.eq_ignore_ascii_case("set-cookie") {
+            headers.push((name.to_owned(), value.to_owned()));
+            return;
+        }
         if let Some((_, existing)) = headers
             .iter_mut()
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
@@ -1868,6 +1896,17 @@ fn copy_bytes(env: &Env, value: Unknown) -> Result<Vec<u8>> {
     Ok(bytes[start..end].to_vec())
 }
 
+fn headers_init(env: &Env, headers: &[(String, String)]) -> Result<Unknown<'static>> {
+    let mut pairs = env.create_array(headers.len() as u32)?;
+    for (index, (key, value)) in headers.iter().enumerate() {
+        let mut pair = env.create_array(2)?;
+        pair.set_element(0, js_string(env, key)?)?;
+        pair.set_element(1, js_string(env, value)?)?;
+        pairs.set_element(index as u32, own(pair.to_unknown()))?;
+    }
+    Ok(own(pairs.to_unknown()))
+}
+
 fn web_response(
     env: &Env,
     status: u16,
@@ -1878,11 +1917,7 @@ fn web_response(
         env.get_global()?.get_named_property("Response")?;
     let mut init = Object::new(env)?;
     init.set_named_property("status", status)?;
-    let mut header_object = Object::new(env)?;
-    for (key, value) in headers {
-        header_object.set_named_property(&key, value)?;
-    }
-    init.set_named_property("headers", header_object)?;
+    init.set_named_property("headers", headers_init(env, &headers)?)?;
     // Null-body statuses (101/204/205/304) reject any body in the
     // Web Response constructor, even an empty Uint8Array.
     let payload = if body.is_empty() || matches!(status, 101 | 204 | 205 | 304) {
@@ -2118,8 +2153,7 @@ async fn call_legacy(
     inner
         .pending
         .legacy
-        .lock()
-        .unwrap()
+        .lock_recover()
         .insert(id, prepared.clone());
     let _guard = RegistryGuard {
         pending: inner.pending.clone(),
@@ -2347,17 +2381,16 @@ fn build_raw_request(
         env.get_global()?.get_named_property("Request")?;
     let mut init = Object::new(env)?;
     init.set_named_property("method", method)?;
-    let mut header_object = Object::new(env)?;
-    for (key, value) in headers {
-        if key.eq_ignore_ascii_case("content-length")
-            || key.eq_ignore_ascii_case("transfer-encoding")
-            || key.eq_ignore_ascii_case("connection")
-        {
-            continue;
-        }
-        header_object.set_named_property(key, value.clone())?;
-    }
-    init.set_named_property("headers", header_object)?;
+    let filtered: Vec<(String, String)> = headers
+        .iter()
+        .filter(|(key, _)| {
+            !key.eq_ignore_ascii_case("content-length")
+                && !key.eq_ignore_ascii_case("transfer-encoding")
+                && !key.eq_ignore_ascii_case("connection")
+        })
+        .cloned()
+        .collect();
+    init.set_named_property("headers", headers_init(env, &filtered)?)?;
     if !body.is_empty()
         && !method.eq_ignore_ascii_case("GET")
         && !method.eq_ignore_ascii_case("HEAD")
@@ -2514,11 +2547,17 @@ async fn axum_dispatch(
             )
         })
         .collect();
-    let host = if inner.host.contains(':') {
-        format!("[{}]", inner.host)
+    let fallback_host = if inner.host.contains(':') {
+        format!("[{}]:{}", inner.host, inner.bound_port.load(Ordering::SeqCst))
     } else {
-        inner.host.clone()
+        format!("{}:{}", inner.host, inner.bound_port.load(Ordering::SeqCst))
     };
+    let authority = parts
+        .headers
+        .get(axum::http::header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty())
+        .unwrap_or(&fallback_host);
     let path_and_query = parts
         .uri
         .path_and_query()
@@ -2526,10 +2565,7 @@ async fn axum_dispatch(
         .unwrap_or("/");
     let prepared = Prepared {
         method: parts.method.as_str().to_owned(),
-        url: format!(
-            "http://{host}:{}{path_and_query}",
-            inner.bound_port.load(Ordering::SeqCst)
-        ),
+        url: format!("http://{authority}{path_and_query}"),
         path: parts.uri.path().to_owned(),
         headers,
         body: bytes.to_vec(),
