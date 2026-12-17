@@ -391,9 +391,14 @@ pub fn etag<E: Send + Sync + 'static>(options: EtagOptions) -> Middleware<E> {
                     || candidate.trim_start_matches("W/") == etag.trim_start_matches("W/")
             });
             if matched {
-                let mut not_modified = Response::new(304, Vec::new());
-                set_response_header(&mut not_modified, "etag", &etag);
-                return Ok(not_modified);
+                response.status = 304;
+                response.body.clear();
+                response.headers.retain(|(key, _)| {
+                    !key.eq_ignore_ascii_case("content-type")
+                        && !key.eq_ignore_ascii_case("content-length")
+                });
+                set_response_header(&mut response, "etag", &etag);
+                return Ok(response);
             }
         }
         set_response_header(&mut response, "etag", &etag);
