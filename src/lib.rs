@@ -1,20 +1,47 @@
-pub mod fetch;
-pub mod fs;
-pub mod http;
-pub mod native;
+//! alloy-ts/net: platform-free [`net::Server`] core with adapters.
+//!
+//! Native/Node builds get the NAPI surface, Axum adapter and Web
+//! subclasses; wasm32 builds get the Cloudflare Worker adapter
+//! ([`worker`]) over the same core. Target-gated modules keep the
+//! core honest: `cargo check --target wasm32-unknown-unknown` proves
+//! `net` + `router` carry no platform dependencies.
+
 pub mod net;
-pub mod request;
-pub mod response;
 pub mod router;
+
+#[cfg(target_arch = "wasm32")]
+pub mod worker;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub mod fetch;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod fs;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod http;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod native;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod request;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod response;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod server;
-#[cfg(feature = "mcp")]
+#[cfg(all(not(target_arch = "wasm32"), feature = "mcp"))]
 pub mod server_mcp;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod socket;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod web;
 
+#[cfg(not(target_arch = "wasm32"))]
 pub use fetch::*;
+#[cfg(not(target_arch = "wasm32"))]
 pub use fs::*;
+#[cfg(not(target_arch = "wasm32"))]
 pub use request::*;
+#[cfg(not(target_arch = "wasm32"))]
 pub use response::*;
+#[cfg(not(target_arch = "wasm32"))]
 pub use server::*;
+#[cfg(not(target_arch = "wasm32"))]
 pub use socket::*;
