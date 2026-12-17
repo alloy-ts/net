@@ -16,21 +16,21 @@ fn to_napi(e: std::io::Error) -> napi::Error {
 }
 
 /// Asynchronously read file.
-#[napi]
+#[napi(namespace = "net")]
 pub async fn fs_read_file(path: String) -> napi::Result<Buffer> {
     let bytes = tokio::fs::read(&path).await.map_err(to_napi)?;
     Ok(bytes.into())
 }
 
 /// Read the whole file at `path` synchronously.
-#[napi]
+#[napi(namespace = "net")]
 pub fn fs_read_file_sync(path: String) -> napi::Result<Buffer> {
     let bytes = fs::read(&path).map_err(to_napi)?;
     Ok(bytes.into())
 }
 
 /// Asynchronously write file.
-#[napi]
+#[napi(namespace = "net")]
 pub async fn fs_write_file(path: String, data: Either<String, Buffer>) -> napi::Result<()> {
     let bytes = match data {
         Either::A(s) => s.into_bytes(),
@@ -40,7 +40,7 @@ pub async fn fs_write_file(path: String, data: Either<String, Buffer>) -> napi::
 }
 
 /// Write data to file synchronously.
-#[napi]
+#[napi(namespace = "net")]
 pub fn fs_write_file_sync(path: String, data: Either<String, Buffer>) -> napi::Result<()> {
     let bytes = match data {
         Either::A(s) => s.into_bytes(),
@@ -50,19 +50,19 @@ pub fn fs_write_file_sync(path: String, data: Either<String, Buffer>) -> napi::R
 }
 
 /// Check if a path exists synchronously.
-#[napi]
+#[napi(namespace = "net")]
 pub fn fs_exists_sync(path: String) -> bool {
     Path::new(&path).exists()
 }
 
 /// Unlink (delete) a file.
-#[napi]
+#[napi(namespace = "net")]
 pub fn fs_unlink_sync(path: String) -> napi::Result<()> {
     fs::remove_file(&path).map_err(to_napi)
 }
 
 /// Create a directory.
-#[napi]
+#[napi(namespace = "net")]
 pub fn fs_mkdir_sync(path: String, recursive: Option<bool>) -> napi::Result<()> {
     if recursive.unwrap_or(false) {
         fs::create_dir_all(&path).map_err(to_napi)
@@ -72,7 +72,7 @@ pub fn fs_mkdir_sync(path: String, recursive: Option<bool>) -> napi::Result<()> 
 }
 
 /// Remove a directory.
-#[napi]
+#[napi(namespace = "net")]
 pub fn fs_rmdir_sync(path: String) -> napi::Result<()> {
     fs::remove_dir(&path).map_err(to_napi)
 }

@@ -52,7 +52,7 @@ use std::task::{Context, Poll};
 use crate::fs::{Blob, BlobPropertyBag};
 
 /// Options for constructing a [`Response`].
-#[napi(object)]
+#[napi(object, namespace = "net")]
 #[derive(Default, Clone)]
 pub struct ResponseInit {
     pub status: Option<u16>,
@@ -63,7 +63,7 @@ pub struct ResponseInit {
 /// A Web-compatible `Response` object.
 ///
 /// Implements https://developer.mozilla.org/en-US/docs/Web/API/Response
-#[napi]
+#[napi(namespace = "net")]
 pub struct Response {
     pub(crate) status: u16,
     pub(crate) status_text: String,
@@ -75,7 +75,7 @@ pub struct Response {
     pub(crate) body_used: Arc<AtomicBool>,
 }
 
-#[napi]
+#[napi(namespace = "net")]
 impl Response {
     /// Construct a new `Response`.
     ///

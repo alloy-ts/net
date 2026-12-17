@@ -79,9 +79,9 @@ describe("lazy File and Web Blob", () => {
 test("native File and Blob return real Web streams", async () => {
   const native = await import("../../dist/index.js");
   const path = join(dir, "native.bin");
-  const file = new native.File(path);
+  const file = new native.net.File(path);
   await file.write("native stream");
   expect(await new globalThis.Response(file.stream()).text()).toBe("native stream");
-  const blob = new native.Blob(["native blob"]);
+  const blob = new native.net.Blob(["native blob"]);
   expect(await new globalThis.Response(blob.stream()).text()).toBe("native blob");
 });

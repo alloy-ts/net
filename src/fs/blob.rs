@@ -6,7 +6,7 @@ use napi::bindgen_prelude::*;
 use napi_derive::napi;
 
 /// Options for constructing a [`Blob`].
-#[napi(object)]
+#[napi(object, namespace = "net")]
 #[derive(Default, Clone)]
 pub struct BlobPropertyBag {
     pub r#type: Option<String>,
@@ -14,13 +14,13 @@ pub struct BlobPropertyBag {
 }
 
 /// A Web-compatible `Blob` object.
-#[napi]
+#[napi(namespace = "net")]
 pub struct Blob {
     data: Vec<u8>,
     mime_type: String,
 }
 
-#[napi]
+#[napi(namespace = "net")]
 impl Blob {
     #[napi(constructor)]
     pub fn new(

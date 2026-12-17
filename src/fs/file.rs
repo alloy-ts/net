@@ -15,20 +15,20 @@ use std::path::PathBuf;
 use crate::request::RequestOpts;
 
 /// Options for file deletion.
-#[napi(object)]
+#[napi(object, namespace = "net")]
 #[derive(Default)]
 pub struct DeleteOptions {
     pub recursive: Option<bool>,
 }
 
 /// Web & Bun compatible File object pointing to disk paths.
-#[napi]
+#[napi(namespace = "net")]
 pub struct File {
     path: PathBuf,
     mime_type: String,
 }
 
-#[napi]
+#[napi(namespace = "net")]
 impl File {
     #[napi(constructor)]
     pub fn new(

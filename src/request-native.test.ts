@@ -30,7 +30,7 @@ function multipartBody(boundary: string): string {
 
 describe("MDN Request conformance — native NAPI class", () => {
   test("body is a ReadableStream (or null) and disturbs bodyUsed", async () => {
-    const request = new native.Request(url, { method: "POST", body: "streamed" });
+    const request = new native.net.Request(url, { method: "POST", body: "streamed" });
     expect(request.bodyUsed).toBe(false);
     const stream = request.body;
     expect(stream).toBeInstanceOf(ReadableStream);
@@ -42,14 +42,14 @@ describe("MDN Request conformance — native NAPI class", () => {
     expect(() => request.clone()).toThrow();
     await expect(request.text()).rejects.toThrow(/consumed|already/);
 
-    const empty = new native.Request(url);
+    const empty = new native.net.Request(url);
     expect(empty.body).toBeNull();
     expect(await empty.text()).toBe("");
     expect(empty.bodyUsed).toBe(false);
   });
 
   test("blob() returns a typed Blob and consumes the body", async () => {
-    const request = new native.Request(url, {
+    const request = new native.net.Request(url, {
       method: "POST",
       body: "blob content",
       headers: { "content-type": "text/custom; charset=utf-8" },
@@ -63,7 +63,7 @@ describe("MDN Request conformance — native NAPI class", () => {
   });
 
   test("formData() parses urlencoded and multipart bodies", async () => {
-    const encoded = new native.Request(url, {
+    const encoded = new native.net.Request(url, {
       method: "POST",
       body: "foo=bar&baz=a%20b",
       headers: { "content-type": "application/x-www-form-urlencoded" },
@@ -74,7 +74,7 @@ describe("MDN Request conformance — native NAPI class", () => {
     expect(form.get("baz")).toBe("a b");
 
     const boundary = "----requestboundary";
-    const multipart = new native.Request(url, {
+    const multipart = new native.net.Request(url, {
       method: "POST",
       body: multipartBody(boundary),
       headers: { "content-type": `multipart/form-data; boundary=${boundary}` },
@@ -86,40 +86,40 @@ describe("MDN Request conformance — native NAPI class", () => {
     expect((file as globalThis.File).name).toBe("a.txt");
     expect(await (file as globalThis.File).text()).toBe("file-body");
 
-    expect(() => new native.Request(url, { method: "POST", body: "plain" }).formData()).toThrow(
+    expect(() => new native.net.Request(url, { method: "POST", body: "plain" }).formData()).toThrow(
       /formData/,
     );
   });
 
   test("destination is empty and referrerPolicy validates and inherits", () => {
-    const request = new native.Request(url);
+    const request = new native.net.Request(url);
     expect(request.destination).toBe("");
     expect(request.referrerPolicy).toBe("");
 
-    const withPolicy = new native.Request(url, { referrerPolicy: "no-referrer" });
+    const withPolicy = new native.net.Request(url, { referrerPolicy: "no-referrer" });
     expect(withPolicy.referrerPolicy).toBe("no-referrer");
-    expect(new native.Request(withPolicy).referrerPolicy).toBe("no-referrer");
+    expect(new native.net.Request(withPolicy).referrerPolicy).toBe("no-referrer");
     expect(
-      new native.Request(url, { referrerPolicy: "strict-origin-when-cross-origin" }).referrerPolicy,
+      new native.net.Request(url, { referrerPolicy: "strict-origin-when-cross-origin" }).referrerPolicy,
     ).toBe("strict-origin-when-cross-origin");
 
-    expect(() => new native.Request(url, { referrerPolicy: "invalid" })).toThrow(/referrerPolicy/);
+    expect(() => new native.net.Request(url, { referrerPolicy: "invalid" })).toThrow(/referrerPolicy/);
   });
 
   test("signal is the native abort handle and stops start()", async () => {
-    const request = new native.Request(url);
-    expect(request.signal).toBeInstanceOf(native.AbortFlag);
+    const request = new native.net.Request(url);
+    expect(request.signal).toBeInstanceOf(native.net.AbortFlag);
     request.signal.abort();
     await expect(request.start()).rejects.toThrow(/aborted/i);
 
-    const other = new native.Request(url);
-    const flag = new native.AbortFlag();
+    const other = new native.net.Request(url);
+    const flag = new native.net.AbortFlag();
     flag.abort();
     await expect(other.start(flag)).rejects.toThrow(/aborted/i);
   });
 
   test("clone preserves the new members and shares the abort handle", async () => {
-    const original = new native.Request(url, {
+    const original = new native.net.Request(url, {
       method: "POST",
       body: "payload",
       referrerPolicy: "origin",
@@ -127,7 +127,7 @@ describe("MDN Request conformance — native NAPI class", () => {
     const copy = original.clone();
     expect(copy.referrerPolicy).toBe("origin");
     expect(copy.destination).toBe("");
-    expect(copy.signal).toBeInstanceOf(native.AbortFlag);
+    expect(copy.signal).toBeInstanceOf(native.net.AbortFlag);
     expect(await copy.text()).toBe("payload");
 
     // The cloned signal shares the same AtomicBool as the original.
