@@ -1,33 +1,149 @@
 # @alloy-ts/net
 
-See [Local and portable servers](docs/server.md) for the Axum listener, MCP
-feature, and local/cloud examples.
+A Hono-style HTTP server implemented in Rust. One platform-free core
+runs in three places: as a native Rust server, inside Node through
+N-API, and as a Cloudflare Worker compiled to WebAssembly.
 
-Rust and TypeScript networking APIs through N-API, with a portable Fetch
-application entry point for cloud functions.
+Version `0.0.0` — pre-release, API may change.
 
-## Getting Started
+## Architecture
 
-1. Clone the repository
-2. Install dependencies
-3. Run the application
+The core knows nothing about sockets, Node, or Workers. Adapters on
+the outside depend inward on the core; the core never imports them.
 
-```bash
-git clone https://github.com/alloy-ts/net.git
-cd net
+```text
+        ┌─────────────────────────────────────────────┐
+        │  Adapters (transport + timers)              │
+        │                                             │
+        │   NAPI JS Server   Axum native   Worker     │
+        │        │               │          (wasm32)  │
+        │        └───────┬───────┴──────────┘         │
+        │                ▼                            │
+        │  Core: net::Server                          │
+        │  routing · middleware onion · Context       │
+        │  dispatch · handler timeout                 │
+        └─────────────────────────────────────────────┘
+```
+
+- **Core** (`src/net.rs`, `src/middleware.rs`, `src/router.rs`):
+  routing, middleware, `Context`, dispatch, and the handler-timeout
+  budget. No platform dependencies — it compiles for
+  `wasm32-unknown-unknown`, which is the proof.
+- **Adapters** supply transport and timers: the NAPI `Server` class
+  for Node, an Axum listener for native Rust, and a
+  `#[event(fetch)]` entry for Cloudflare Workers.
+- JavaScript/TypeScript source lives downstream with whoever uses
+  the server. This repo ships Rust plus a thin re-export entry.
+
+See [Servers and adapters](docs/server.md) and
+[Middleware](docs/middleware.md) for details.
+
+## Quick start: Rust
+
+```rust
+use alloy_net::middleware::{cors, logger, secure_headers, CorsOptions, SecureHeadersOptions};
+use alloy_net::net::{Context, Next, Server};
+
+#[derive(Default)]
+struct Env;
+
+#[tokio::main]
+async fn main() -> std::io::Result<()> {
+    let app = Server::new();
+    let stack = logger(|line| eprintln!("{line}"))
+        .then(cors(CorsOptions::default()))
+        .then(secure_headers(SecureHeadersOptions::default()));
+    app.layer("/*", stack);
+    app.get("/ping", |c: Context<Env>, _next: Next<Env>| async move {
+        Ok(c.text("pong", 200))
+    });
+    alloy_net::native::serve(app, Env, "127.0.0.1", 3000).await
+}
+```
+
+Runnable examples:
+
+```sh
+cargo run --example net_server      # Hono-style API + middleware, PORT env
+cargo run --example static_server   # static files, [dir] arg, PORT env
+```
+
+## Quick start: JavaScript
+
+```ts
+import { Server, net } from "@alloy-ts/net";
+
+const app = new Server({ port: 3000, timeoutMs: 5000 });
+app.use("/*", net.cors({ origin: "https://example.com" }));
+app.use("/*", net.secureHeaders());
+app.get("/ping", (c) => c.text("pong"));
+app.get("/posts/:id", (c) => c.text(c.req.param("id")));
+app.post("/posts", async (c) => c.json({ created: (await c.req.json()).title }, 201));
+await app.start();
+```
+
+The API mirrors Hono: `use`/`get`/`post`/`put`/`patch`/`delete`/
+`all`/`on`, `route`, `basePath`, `mount`, `notFound`, `onError`,
+`request()` for in-process tests, `fetch()` as a Fetch handler, and
+`start()` for the native listener (port/host in constructor
+options). `c.req.raw` is a real Web `Request`; the exported
+`Request`/`Response`/`File`/`Blob` are subclasses of the global
+built-ins, defined in Rust. All native exports also live under the
+`net` namespace (`net.Server`, `net.cors`, …).
+
+Build the native package first, then run the example:
+
+```sh
 npm install
 npm run build
-npm test
+node --import @oxc-node/core/register examples/server.ts
 ```
 
-## Running the application
+## Quick start: Cloudflare Worker
 
-```bash
-npm run start
+`examples/worker/` is a standalone crate with the same routes on the
+wasm32 adapter. Bindings are reachable in handlers as `c.env`.
+
+```sh
+cd examples/worker
+npx wrangler dev --local
 ```
 
-## Testing the application
+The build uses `worker-build` (see `wrangler.toml`); no deployment
+is configured.
 
-```bash
-npm run test
+## Middleware
+
+Middleware are values: `Middleware<E> = Endo<HandlerFn<E>>`, composed
+with `then`/`compose` and registered with `app.layer(path, mw)` or
+`app.use_(path, mw)`. Built-ins — cors, logger, etag,
+secure-headers, basic/bearer auth, request-id, body-limit — are
+platform-free and run identically on every adapter; `serve_static`
+is native-only. JavaScript gets the same built-ins as `net.*`
+factories. See [Middleware](docs/middleware.md).
+
+## Handler timeout
+
+Opt-in, off by default. A handler that exceeds the budget gets a
+`504 Gateway Timeout` and its late result is discarded:
+
+- Rust: `app.timeout(Some(Duration::from_secs(5)))`
+- JavaScript: `new Server({ timeoutMs: 5000 })`
+
+## Limits
+
+- Request and response bodies are buffered, capped at 16 MiB.
+- No streaming responses, server-sent events, or WebSocket upgrade
+  in the core yet.
+- The JavaScript constructor still accepts legacy `routes`/`fetch`
+  options as a fallback when no registered route matches. Prefer
+  registered routes.
+
+## Development
+
+```sh
+npm run build                          # native addon + JS entry
+cargo test --lib                       # Rust core tests
+npx vp test --run --maxWorkers=1       # JS test suite
+cargo check --target wasm32-unknown-unknown --lib   # core stays platform-free
 ```
