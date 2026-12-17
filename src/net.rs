@@ -14,6 +14,8 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
+use std::time::Duration;
 
 use crate::router::{
     Matched, RegExpRouter, Router as RouteMap, SmartRouter, TrieRouter, UnsupportedPath,
@@ -27,13 +29,40 @@ pub type HandlerFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub type HandlerFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 
 /// Handler error. Converted to a response by the nearest `on_error`
-/// handler, or a plain 500 when there is none.
+/// handler, or a plain 500 when there is none. A timeout error
+/// ([`Error::timeout`]) bypasses `on_error` and becomes a 504: the
+/// handler already had its whole budget, so error handling must not
+/// extend it.
 #[derive(Debug, Clone)]
-pub struct Error(pub String);
+pub struct Error {
+    message: String,
+    timeout: bool,
+}
+
+impl Error {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            timeout: false,
+        }
+    }
+
+    /// The handler exceeded the server's configured timeout.
+    pub fn timeout() -> Self {
+        Self {
+            message: "Gateway Timeout".to_owned(),
+            timeout: true,
+        }
+    }
+
+    pub fn is_timeout(&self) -> bool {
+        self.timeout
+    }
+}
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
@@ -41,13 +70,13 @@ impl std::error::Error for Error {}
 
 impl From<&str> for Error {
     fn from(value: &str) -> Self {
-        Self(value.to_owned())
+        Self::new(value)
     }
 }
 
 impl From<String> for Error {
     fn from(value: String) -> Self {
-        Self(value)
+        Self::new(value)
     }
 }
 
@@ -141,7 +170,7 @@ impl Request {
     }
 
     pub fn json(&self) -> Result<serde_json::Value> {
-        serde_json::from_slice(&self.body).map_err(|error| Error(error.to_string()))
+        serde_json::from_slice(&self.body).map_err(|error| Error::new(error.to_string()))
     }
 }
 
@@ -176,6 +205,12 @@ impl Response {
 
     pub fn text(&self) -> String {
         String::from_utf8_lossy(&self.body).into_owned()
+    }
+
+    /// 504 for a handler that exceeded the configured timeout.
+    pub fn gateway_timeout() -> Self {
+        Self::new(504, b"Gateway Timeout".to_vec())
+            .header("content-type", "text/plain; charset=UTF-8")
     }
 }
 
@@ -366,6 +401,7 @@ async fn run_chain<E: Send + Sync + 'static>(
                 let fallback = ctx.snapshot();
                 match handler.call(ctx, next).await {
                     Ok(response) => response,
+                    Err(error) if error.is_timeout() => Response::gateway_timeout(),
                     Err(error) => run_error(&chain, None, error, fallback).await,
                 }
             }
@@ -382,6 +418,7 @@ async fn run_chain<E: Send + Sync + 'static>(
     let fallback = ctx.snapshot();
     match handler.call(ctx, next).await {
         Ok(response) => response,
+        Err(error) if error.is_timeout() => Response::gateway_timeout(),
         Err(error) => run_error(&chain, on_error, error, fallback).await,
     }
 }
@@ -392,6 +429,9 @@ async fn run_error<E: Send + Sync + 'static>(
     error: Error,
     ctx: Context<E>,
 ) -> Response {
+    if error.is_timeout() {
+        return Response::gateway_timeout();
+    }
     let handler = slot_error.or_else(|| chain.on_error.clone());
     match handler {
         Some(handler) => handler.call(error, ctx).await,
@@ -472,6 +512,7 @@ struct Inner<E> {
     not_found: Mutex<Option<Arc<dyn Handler<E>>>>,
     on_error: Mutex<Option<Arc<dyn ErrorHandler<E>>>>,
     strict: std::sync::atomic::AtomicBool,
+    timeout: Mutex<Option<Duration>>,
 }
 
 /// A Hono-style application. Registration order is dispatch order.
@@ -513,6 +554,7 @@ impl<E> Server<E> {
                 not_found: Mutex::new(None),
                 on_error: Mutex::new(None),
                 strict: std::sync::atomic::AtomicBool::new(true),
+                timeout: Mutex::new(None),
             }),
             base_path: "/".to_owned(),
         }
@@ -528,6 +570,20 @@ impl<E> Server<E> {
 
     pub fn is_strict(&self) -> bool {
         self.inner.strict.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Handler timeout budget for one dispatch, shared by registration
+    /// views. `None` (the default) disables it: like Hono, there is no
+    /// built-in limit, so long handlers keep working until a server
+    /// opts in. The core owns no timer; adapters enforce the budget
+    /// (see [`Server::dispatch_with_timer`]).
+    pub fn timeout(&self, timeout: Option<Duration>) -> Self {
+        *self.inner.timeout.lock().unwrap() = timeout;
+        self.clone()
+    }
+
+    pub fn timeout_duration(&self) -> Option<Duration> {
+        *self.inner.timeout.lock().unwrap()
     }
 
     /// Register a handler, reporting unsupported patterns instead of
@@ -718,6 +774,41 @@ impl<E> Server<E> {
         E: Send + Sync + 'static,
     {
         self.dispatch(req, env).await
+    }
+
+    /// Dispatch, racing the handler chain against an adapter-supplied
+    /// timer. If the timer fires first the dispatch future is dropped
+    /// (cancelling the handler) and a 504 is returned; a response that
+    /// is ready in the same poll wins. The timer is a plain future so
+    /// the core stays platform-free: Tokio `sleep` natively, a JS
+    /// `setTimeout` promise on wasm32.
+    pub async fn dispatch_with_timer(
+        &self,
+        req: Request,
+        env: Arc<E>,
+        timer: impl Future<Output = ()>,
+    ) -> Response
+    where
+        E: Send + Sync + 'static,
+    {
+        let head = req.method.eq_ignore_ascii_case("HEAD");
+        let mut dispatch = Box::pin(self.dispatch(req, env));
+        let mut timer = Box::pin(timer);
+        let mut response = std::future::poll_fn(|cx| {
+            if let Poll::Ready(response) = dispatch.as_mut().poll(cx) {
+                return Poll::Ready(response);
+            }
+            if timer.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Response::gateway_timeout());
+            }
+            Poll::Pending
+        })
+        .await;
+        if head && response.status == 504 {
+            response.head_content_length = Some(response.body.len());
+            response.body.clear();
+        }
+        response
     }
 
     /// Dispatch one request. This is the fetch handler every adapter calls.
@@ -934,5 +1025,53 @@ mod tests {
             .await;
         assert_eq!(res.status, 200);
         assert!(res.body.is_empty());
+    }
+    #[tokio::test]
+    async fn handler_timeout_returns_504_and_fast_handlers_are_unaffected() {
+        let app = Server::<Env>::new();
+        assert_eq!(app.timeout_duration(), None);
+        app.timeout(Some(Duration::from_millis(20)));
+        assert_eq!(app.timeout_duration(), Some(Duration::from_millis(20)));
+        app.get("/hang", |_c: Context<Env>, _next: Next<Env>| async move {
+            std::future::pending::<Result<Response>>().await
+        });
+        app.get("/fast", |c: Context<Env>, _next: Next<Env>| async move {
+            Ok(c.text("ok", 200))
+        });
+        // on_error must not extend a timed-out handler's budget.
+        app.on_error(|_error: Error, c: Context<Env>| async move { c.text("handled", 500) });
+
+        let started = std::time::Instant::now();
+        let res = app
+            .dispatch_with_timer(
+                Request::new("GET", "http://x/hang"),
+                env(),
+                tokio::time::sleep(Duration::from_millis(20)),
+            )
+            .await;
+        assert_eq!(res.status, 504);
+        assert_eq!(res.text(), "Gateway Timeout");
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        let res = app
+            .dispatch_with_timer(
+                Request::new("GET", "http://x/fast"),
+                env(),
+                tokio::time::sleep(Duration::from_millis(20)),
+            )
+            .await;
+        assert_eq!(res.status, 200);
+        assert_eq!(res.text(), "ok");
+
+        // A timeout error raised by a handler bypasses on_error.
+        let app = Server::<Env>::new();
+        app.get("/slow", |_c: Context<Env>, _next: Next<Env>| async move {
+            Err(Error::timeout())
+        });
+        app.on_error(|_error: Error, c: Context<Env>| async move { c.text("handled", 500) });
+        let res = app
+            .dispatch(Request::new("GET", "http://x/slow"), env())
+            .await;
+        assert_eq!(res.status, 504);
     }
 }
