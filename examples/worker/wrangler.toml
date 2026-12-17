@@ -1,0 +1,9 @@
+name = "alloy-net-worker-example"
+main = "build/index.js"
+compatibility_date = "2026-12-17"
+
+[build]
+command = "cargo install -q worker-build && worker-build --release"
+
+[vars]
+TOKEN = "secret"

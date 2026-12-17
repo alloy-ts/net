@@ -8,13 +8,17 @@ rust-version = "1.95.0"
 name = "alloy_net"
 crate-type = ["cdylib", "lib"]
 
+# Platform-free core (net::Server + router): compiles for wasm32.
 [dependencies]
-napi = { version = "=3.16.2", features = ["serde-json", "tokio_rt", "napi6", "web_stream"] }
-napi-derive = "=3.7.0"
-futures = "0.3.34"
 serde = { version = "1.0.154", features = ["derive"] }
 serde_json = "1.0.154"
 regex = "1"
+
+# Native / Node (NAPI + Axum) surface.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+napi = { version = "=3.16.2", features = ["serde-json", "tokio_rt", "napi6", "web_stream"] }
+napi-derive = "=3.7.0"
+futures = "0.3.34"
 base64 = "0.22"
 rustls-native-certs = "0.8"
 url = "2.5"
@@ -31,6 +35,10 @@ tokio = { version = "1", features = [
 ] }
 axum = "0.8"
 tower-mcp = { version = "0.24", features = ["http", "websocket"], optional = true }
+
+# Cloudflare Worker adapter.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+worker = "0.9"
 
 [build-dependencies]
 napi-build = "2.6.0"

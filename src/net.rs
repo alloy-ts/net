@@ -349,10 +349,24 @@ pub trait Handler<E>: Send + Sync {
     fn call(&self, ctx: Context<E>, next: Next<E>) -> HandlerFuture<'_, Result<Response>>;
 }
 
+// Handler futures are `Send` natively (Axum/Tokio) and local on
+// wasm32, where awaiting `next.run(c)` yields a `!Send` future.
+#[cfg(not(target_arch = "wasm32"))]
 impl<E, F, Fut> Handler<E> for F
 where
     F: Fn(Context<E>, Next<E>) -> Fut + Send + Sync,
     Fut: Future<Output = Result<Response>> + Send + 'static,
+{
+    fn call(&self, ctx: Context<E>, next: Next<E>) -> HandlerFuture<'_, Result<Response>> {
+        Box::pin((self)(ctx, next))
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl<E, F, Fut> Handler<E> for F
+where
+    F: Fn(Context<E>, Next<E>) -> Fut + Send + Sync,
+    Fut: Future<Output = Result<Response>> + 'static,
 {
     fn call(&self, ctx: Context<E>, next: Next<E>) -> HandlerFuture<'_, Result<Response>> {
         Box::pin((self)(ctx, next))
@@ -364,10 +378,22 @@ pub trait ErrorHandler<E>: Send + Sync {
     fn call(&self, error: Error, ctx: Context<E>) -> HandlerFuture<'_, Response>;
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl<E, F, Fut> ErrorHandler<E> for F
 where
     F: Fn(Error, Context<E>) -> Fut + Send + Sync,
     Fut: Future<Output = Response> + Send + 'static,
+{
+    fn call(&self, error: Error, ctx: Context<E>) -> HandlerFuture<'_, Response> {
+        Box::pin((self)(error, ctx))
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl<E, F, Fut> ErrorHandler<E> for F
+where
+    F: Fn(Error, Context<E>) -> Fut + Send + Sync,
+    Fut: Future<Output = Response> + 'static,
 {
     fn call(&self, error: Error, ctx: Context<E>) -> HandlerFuture<'_, Response> {
         Box::pin((self)(error, ctx))
