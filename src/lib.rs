@@ -10,6 +10,7 @@ pub mod server;
 #[cfg(feature = "mcp")]
 pub mod server_mcp;
 pub mod socket;
+pub mod web;
 
 pub use fetch::*;
 pub use fs::*;

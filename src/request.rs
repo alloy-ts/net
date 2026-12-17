@@ -1,6 +1,6 @@
 //! Web Fetch API compatible `Request` and `Response` implementations using `http_request`.
 //!
-//! Native buffered transport objects. The public Web-compatible facade is request.ts.
+//! Native buffered transport objects. The public Web-compatible facade is defined in web.rs.
 //! See https://developer.mozilla.org/en-US/docs/Web/API/Request and
 //! https://developer.mozilla.org/en-US/docs/Web/API/Response
 //!
@@ -24,7 +24,7 @@
 //! ## Known limitations (native binding level)
 //!
 //! * `signal` is an `AbortFlag` (this module's native abort handle), not a Web
-//!   `AbortSignal`. The JS facade in `request.ts` bridges a Web `AbortSignal` to
+//!   `AbortSignal`. The facade in `web.rs` bridges a Web `AbortSignal` to
 //!   `AbortFlag` for `fetch()`. A `#[napi(object)]` field cannot hold a class
 //!   instance — napi-rs only implements `FromNapiValue` for
 //!   `ClassInstance<'env, T>` and `&T`, both of which carry an env lifetime — so
@@ -39,7 +39,7 @@
 //!   consumption across every accessor, so `clone()` throws after any read.
 //! * The constructor accepts `string | Buffer` bodies only (not `Blob`,
 //!   `FormData`, `URLSearchParams`, or `ReadableStream`); those are handled by
-//!   the JS facade.
+//!   the facade in `web.rs`.
 
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
