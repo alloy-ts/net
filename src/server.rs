@@ -1,15 +1,21 @@
-//! Hono-style server. Routing and dispatch live here; Axum is the listener.
+//! NAPI `Server` class: a registration shim over [`crate::core::Server`].
 //!
-//! JavaScript handlers are stored as [`FunctionRef`]s and invoked through a
-//! [`ThreadsafeFunction`]. `next()` schedules the rest of the chain on the
-//! Tokio runtime and returns a Promise, so the JavaScript thread is never
-//! blocked waiting for itself.
+//! Routing, middleware composition and dispatch semantics live in the
+//! platform-free core, shared with Rust-native handlers and the future
+//! Worker adapter. This module owns only the JS boundary: Context object
+//! construction (in Rust), JS handlers as core `Handler` impls invoked
+//! through a `ThreadsafeFunction`, and the Axum listener.
+//!
+//! A JS handler invocation is registered in the owning server's pending
+//! map under a numeric id; the threadsafe call carries only that id, and
+//! the handler result returns as a plain tuple
+//! `(kind, status, headers, body)` — no JSON payload, no base64.
 //!
 //! Axum accepts custom HTTP methods such as QUERY and PURGE at the listener.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 
 use axum::{
     Router,
@@ -18,14 +24,14 @@ use axum::{
     http::{HeaderName, HeaderValue, Request as HttpRequest, Response as HttpResponse, StatusCode},
     routing::any,
 };
-use base64::{Engine, engine::general_purpose::STANDARD};
 use napi::bindgen_prelude::*;
 use napi::threadsafe_function::ThreadsafeFunction;
 use napi_derive::napi;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::{Mutex, oneshot};
 
-use super::router::{self, Matched, Router as RouteMap};
+use super::router;
+use crate::core::{self, Context as CoreContext, HandlerFuture, Next as CoreNext};
 
 const MAX_BODY_BYTES: u64 = 16 * 1024 * 1024;
 const NOT_FINALIZED: &str = "Context is not finalized. Return a Response or await next().";
@@ -53,38 +59,16 @@ impl<A: ToNapiValue, B: ToNapiValue, C: ToNapiValue> JsValuesTupleIntoVec for Ca
 }
 
 type UserFn = FunctionRef<CallArgs<(Unknown<'static>, Unknown<'static>)>, Unknown<'static>>;
-type RemoteFn = ThreadsafeFunction<String, Promise<String>, String, Status, false, false, 0>;
+/// Plain-data handler result: (kind, status, headers, body).
+/// kind is "response", "empty", or "miss" (legacy fallback only).
+type HandlerReply = (String, u16, Vec<(String, String)>, Buffer);
+type RemoteFn = ThreadsafeFunction<String, Promise<HandlerReply>, String, Status, false, false, 0>;
 
-struct JsHandler {
-    direct: UserFn,
-    remote: RemoteFn,
-}
-
-#[derive(Clone)]
-struct RouteRecord {
-    method: String,
-    path: String,
-    base_path: String,
-    handler: Arc<JsHandler>,
-    on_error: Option<Arc<JsHandler>>,
-}
-
-struct Slot {
-    handler: Arc<JsHandler>,
-    params: HashMap<String, String>,
-    on_error: Option<Arc<JsHandler>>,
-    called_next: AtomicBool,
-}
-
-struct State {
-    method: String,
-    url: String,
-    path: String,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
-    params: HashMap<String, String>,
-    env: Value,
-    execution: Option<JsRef>,
+/// Per-request JS state, shared by every handler in one dispatch through
+/// the core environment. Mirrors the Hono Context response state:
+/// pending status/headers, variables, and the finalized response.
+#[derive(Default)]
+struct JsState {
     vars: HashMap<String, Value>,
     status: u16,
     pending: Vec<(String, String)>,
@@ -93,50 +77,171 @@ struct State {
     res_status: u16,
     res_headers: Vec<(String, String)>,
     res_body: Vec<u8>,
+    execution: Option<JsRef>,
 }
 
-struct Session {
-    id: u64,
-    state: StdMutex<State>,
-    slots: Vec<Slot>,
+/// Core environment for JS dispatch: bindings, execution context, the
+/// shared JS response state, and the registered notFound handler (for
+/// `c.notFound()`).
+struct JsEnv {
+    env_value: Value,
+    state: Arc<StdMutex<JsState>>,
     not_found: Option<Arc<JsHandler>>,
-    on_error: Option<Arc<JsHandler>>,
-    index: AtomicI32,
 }
 
-fn sessions() -> &'static StdMutex<HashMap<u64, Arc<Session>>> {
-    static SESSIONS: OnceLock<StdMutex<HashMap<u64, Arc<Session>>>> = OnceLock::new();
-    SESSIONS.get_or_init(|| StdMutex::new(HashMap::new()))
+enum InvocationKind {
+    Route,
+    Error(String),
 }
 
-fn next_session_id() -> u64 {
-    static IDS: AtomicU64 = AtomicU64::new(1);
-    IDS.fetch_add(1, Ordering::Relaxed)
+/// One in-flight JS handler call, held in the owning server's pending map
+/// until the JS thread picks it up by id.
+struct Invocation {
+    ctx: CoreContext<JsEnv>,
+    next: Option<CoreNext<JsEnv>>,
+    called_next: Arc<AtomicBool>,
+    kind: InvocationKind,
 }
 
-enum SharedRouter {
-    RegExp(Arc<StdMutex<router::RegExpRouter<u32>>>),
-    Trie(Arc<StdMutex<router::TrieRouter<u32>>>),
-    Smart(Arc<StdMutex<router::SmartRouter<u32>>>),
+/// In-flight invocations for one server. Held strongly by handlers so a
+/// handler copied into another server by `route()` still resolves its
+/// invocations after the origin server is dropped; the registry itself
+/// points nowhere back, so there is no cycle.
+#[derive(Default)]
+struct PendingRegistry {
+    invocations: StdMutex<HashMap<u64, Invocation>>,
+    legacy: StdMutex<HashMap<u64, Prepared>>,
+    next_id: AtomicU64,
 }
 
-impl SharedRouter {
-    fn add(&self, method: &str, path: &str, handler: u32) -> Result<()> {
-        let result = match self {
-            Self::RegExp(router) => router.lock().unwrap().add(method, path, handler),
-            Self::Trie(router) => router.lock().unwrap().add(method, path, handler),
-            Self::Smart(router) => router.lock().unwrap().add(method, path, handler),
+struct JsHandler {
+    direct: UserFn,
+    remote: RemoteFn,
+    pending: Arc<PendingRegistry>,
+}
+
+impl JsHandler {
+    /// Invoke the JS handler for one core dispatch slot.
+    async fn invoke(
+        &self,
+        ctx: CoreContext<JsEnv>,
+        next: Option<CoreNext<JsEnv>>,
+        kind: InvocationKind,
+    ) -> core::Result<core::Response> {
+        let invocation_kind = match &kind {
+            InvocationKind::Route => InvocationKind::Route,
+            InvocationKind::Error(message) => InvocationKind::Error(message.clone()),
         };
-        result.map_err(|error| Error::from_reason(error.to_string()))
-    }
-
-    fn match_route(&self, method: &str, path: &str) -> Vec<Matched<u32>> {
-        match self {
-            Self::RegExp(router) => router.lock().unwrap().match_route(method, path),
-            Self::Trie(router) => router.lock().unwrap().match_route(method, path),
-            Self::Smart(router) => router.lock().unwrap().match_route(method, path),
+        let called_next = Arc::new(AtomicBool::new(false));
+        let id = self.pending.next_id.fetch_add(1, Ordering::Relaxed);
+        self.pending.invocations.lock().unwrap().insert(
+            id,
+            Invocation {
+                ctx: ctx.clone(),
+                next,
+                called_next: called_next.clone(),
+                kind,
+            },
+        );
+        let outcome = match self.remote.call_async_catch(id.to_string()).await {
+            Ok(promise) => promise.await,
+            Err(error) => Err(error),
+        };
+        // If the JS side never picked the invocation up, do not leak it.
+        self.pending.invocations.lock().unwrap().remove(&id);
+        let state = ctx.env.state.clone();
+        match outcome {
+            Ok((kind, status, headers, body)) => {
+                let mut state = state.lock().unwrap();
+                if matches!(invocation_kind, InvocationKind::Error(_)) {
+                    // An error handler replaces the finalized response;
+                    // pending headers still apply via finalize().
+                    state.finalized = false;
+                }
+                if kind == "response" && !state.finalized {
+                    finalize(&mut state, status, headers, body.to_vec());
+                }
+                if state.finalized {
+                    Ok(state_response(&state))
+                } else if called_next.load(Ordering::SeqCst) {
+                    // Downstream ran but produced no response (e.g. an
+                    // empty notFound). Surface the unfinalized state as
+                    // the current status with no body, as before.
+                    Ok(core::Response::new(state.status.max(200), Vec::new()))
+                } else {
+                    Err(core::Error::from(NOT_FINALIZED))
+                }
+            }
+            Err(error) => Err(core::Error(error_message(&error))),
         }
     }
+}
+
+impl core::Handler<JsEnv> for JsHandler {
+    fn call(
+        &self,
+        ctx: CoreContext<JsEnv>,
+        next: CoreNext<JsEnv>,
+    ) -> HandlerFuture<'_, core::Result<core::Response>> {
+        Box::pin(self.invoke(ctx, Some(next), InvocationKind::Route))
+    }
+}
+
+/// `notFound` handler: JS `next` is undefined, as before.
+struct JsNotFoundHandler(Arc<JsHandler>);
+
+impl core::Handler<JsEnv> for JsNotFoundHandler {
+    fn call(
+        &self,
+        ctx: CoreContext<JsEnv>,
+        _next: CoreNext<JsEnv>,
+    ) -> HandlerFuture<'_, core::Result<core::Response>> {
+        Box::pin(self.0.invoke(ctx, None, InvocationKind::Route))
+    }
+}
+
+/// `onError` handler: JS receives `(error, c)`.
+struct JsErrorHandler(Arc<JsHandler>);
+
+impl core::ErrorHandler<JsEnv> for JsErrorHandler {
+    fn call(
+        &self,
+        error: core::Error,
+        ctx: CoreContext<JsEnv>,
+    ) -> HandlerFuture<'_, core::Response> {
+        Box::pin(async move {
+            match self
+                .0
+                .invoke(ctx, None, InvocationKind::Error(error.to_string()))
+                .await
+            {
+                Ok(response) => response,
+                Err(_) => core::Response::new(500, b"Internal Server Error".to_vec())
+                    .header("content-type", "text/plain; charset=UTF-8"),
+            }
+        })
+    }
+}
+
+fn finalize(state: &mut JsState, status: u16, mut headers: Vec<(String, String)>, body: Vec<u8>) {
+    if state.finalized {
+        return;
+    }
+    if state.wrote && status != 0 {
+        for (key, value) in state.pending.clone() {
+            header_set(&mut headers, &key, &value, false);
+        }
+    }
+    state.finalized = true;
+    state.res_status = if status == 0 { 500 } else { status };
+    state.res_headers = headers;
+    state.res_body = body;
+}
+
+fn state_response(state: &JsState) -> core::Response {
+    let mut response = core::Response::new(state.res_status, state.res_body.clone());
+    response.headers = state.res_headers.clone();
+    response
 }
 
 struct Inner {
@@ -144,12 +249,9 @@ struct Inner {
     configured_port: u16,
     bound_port: AtomicU16,
     listening: AtomicBool,
-    strict: bool,
-    router: SharedRouter,
-    handlers: StdMutex<Vec<Arc<JsHandler>>>,
-    records: StdMutex<Vec<RouteRecord>>,
-    not_found: StdMutex<Option<Arc<JsHandler>>>,
-    on_error: StdMutex<Option<Arc<JsHandler>>>,
+    core: core::Server<JsEnv>,
+    not_found_js: StdMutex<Option<Arc<JsHandler>>>,
+    pending: Arc<PendingRegistry>,
     get_path: StdMutex<Option<UserFn>>,
     legacy_remote: StdMutex<Option<Arc<RemoteFn>>>,
     running: Mutex<Option<Running>>,
@@ -168,7 +270,8 @@ struct Running {
 
 struct View {
     inner: Arc<Inner>,
-    base_path: String,
+    /// Registration view into the shared core route table.
+    core: core::Server<JsEnv>,
     path: StdMutex<String>,
 }
 
@@ -179,16 +282,25 @@ pub struct Server {
 
 #[napi]
 pub struct RegExpRouter {
+    // Held for instance identity; selection is by constructor name and
+    // the route table lives in the core server.
+    #[allow(dead_code)]
     inner: Arc<StdMutex<router::RegExpRouter<u32>>>,
 }
 
 #[napi]
 pub struct TrieRouter {
+    // Held for instance identity; selection is by constructor name and
+    // the route table lives in the core server.
+    #[allow(dead_code)]
     inner: Arc<StdMutex<router::TrieRouter<u32>>>,
 }
 
 #[napi]
 pub struct SmartRouter {
+    // Held for instance identity; selection is by constructor name and
+    // the route table lives in the core server.
+    #[allow(dead_code)]
     inner: Arc<StdMutex<router::SmartRouter<u32>>>,
 }
 
@@ -247,8 +359,7 @@ impl Server {
         let mut strict = true;
         let mut port = 3000u16;
         let mut host = "127.0.0.1".to_owned();
-        let mut router =
-            SharedRouter::Smart(Arc::new(StdMutex::new(router::SmartRouter::default())));
+        let mut router_kind = core::RouterKind::Smart;
         let mut get_path = None;
         let mut legacy_routes = Vec::new();
         let mut legacy_fetch = None;
@@ -264,9 +375,9 @@ impl Server {
             }
             if let Ok(value) = options.get_named_property::<Unknown>("router")
                 && is_defined(&value)
-                && let Ok(parsed) = shared_router(&env, value)
+                && let Ok(kind) = router_kind_of(&env, value)
             {
-                router = parsed;
+                router_kind = kind;
             }
             if strict
                 && let Ok(value) = options.get_named_property::<Unknown>("getPath")
@@ -301,25 +412,27 @@ impl Server {
                 legacy_fetch = Some(store_fn(&env, value)?);
             }
         }
+        let core_server = core::Server::with_router(router_kind);
+        core_server.strict(strict);
+        let inner = Arc::new(Inner {
+            host,
+            configured_port: port,
+            bound_port: AtomicU16::new(port),
+            listening: AtomicBool::new(false),
+            core: core_server.clone(),
+            not_found_js: StdMutex::new(None),
+            pending: Arc::new(PendingRegistry::default()),
+            get_path: StdMutex::new(get_path),
+            legacy_remote: StdMutex::new(None),
+            running: Mutex::new(None),
+            timer: StdMutex::new(None),
+        });
+        *inner.legacy_remote.lock().unwrap() =
+            legacy_remote(&env, &inner, legacy_routes, legacy_fetch)?;
         Ok(Self {
             view: View {
-                inner: Arc::new(Inner {
-                    host,
-                    configured_port: port,
-                    bound_port: AtomicU16::new(port),
-                    listening: AtomicBool::new(false),
-                    strict,
-                    router,
-                    handlers: StdMutex::new(Vec::new()),
-                    records: StdMutex::new(Vec::new()),
-                    not_found: StdMutex::new(None),
-                    on_error: StdMutex::new(None),
-                    get_path: StdMutex::new(get_path),
-                    legacy_remote: StdMutex::new(legacy_remote(&env, legacy_routes, legacy_fetch)?),
-                    running: Mutex::new(None),
-                    timer: StdMutex::new(None),
-                }),
-                base_path: "/".to_owned(),
+                inner,
+                core: core_server,
                 path: StdMutex::new("/".to_owned()),
             },
         })
@@ -533,39 +646,10 @@ impl Server {
 
     #[napi]
     pub fn route(&self, path: String, app: ClassInstance<Server>) -> Result<Self> {
-        let sub = self.base_path(path);
-        let child = &app.view;
-        let child_error = child.inner.on_error.lock().unwrap().clone();
-        let records = child.inner.records.lock().unwrap();
-        for record in records.iter() {
-            if !belongs_to(&record.base_path, &child.base_path) {
-                continue;
-            }
-            let on_error = if child_error.is_some() {
-                child_error.clone()
-            } else {
-                record.on_error.clone()
-            };
-            sub.view.inner.router.add(
-                &record.method,
-                &merge_path(&sub.view.base_path, &record.path),
-                sub.view.inner.handlers.lock().unwrap().len() as u32,
-            )?;
-            let handler = record.handler.clone();
-            sub.view
-                .inner
-                .handlers
-                .lock()
-                .unwrap()
-                .push(handler.clone());
-            sub.view.inner.records.lock().unwrap().push(RouteRecord {
-                method: record.method.clone(),
-                path: merge_path(&sub.view.base_path, &record.path),
-                base_path: sub.view.base_path.clone(),
-                handler,
-                on_error,
-            });
-        }
+        self.view
+            .core
+            .try_route(&path, &app.view.core)
+            .map_err(|error| Error::from_reason(error.to_string()))?;
         Ok(self.clone_view())
     }
 
@@ -574,7 +658,7 @@ impl Server {
         Self {
             view: View {
                 inner: self.view.inner.clone(),
-                base_path: merge_path(&self.view.base_path, &path),
+                core: self.view.core.base_path(&path),
                 path: StdMutex::new("/".to_owned()),
             },
         }
@@ -585,7 +669,12 @@ impl Server {
         ts_return_type = "Server"
     )]
     pub fn not_found(&self, env: Env, handler: Unknown) -> Result<Self> {
-        *self.view.inner.not_found.lock().unwrap() = Some(make_handler(&env, handler)?);
+        let handler = make_handler(&env, handler, &self.view.inner)?;
+        *self.view.inner.not_found_js.lock().unwrap() = Some(handler.clone());
+        self.view
+            .inner
+            .core
+            .set_not_found(Arc::new(JsNotFoundHandler(handler)));
         Ok(self.clone_view())
     }
 
@@ -594,20 +683,24 @@ impl Server {
         ts_return_type = "Server"
     )]
     pub fn on_error(&self, env: Env, handler: Unknown) -> Result<Self> {
-        *self.view.inner.on_error.lock().unwrap() = Some(make_handler(&env, handler)?);
+        let handler = make_handler(&env, handler, &self.view.inner)?;
+        self.view
+            .inner
+            .core
+            .set_on_error(Arc::new(JsErrorHandler(handler)));
         Ok(self.clone_view())
     }
 
     #[napi]
     pub fn mount(&self, env: Env, path: String, application: Unknown) -> Result<Self> {
-        let prefix = merge_path(&self.view.base_path, &path);
+        let prefix = merge_path(&self.view.core.base_path_str(), &path);
         let prefix = prefix.trim_end_matches('/').to_owned();
         let application = create_js_ref(&env, &application)?;
         let mounted: Function<CallArgs<(Unknown<'static>, Unknown<'static>)>, Unknown<'static>> =
             env.create_function_from_closure("mounted", move |ctx| {
                 invoke_mounted(ctx, &application, &prefix)
             })?;
-        let handler = make_handler(&env, function_to_unknown(&env, mounted)?)?;
+        let handler = make_handler(&env, function_to_unknown(&env, mounted)?, &self.view.inner)?;
         let pattern = merge_path(&path, "*");
         self.add_handler("ALL", &pattern, handler)?;
         Ok(self.clone_view())
@@ -789,7 +882,7 @@ impl Server {
         Self {
             view: View {
                 inner: self.view.inner.clone(),
-                base_path: self.view.base_path.clone(),
+                core: self.view.core.clone(),
                 path: StdMutex::new(self.view.path.lock().unwrap().clone()),
             },
         }
@@ -829,28 +922,14 @@ impl Server {
     }
 
     fn add_route(&self, env: &Env, method: &str, path: &str, handler: &Unknown) -> Result<()> {
-        self.add_handler(method, path, make_handler(env, *handler)?)
+        self.add_handler(method, path, make_handler(env, *handler, &self.view.inner)?)
     }
 
     fn add_handler(&self, method: &str, path: &str, handler: Arc<JsHandler>) -> Result<()> {
-        let full = merge_path(&self.view.base_path, path);
-        let id = self.view.inner.handlers.lock().unwrap().len() as u32;
-        self.view.inner.router.add(method, &full, id)?;
         self.view
-            .inner
-            .handlers
-            .lock()
-            .unwrap()
-            .push(handler.clone());
-        let on_error = self.view.inner.on_error.lock().unwrap().clone();
-        self.view.inner.records.lock().unwrap().push(RouteRecord {
-            method: method.to_owned(),
-            path: full,
-            base_path: self.view.base_path.clone(),
-            handler,
-            on_error,
-        });
-        Ok(())
+            .core
+            .try_add(method, path, handler)
+            .map_err(|error| Error::from_reason(error.to_string()))
     }
 }
 
@@ -871,29 +950,20 @@ fn constructor_name(env: &Env, value: &Unknown) -> String {
         .unwrap_or_default()
 }
 
-fn shared_router(env: &Env, value: Unknown) -> Result<SharedRouter> {
-    let name = constructor_name(env, &value);
-    let casted = match name.as_str() {
-        "RegExpRouter" => {
-            unsafe { ClassInstance::<RegExpRouter>::from_napi_value(env.raw(), value.raw()) }
-                .map(|router| SharedRouter::RegExp(router.inner.clone()))
+fn router_kind_of(env: &Env, value: Unknown) -> Result<core::RouterKind> {
+    // The router instance selects matching semantics; the route table
+    // itself lives in the core server.
+    match constructor_name(env, &value).as_str() {
+        "RegExpRouter" => Ok(core::RouterKind::RegExp),
+        "TrieRouter" => Ok(core::RouterKind::Trie),
+        "SmartRouter" => Ok(core::RouterKind::Smart),
+        _ => {
+            clear_exception(env);
+            Err(Error::from_reason(
+                "router must be a RegExpRouter, TrieRouter, or SmartRouter",
+            ))
         }
-        "TrieRouter" => {
-            unsafe { ClassInstance::<TrieRouter>::from_napi_value(env.raw(), value.raw()) }
-                .map(|router| SharedRouter::Trie(router.inner.clone()))
-        }
-        "SmartRouter" => {
-            unsafe { ClassInstance::<SmartRouter>::from_napi_value(env.raw(), value.raw()) }
-                .map(|router| SharedRouter::Smart(router.inner.clone()))
-        }
-        _ => Err(Error::from_reason(
-            "router must be a RegExpRouter, TrieRouter, or SmartRouter",
-        )),
-    };
-    if casted.is_err() {
-        clear_exception(env);
     }
-    casted
 }
 
 struct JsRef {
@@ -974,7 +1044,7 @@ fn rewrite_mount_url(url: &str, prefix: &str) -> String {
 
 fn as_remote(function: Function<String, Unknown>) -> Result<RemoteFn> {
     let function = unsafe {
-        std::mem::transmute::<Function<String, Unknown>, Function<String, Promise<String>>>(
+        std::mem::transmute::<Function<String, Unknown>, Function<String, Promise<HandlerReply>>>(
             function,
         )
     };
@@ -992,13 +1062,21 @@ fn store_fn(env: &Env, value: Unknown) -> Result<UserFn> {
     unsafe { FunctionRef::from_napi_value(env.raw(), value.raw()) }
 }
 
-fn make_handler(env: &Env, value: Unknown) -> Result<Arc<JsHandler>> {
+fn make_handler(env: &Env, value: Unknown, inner: &Arc<Inner>) -> Result<Arc<JsHandler>> {
     let direct = store_fn(env, value)?;
     let owned = store_fn_raw(env, &direct)?;
-    let adapter: Function<String, Unknown> =
-        env.create_function_from_closure("handler", move |ctx| invoke_handler(ctx, &owned))?;
+    let pending = inner.pending.clone();
+    let adapter_pending = pending.clone();
+    let adapter: Function<String, Unknown> = env
+        .create_function_from_closure("handler", move |ctx| {
+            invoke_handler(ctx, &owned, &adapter_pending)
+        })?;
     let remote = as_remote(adapter)?;
-    Ok(Arc::new(JsHandler { direct, remote }))
+    Ok(Arc::new(JsHandler {
+        direct,
+        remote,
+        pending,
+    }))
 }
 
 fn store_fn_raw(env: &Env, reference: &UserFn) -> Result<UserFn> {
@@ -1061,151 +1139,154 @@ fn rewrite_mounted_request(env: &Env, request: &Unknown, prefix: &str) -> Result
     Ok(own(ctor.new_instance(CallArgs((rewritten, *request)))?))
 }
 
-fn invoke_handler(ctx: FunctionCallContext, handler: &UserFn) -> Result<Unknown<'static>> {
+fn invoke_handler(
+    ctx: FunctionCallContext,
+    handler: &UserFn,
+    pending: &Arc<PendingRegistry>,
+) -> Result<Unknown<'static>> {
     let payload: String = ctx.first_arg()?;
-    let value: Value = serde_json::from_str(&payload).unwrap_or(Value::Null);
-    let sid = value.get("sid").and_then(Value::as_u64).unwrap_or(0);
-    let slot = value.get("slot").and_then(Value::as_u64).unwrap_or(0) as usize;
-    let kind = value.get("kind").and_then(Value::as_str).unwrap_or("route");
-    let context = build_context(ctx.env, sid)?;
-    let next = make_next(ctx.env, sid, slot)?;
-    let func = handler.borrow_back(ctx.env)?;
-    let result = if kind == "error" {
-        let message = value
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("error");
-        let error = js_error(ctx.env, message)?;
-        func.call(CallArgs((
-            to_static(error),
-            to_static(context.to_unknown()),
-        )))?
-    } else {
-        func.call(CallArgs((to_static(context.to_unknown()), to_static(next))))?
+    let id: u64 = payload.parse().unwrap_or(0);
+    let Some(invocation) = pending.invocations.lock().unwrap().remove(&id) else {
+        return Err(Error::from_reason("request finished"));
     };
-    promise_json(ctx.env, result)
+    let context = build_context(ctx.env, &invocation.ctx)?;
+    let func = handler.borrow_back(ctx.env)?;
+    let result = match &invocation.kind {
+        InvocationKind::Error(message) => {
+            let error = js_error(ctx.env, message)?;
+            func.call(CallArgs((
+                to_static(error),
+                to_static(context.to_unknown()),
+            )))?
+        }
+        InvocationKind::Route => {
+            let next = match invocation.next {
+                Some(next) => make_next(
+                    ctx.env,
+                    invocation.ctx.clone(),
+                    next,
+                    invocation.called_next.clone(),
+                )?,
+                None => undefined(ctx.env)?,
+            };
+            func.call(CallArgs((to_static(context.to_unknown()), to_static(next))))?
+        }
+    };
+    promise_reply(ctx.env, result)
 }
 
-fn make_next(env: &Env, sid: u64, slot: usize) -> Result<Unknown<'static>> {
-    let next: Function<(), Unknown<'static>> =
+fn make_next(
+    env: &Env,
+    ctx: CoreContext<JsEnv>,
+    next: CoreNext<JsEnv>,
+    called_next: Arc<AtomicBool>,
+) -> Result<Unknown<'static>> {
+    let slot = StdMutex::new(Some((ctx, next)));
+    let next_fn: Function<(), Unknown<'static>> =
         env.create_function_from_closure("next", move |ctx| {
-            let Some(session) = sessions().lock().unwrap().get(&sid).cloned() else {
-                return Err(Error::from_reason("request finished"));
-            };
-            if slot < session.slots.len()
-                && session.slots[slot].called_next.swap(true, Ordering::SeqCst)
-            {
+            if called_next.swap(true, Ordering::SeqCst) {
                 return Err(Error::from_reason("next() called multiple times"));
             }
+            let Some((core_ctx, core_next)) = slot.lock().unwrap().take() else {
+                return Err(Error::from_reason("next() called multiple times"));
+            };
             let promise = ctx.env.spawn_future(async move {
-                run_slot(session, slot + 1).await?;
+                core_next.run(core_ctx).await;
                 Ok(())
             })?;
             Ok(own(promise.to_unknown()))
         })?;
-    Ok(own(next.to_unknown()))
+    Ok(own(next_fn.to_unknown()))
 }
 
-fn build_context(env: &Env, sid: u64) -> Result<Object<'static>> {
+fn build_context(env: &Env, ctx: &CoreContext<JsEnv>) -> Result<Object<'static>> {
     let mut object = Object::new(env)?;
-    let session = sessions().lock().unwrap().get(&sid).cloned();
-    let Some(session) = session else {
-        return Ok(object);
-    };
-    let state = session.state.lock().unwrap();
-    let method = state.method.clone();
-    let url = state.url.clone();
-    let path = state.path.clone();
-    let headers = state.headers.clone();
-    let body = state.body.clone();
-    let params = state.params.clone();
-    let env_value = state.env.clone();
+    let req = &ctx.req;
+    let state = ctx.env.state.clone();
+
+    let mut req_object = Object::new(env)?;
+    req_object.set_named_property("method", req.method.clone())?;
+    req_object.set_named_property("url", req.url.clone())?;
+    req_object.set_named_property("path", req.path.clone())?;
+    let raw = build_raw_request(env, &req.url, &req.method, &req.headers, &req.body)?;
+    req_object.set_named_property("raw", raw)?;
+    let params = req.params.clone();
+    let param: Function<(), Unknown<'static>> =
+        env.create_function_from_closure("param", move |ctx| param_value(ctx, &params))?;
+    req_object.set_named_property("param", param)?;
+    let url = req.url.clone();
+    let query: Function<(), Unknown<'static>> =
+        env.create_function_from_closure("query", move |ctx| query_value(ctx, &url))?;
+    req_object.set_named_property("query", query)?;
+    let headers = req.headers.clone();
+    let header: Function<(), Unknown<'static>> =
+        env.create_function_from_closure("header", move |ctx| header_value(ctx, &headers))?;
+    req_object.set_named_property("header", header)?;
+    attach_body_method(env, &mut req_object, "text")?;
+    attach_body_method(env, &mut req_object, "json")?;
+    attach_body_method(env, &mut req_object, "arrayBuffer")?;
+    attach_body_method(env, &mut req_object, "blob")?;
+    attach_body_method(env, &mut req_object, "formData")?;
+    object.set_named_property("req", req_object)?;
+    object.set_named_property("env", json_to_js(env, &ctx.env.env_value)?)?;
     let execution = state
+        .lock()
+        .unwrap()
         .execution
         .as_ref()
         .and_then(|reference| reference.get(env).ok());
-    drop(state);
-
-    let mut req = Object::new(env)?;
-    req.set_named_property("method", method.clone())?;
-    req.set_named_property("url", url.clone())?;
-    req.set_named_property("path", path)?;
-    let raw = build_raw_request(env, &url, &method, &headers, &body)?;
-    req.set_named_property("raw", raw)?;
-    let params_for_call = params.clone();
-    let param: Function<(), Unknown<'static>> =
-        env.create_function_from_closure("param", move |ctx| param_value(ctx, &params_for_call))?;
-    req.set_named_property("param", param)?;
-    let query: Function<(), Unknown<'static>> = env.create_function_from_closure("query", {
-        let url = url.clone();
-        move |ctx| query_value(ctx, &url)
-    })?;
-    req.set_named_property("query", query)?;
-    let header: Function<(), Unknown<'static>> = env.create_function_from_closure("header", {
-        let headers = headers.clone();
-        move |ctx| header_value(ctx, &headers)
-    })?;
-    req.set_named_property("header", header)?;
-    attach_body_method(env, &mut req, "text")?;
-    attach_body_method(env, &mut req, "json")?;
-    attach_body_method(env, &mut req, "arrayBuffer")?;
-    attach_body_method(env, &mut req, "blob")?;
-    attach_body_method(env, &mut req, "formData")?;
-    object.set_named_property("req", req)?;
-    object.set_named_property("env", json_to_js(env, &env_value)?)?;
-    if let Some(execution) = execution {
-        object.set_named_property("executionCtx", execution)?;
-    } else {
-        object.set_named_property("executionCtx", undefined(env)?)?;
+    match execution {
+        Some(execution) => object.set_named_property("executionCtx", execution)?,
+        None => object.set_named_property("executionCtx", undefined(env)?)?,
     }
-    object.set_named_property(
-        "finalized",
-        sessions()
-            .lock()
-            .unwrap()
-            .get(&sid)
-            .map(|session| session.state.lock().unwrap().finalized)
-            .unwrap_or(false),
-    )?;
-    attach_context_methods(env, &mut object, sid)?;
+    object.set_named_property("finalized", state.lock().unwrap().finalized)?;
+    attach_context_methods(env, &mut object, ctx)?;
     Ok(object)
 }
 
-fn attach_context_methods(env: &Env, object: &mut Object, sid: u64) -> Result<()> {
+fn attach_context_methods(env: &Env, object: &mut Object, ctx: &CoreContext<JsEnv>) -> Result<()> {
+    let state = ctx.env.state.clone();
+    let text_state = state.clone();
     let text: Function<(), Unknown<'static>> = env
         .create_function_from_closure("text", move |ctx| {
-            text_response(ctx, sid, "text/plain; charset=UTF-8", false)
+            text_response(ctx, &text_state, "text/plain; charset=UTF-8", false)
         })?;
     object.set_named_property("text", text)?;
+    let json_state = state.clone();
     let json_fn: Function<(), Unknown<'static>> = env
         .create_function_from_closure("json", move |ctx| {
-            text_response(ctx, sid, "application/json", true)
+            text_response(ctx, &json_state, "application/json", true)
         })?;
     object.set_named_property("json", json_fn)?;
+    let html_state = state.clone();
     let html: Function<(), Unknown<'static>> = env
         .create_function_from_closure("html", move |ctx| {
-            text_response(ctx, sid, "text/html; charset=UTF-8", false)
+            text_response(ctx, &html_state, "text/html; charset=UTF-8", false)
         })?;
     object.set_named_property("html", html)?;
+    let body_state = state.clone();
     let body: Function<(), Unknown<'static>> =
-        env.create_function_from_closure("body", move |ctx| body_response(ctx, sid))?;
+        env.create_function_from_closure("body", move |ctx| body_response(ctx, &body_state))?;
     object.set_named_property("body", body)?;
-    let redirect: Function<(), Unknown<'static>> =
-        env.create_function_from_closure("redirect", move |ctx| redirect_response(ctx, sid))?;
+    let redirect_state = state.clone();
+    let redirect: Function<(), Unknown<'static>> = env
+        .create_function_from_closure("redirect", move |ctx| {
+            redirect_response(ctx, &redirect_state)
+        })?;
     object.set_named_property("redirect", redirect)?;
+    let status_state = state.clone();
     let status_fn: Function<(), Unknown<'static>> =
         env.create_function_from_closure("status", move |ctx| {
             let code: u16 = ctx.first_arg()?;
-            if let Some(session) = sessions().lock().unwrap().get(&sid).cloned() {
-                let mut state = session.state.lock().unwrap();
-                state.status = code;
-                if state.finalized {
-                    state.res_status = code;
-                }
+            let mut state = status_state.lock().unwrap();
+            state.status = code;
+            if state.finalized {
+                state.res_status = code;
             }
             Ok(own(ctx.this::<Object>()?.to_unknown()))
         })?;
     object.set_named_property("status", status_fn)?;
+    let header_state = state.clone();
     let header_fn: Function<(), Unknown<'static>> =
         env.create_function_from_closure("header", move |ctx| {
             let name: String = ctx.get(0)?;
@@ -1215,63 +1296,58 @@ fn attach_context_methods(env: &Env, object: &mut Object, sid: u64) -> Result<()
                 .ok()
                 .and_then(|options| options.get_named_property::<bool>("append").ok())
                 .unwrap_or(false);
-            if let Some(session) = sessions().lock().unwrap().get(&sid).cloned() {
-                let mut state = session.state.lock().unwrap();
-                state.wrote = true;
-                header_set(&mut state.pending, &name, &value, append);
-                if state.finalized {
-                    header_set(&mut state.res_headers, &name, &value, append);
-                }
+            let mut state = header_state.lock().unwrap();
+            state.wrote = true;
+            header_set(&mut state.pending, &name, &value, append);
+            if state.finalized {
+                header_set(&mut state.res_headers, &name, &value, append);
             }
             Ok(own(ctx.this::<Object>()?.to_unknown()))
         })?;
     object.set_named_property("header", header_fn)?;
+    let set_state = state.clone();
     let set_fn: Function<(), Unknown<'static>> =
         env.create_function_from_closure("set", move |ctx| {
             let key: String = ctx.get(0)?;
             let value: Unknown = ctx.get(1)?;
             let json = js_to_json(ctx.env, &value).unwrap_or(Value::Null);
-            if let Some(session) = sessions().lock().unwrap().get(&sid).cloned() {
-                session.state.lock().unwrap().vars.insert(key, json);
-            }
+            set_state.lock().unwrap().vars.insert(key, json);
             Ok(own(undefined(ctx.env)?))
         })?;
     object.set_named_property("set", set_fn)?;
+    let get_state = state.clone();
     let get_fn: Function<(), Unknown<'static>> =
         env.create_function_from_closure("get", move |ctx| {
             let key: String = ctx.first_arg()?;
-            let value = sessions()
+            let value = get_state
                 .lock()
                 .unwrap()
-                .get(&sid)
-                .and_then(|session| session.state.lock().unwrap().vars.get(&key).cloned())
+                .vars
+                .get(&key)
+                .cloned()
                 .unwrap_or(Value::Null);
             json_to_js(ctx.env, &value)
         })?;
     object.set_named_property("get", get_fn)?;
+    let not_found_ctx = ctx.clone();
     let not_found_fn: Function<(), Unknown<'static>> =
         env.create_function_from_closure("notFound", move |ctx| {
-            let Some(session) = sessions().lock().unwrap().get(&sid).cloned() else {
+            let Some(handler) = not_found_ctx.env.not_found.clone() else {
                 return web_response(ctx.env, 404, Vec::new(), b"404 Not Found".to_vec());
             };
-            if let Some(handler) = session.not_found.clone() {
-                let context = build_context(ctx.env, sid)?;
-                let func = handler.direct.borrow_back(ctx.env)?;
-                let missing = undefined(ctx.env)?;
-                return Ok(own(func.call(CallArgs((
-                    to_static(context.to_unknown()),
-                    to_static(missing),
-                )))?));
-            }
-            web_response(ctx.env, 404, Vec::new(), b"404 Not Found".to_vec())
+            let context = build_context(ctx.env, &not_found_ctx)?;
+            let func = handler.direct.borrow_back(ctx.env)?;
+            let missing = undefined(ctx.env)?;
+            Ok(own(func.call(CallArgs((
+                to_static(context.to_unknown()),
+                to_static(missing),
+            )))?))
         })?;
     object.set_named_property("notFound", not_found_fn)?;
+    let res_state = state.clone();
     let res_fn: Function<(), Unknown<'static>> =
         env.create_function_from_closure("res", move |ctx| {
-            let Some(session) = sessions().lock().unwrap().get(&sid).cloned() else {
-                return Err(Error::from_reason("Context is not finalized"));
-            };
-            let state = session.state.lock().unwrap();
+            let state = res_state.lock().unwrap();
             if !state.finalized {
                 return Err(Error::from_reason("Context is not finalized"));
             }
@@ -1288,7 +1364,7 @@ fn attach_context_methods(env: &Env, object: &mut Object, sid: u64) -> Result<()
 
 fn text_response(
     ctx: FunctionCallContext,
-    sid: u64,
+    state: &Arc<StdMutex<JsState>>,
     content_type: &str,
     json_body: bool,
 ) -> Result<Unknown<'static>> {
@@ -1299,8 +1375,11 @@ fn text_response(
     } else {
         ctx.first_arg::<String>()?
     };
-    let status = ctx.get::<u16>(1).unwrap_or_else(|_| current_status(sid));
-    let mut headers = current_pending(sid);
+    let (current, mut headers) = {
+        let state = state.lock().unwrap();
+        (state.status, state.pending.clone())
+    };
+    let status = ctx.get::<u16>(1).unwrap_or(current);
     if !headers
         .iter()
         .any(|(key, _)| key.eq_ignore_ascii_case("content-type"))
@@ -1310,10 +1389,16 @@ fn text_response(
     web_response(ctx.env, status, headers, body.into_bytes())
 }
 
-fn body_response(ctx: FunctionCallContext, sid: u64) -> Result<Unknown<'static>> {
+fn body_response(
+    ctx: FunctionCallContext,
+    state: &Arc<StdMutex<JsState>>,
+) -> Result<Unknown<'static>> {
     let data: String = ctx.first_arg()?;
-    let status = ctx.get::<u16>(1).unwrap_or_else(|_| current_status(sid));
-    let mut headers = current_pending(sid);
+    let (current, mut headers) = {
+        let state = state.lock().unwrap();
+        (state.status, state.pending.clone())
+    };
+    let status = ctx.get::<u16>(1).unwrap_or(current);
     if let Ok(extra) = ctx.get::<Unknown>(2)
         && let Ok(json) = js_to_json(ctx.env, &extra)
         && let Some(map) = json.as_object()
@@ -1327,11 +1412,14 @@ fn body_response(ctx: FunctionCallContext, sid: u64) -> Result<Unknown<'static>>
     web_response(ctx.env, status, headers, data.into_bytes())
 }
 
-fn redirect_response(ctx: FunctionCallContext, sid: u64) -> Result<Unknown<'static>> {
+fn redirect_response(
+    ctx: FunctionCallContext,
+    state: &Arc<StdMutex<JsState>>,
+) -> Result<Unknown<'static>> {
     let url: String = ctx.first_arg()?;
     let status = ctx.get::<u16>(1).unwrap_or(302);
     let _ = URL::parse_with_base(&url);
-    let mut headers = current_pending(sid);
+    let mut headers = state.lock().unwrap().pending.clone();
     header_set(&mut headers, "location", &url, false);
     web_response(ctx.env, status, headers, Vec::new())
 }
@@ -1345,24 +1433,6 @@ impl URL {
             Err(Error::from_reason("invalid redirect status"))
         }
     }
-}
-
-fn current_status(sid: u64) -> u16 {
-    sessions()
-        .lock()
-        .unwrap()
-        .get(&sid)
-        .map(|session| session.state.lock().unwrap().status)
-        .unwrap_or(200)
-}
-
-fn current_pending(sid: u64) -> Vec<(String, String)> {
-    sessions()
-        .lock()
-        .unwrap()
-        .get(&sid)
-        .map(|session| session.state.lock().unwrap().pending.clone())
-        .unwrap_or_default()
 }
 
 fn attach_body_method(env: &Env, req: &mut Object, name: &str) -> Result<()> {
@@ -1461,188 +1531,6 @@ fn header_value(
     }
 }
 
-async fn run_slot(session: Arc<Session>, position: usize) -> Result<()> {
-    let current = session.index.load(Ordering::SeqCst);
-    if position as i32 <= current {
-        return Err(Error::from_reason("next() called multiple times"));
-    }
-    session.index.store(position as i32, Ordering::SeqCst);
-    if position >= session.slots.len() {
-        return run_not_found(session).await;
-    }
-    {
-        let mut state = session.state.lock().unwrap();
-        state.params = session.slots[position].params.clone();
-    }
-    let sid = session_id_of(&session);
-    let payload = json!({ "sid": sid, "slot": position, "kind": "route" }).to_string();
-    let outcome = session.slots[position]
-        .handler
-        .remote
-        .call_async_catch(payload)
-        .await;
-    let outcome = match outcome {
-        Ok(promise) => promise.await,
-        Err(error) => Err(error),
-    };
-    match outcome {
-        Ok(body) => apply_handler_json(&session, position, &body),
-        Err(error) => run_on_error(&session, position, &error_message(&error)).await,
-    }
-}
-
-fn apply_handler_json(session: &Session, position: usize, body: &str) -> Result<()> {
-    let value: Value = serde_json::from_str(body).unwrap_or(Value::Null);
-    let kind = value.get("kind").and_then(Value::as_str).unwrap_or("empty");
-    if kind == "response" {
-        let mut state = session.state.lock().unwrap();
-        if !state.finalized {
-            let status = value.get("status").and_then(Value::as_u64).unwrap_or(200) as u16;
-            let headers = json_headers(value.get("headers"));
-            let bytes = value
-                .get("body")
-                .and_then(Value::as_str)
-                .and_then(|text| STANDARD.decode(text).ok())
-                .unwrap_or_default();
-            finalize(&mut state, status, headers, bytes);
-        }
-        return Ok(());
-    }
-    let called_next = session.slots[position].called_next.load(Ordering::SeqCst);
-    let finalized = session.state.lock().unwrap().finalized;
-    if !finalized && !called_next {
-        return Err(Error::from_reason(NOT_FINALIZED));
-    }
-    Ok(())
-}
-
-async fn run_not_found(session: Arc<Session>) -> Result<()> {
-    let Some(handler) = session.not_found.clone() else {
-        let mut state = session.state.lock().unwrap();
-        if !state.finalized {
-            finalize(
-                &mut state,
-                404,
-                vec![("content-type".into(), "text/plain; charset=UTF-8".into())],
-                b"404 Not Found".to_vec(),
-            );
-        }
-        return Ok(());
-    };
-    let sid = session_id_of(&session);
-    let payload = json!({ "sid": sid, "slot": 0, "kind": "notFound" }).to_string();
-    let outcome = match handler.remote.call_async_catch(payload).await {
-        Ok(promise) => promise.await,
-        Err(error) => Err(error),
-    };
-    match outcome {
-        Ok(body) => {
-            let value: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-            if value.get("kind").and_then(Value::as_str) == Some("response") {
-                let mut state = session.state.lock().unwrap();
-                if !state.finalized {
-                    let status = value.get("status").and_then(Value::as_u64).unwrap_or(404) as u16;
-                    finalize(
-                        &mut state,
-                        status,
-                        json_headers(value.get("headers")),
-                        decode_body(&value),
-                    );
-                }
-            }
-            Ok(())
-        }
-        Err(error) => {
-            run_on_error(
-                &session,
-                session.slots.len().saturating_sub(1),
-                &error_message(&error),
-            )
-            .await
-        }
-    }
-}
-
-async fn run_on_error(session: &Session, position: usize, message: &str) -> Result<()> {
-    let handler = session
-        .slots
-        .get(position)
-        .and_then(|slot| slot.on_error.clone())
-        .or_else(|| session.on_error.clone());
-    let Some(handler) = handler else {
-        let mut state = session.state.lock().unwrap();
-        state.finalized = false;
-        finalize(
-            &mut state,
-            500,
-            vec![("content-type".into(), "text/plain; charset=UTF-8".into())],
-            b"Internal Server Error".to_vec(),
-        );
-        return Ok(());
-    };
-    let sid = session_id_of(session);
-    let payload =
-        json!({ "sid": sid, "slot": position, "kind": "error", "message": message }).to_string();
-    let outcome = match handler.remote.call_async_catch(payload).await {
-        Ok(promise) => promise.await,
-        Err(error) => Err(error),
-    };
-    match outcome {
-        Ok(body) => {
-            let value: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-            let mut state = session.state.lock().unwrap();
-            state.finalized = false;
-            if value.get("kind").and_then(Value::as_str) == Some("response") {
-                let status = value.get("status").and_then(Value::as_u64).unwrap_or(500) as u16;
-                finalize(
-                    &mut state,
-                    status,
-                    json_headers(value.get("headers")),
-                    decode_body(&value),
-                );
-            } else {
-                finalize(
-                    &mut state,
-                    500,
-                    Vec::new(),
-                    b"Internal Server Error".to_vec(),
-                );
-            }
-            Ok(())
-        }
-        Err(_) => {
-            let mut state = session.state.lock().unwrap();
-            state.finalized = false;
-            finalize(
-                &mut state,
-                500,
-                Vec::new(),
-                b"Internal Server Error".to_vec(),
-            );
-            Ok(())
-        }
-    }
-}
-
-fn finalize(state: &mut State, status: u16, mut headers: Vec<(String, String)>, body: Vec<u8>) {
-    if state.finalized {
-        return;
-    }
-    if state.wrote && status != 0 {
-        for (key, value) in state.pending.clone() {
-            header_set(&mut headers, &key, &value, false);
-        }
-    }
-    state.finalized = true;
-    state.res_status = if status == 0 { 500 } else { status };
-    state.res_headers = headers;
-    state.res_body = body;
-}
-
-fn session_id_of(session: &Session) -> u64 {
-    session.id
-}
-
 fn header_set(headers: &mut Vec<(String, String)>, name: &str, value: &str, append: bool) {
     if append {
         if let Some((_, existing)) = headers
@@ -1657,32 +1545,6 @@ fn header_set(headers: &mut Vec<(String, String)>, name: &str, value: &str, appe
         headers.retain(|(key, _)| !key.eq_ignore_ascii_case(name));
     }
     headers.push((name.to_owned(), value.to_owned()));
-}
-
-fn json_headers(value: Option<&Value>) -> Vec<(String, String)> {
-    value
-        .and_then(Value::as_array)
-        .map(|pairs| {
-            pairs
-                .iter()
-                .filter_map(|pair| {
-                    let pair = pair.as_array()?;
-                    Some((
-                        pair.first()?.as_str()?.to_owned(),
-                        pair.get(1)?.as_str()?.to_owned(),
-                    ))
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn decode_body(value: &Value) -> Vec<u8> {
-    value
-        .get("body")
-        .and_then(Value::as_str)
-        .and_then(|text| STANDARD.decode(text).ok())
-        .unwrap_or_default()
 }
 
 fn error_message(error: &Error) -> String {
@@ -1724,10 +1586,6 @@ fn merge_path(base: &str, sub: &str) -> String {
     }
 }
 
-fn belongs_to(record_base: &str, app_base: &str) -> bool {
-    app_base == "/" || record_base == app_base || record_base.starts_with(&format!("{app_base}/"))
-}
-
 fn try_decode_query(value: &str) -> String {
     // application/x-www-form-urlencoded treats + as a space. Percent-decoding
     // happens after that replacement, so %2B stays a literal plus. Path
@@ -1747,7 +1605,20 @@ fn promise_of(env: &Env, value: Unknown) -> Result<Unknown<'static>> {
     Ok(own(resolve.apply(ctor, value)?))
 }
 
-fn promise_json(env: &Env, value: Unknown) -> Result<Unknown<'static>> {
+fn reply_value(env: &Env, reply: HandlerReply) -> Result<Unknown<'static>> {
+    let raw = unsafe { ToNapiValue::to_napi_value(env.raw(), reply)? };
+    Ok(own(unsafe { Unknown::from_napi_value(env.raw(), raw)? }))
+}
+
+fn empty_reply(env: &Env, kind: &str) -> Result<Unknown<'static>> {
+    reply_value(
+        env,
+        (kind.to_owned(), 0, Vec::new(), Buffer::from(Vec::new())),
+    )
+}
+
+/// Adopt the handler's return value as a promise of a plain-data reply.
+fn promise_reply(env: &Env, value: Unknown) -> Result<Unknown<'static>> {
     let adopted = promise_of(env, value)?;
     let adopted_object: Object = unsafe { Object::from_napi_value(env.raw(), adopted.raw())? };
     let then: Function<(), Unknown<'static>> =
@@ -1759,11 +1630,11 @@ fn promise_json(env: &Env, value: Unknown) -> Result<Unknown<'static>> {
 
 fn encode_handler_value(ctx: FunctionCallContext) -> Result<Unknown<'static>> {
     if ctx.length() == 0 || is_undefined(ctx.env, ctx.get::<Unknown>(0).ok()) {
-        return Ok(own(js_string(ctx.env, r#"{"kind":"empty"}"#)?));
+        return empty_reply(ctx.env, "empty");
     }
     let value: Unknown = ctx.get(0)?;
     if !is_response(ctx.env, &value)? {
-        return Ok(own(js_string(ctx.env, r#"{"kind":"empty"}"#)?));
+        return empty_reply(ctx.env, "empty");
     }
     let response: Object = unsafe { Object::from_napi_value(ctx.env.raw(), value.raw())? };
     let status = response.get_named_property::<u16>("status").unwrap_or(200);
@@ -1772,13 +1643,20 @@ fn encode_handler_value(ctx: FunctionCallContext) -> Result<Unknown<'static>> {
     let bytes_promise = array_buffer.apply(response, ())?;
     let bytes_object: Object =
         unsafe { Object::from_napi_value(ctx.env.raw(), bytes_promise.raw())? };
-    let then: Function<(), Unknown<'static>> = ctx.env.create_function_from_closure("bytes", move |ctx| {
-        let buffer: ArrayBuffer = ctx.first_arg()?;
-        let bytes: &[u8] = buffer.as_ref();
-        let encoded = STANDARD.encode(bytes);
-        let payload = json!({ "kind": "response", "status": status, "headers": headers, "body": encoded }).to_string();
-        Ok(own(js_string(ctx.env, &payload)?))
-    })?;
+    let then: Function<(), Unknown<'static>> =
+        ctx.env.create_function_from_closure("bytes", move |ctx| {
+            let buffer: ArrayBuffer = ctx.first_arg()?;
+            let bytes: &[u8] = buffer.as_ref();
+            reply_value(
+                ctx.env,
+                (
+                    "response".to_owned(),
+                    status,
+                    headers.clone(),
+                    Buffer::from(bytes.to_vec()),
+                ),
+            )
+        })?;
     let then_fn: Function<Function<(), Unknown<'static>>, Unknown> =
         bytes_object.get_named_property("then")?;
     then_fn.apply(bytes_object, then)
@@ -1924,14 +1802,9 @@ fn dispatch_prepared(
         }
     }
     let inner = server.view.inner.clone();
-    let strict = inner.strict;
-    if !strict && prepared.path.len() > 1 && prepared.path.ends_with('/') {
-        prepared.path.pop();
-    }
     let env_value = env_value.unwrap_or(Value::Null);
-    let future_prepared = prepared.clone();
     let promise = env.spawn_future_with_callback(
-        async move { dispatch_inner(inner, future_prepared, env_value, execution).await },
+        async move { dispatch_inner(inner, prepared, env_value, execution).await },
         finish_wire,
     )?;
     Ok(own(promise.to_unknown()))
@@ -1951,9 +1824,13 @@ struct Wire {
     headers: Vec<(String, String)>,
     body: Vec<u8>,
     head: bool,
+    head_content_length: Option<usize>,
     execution: Option<JsRef>,
 }
 
+/// One dispatch through the core. The legacy `routes`/`fetch` options are
+/// a fallback only: consulted when no core route or middleware matches,
+/// exactly as before, because `server.test.ts` depends on them.
 async fn dispatch_inner(
     inner: Arc<Inner>,
     prepared: Prepared,
@@ -1961,90 +1838,35 @@ async fn dispatch_inner(
     execution: Option<JsRef>,
 ) -> Result<Wire> {
     let head = prepared.method.eq_ignore_ascii_case("HEAD");
-    let specific = inner
-        .router
-        .match_route("HEAD", &prepared.path)
-        .iter()
-        .any(|route| route.method == "HEAD");
-    let method = if head && specific {
-        "HEAD"
-    } else if head {
-        "GET"
-    } else {
-        prepared.method.as_str()
-    };
-    let matched = inner.router.match_route(method, &prepared.path);
-    if matched.is_empty()
+    if !inner.core.has_match(&prepared.method, &prepared.path)
         && let Some(wire) = call_legacy(&inner, &prepared).await?
     {
         return Ok(wire);
     }
-    let handlers = inner.handlers.lock().unwrap().clone();
-    let records = inner.records.lock().unwrap().clone();
-    let mut slots = Vec::new();
-    for route in matched {
-        let Some(handler) = handlers.get(route.handler as usize).cloned() else {
-            continue;
-        };
-        let on_error = records
-            .iter()
-            .find(|record| Arc::ptr_eq(&record.handler, &handler))
-            .and_then(|record| record.on_error.clone());
-        slots.push(Slot {
-            handler,
-            params: route.params,
-            on_error,
-            called_next: AtomicBool::new(false),
-        });
-    }
-    drop(handlers);
-    drop(records);
-    let sid = next_session_id();
-    let session = Arc::new(Session {
-        id: sid,
-        state: StdMutex::new(State {
-            method: prepared.method.clone(),
-            url: prepared.url,
-            path: prepared.path,
-            headers: prepared.headers,
-            body: prepared.body,
-            params: HashMap::new(),
-            env: env_value,
-            execution,
-            vars: HashMap::new(),
-            status: 200,
-            pending: Vec::new(),
-            wrote: false,
-            finalized: false,
-            res_status: 200,
-            res_headers: Vec::new(),
-            res_body: Vec::new(),
-        }),
-        slots,
-        not_found: inner.not_found.lock().unwrap().clone(),
-        on_error: inner.on_error.lock().unwrap().clone(),
-        index: AtomicI32::new(-1),
-    });
-    sessions().lock().unwrap().insert(sid, session.clone());
-    let result = run_slot(session.clone(), 0).await;
-    if result.is_err() {
-        let _ = run_on_error(&session, 0, &error_message(&result.unwrap_err())).await;
-    }
-    if !session.state.lock().unwrap().finalized {
-        let _ = run_not_found(session.clone()).await;
-    }
-    let mut state = session.state.lock().unwrap();
-    let execution = state.execution.take();
-    let wire = Wire {
-        status: state.res_status,
-        headers: state.res_headers.clone(),
-        body: state.res_body.clone(),
-        head,
+    let state = Arc::new(StdMutex::new(JsState {
+        status: 200,
         execution,
-    };
-    drop(state);
-    sessions().lock().unwrap().remove(&sid);
-    Ok(wire)
+        ..JsState::default()
+    }));
+    let env = Arc::new(JsEnv {
+        env_value,
+        state: state.clone(),
+        not_found: inner.not_found_js.lock().unwrap().clone(),
+    });
+    let mut request = core::Request::new(&prepared.method, &prepared.url);
+    request.path = prepared.path;
+    request.headers = prepared.headers;
+    request.body = prepared.body;
+    let response = inner.core.dispatch(request, env).await;
+    let execution = state.lock().unwrap().execution.take();
+    Ok(Wire {
+        status: response.status,
+        headers: response.headers,
+        body: response.body,
+        head,
+        head_content_length: response.head_content_length,
+        execution,
+    })
 }
 
 fn legacy_score(pattern: &str) -> i32 {
@@ -2086,6 +1908,7 @@ fn match_legacy(pattern: &str, path: &str) -> Option<HashMap<String, String>> {
 
 fn legacy_remote(
     env: &Env,
+    inner: &Arc<Inner>,
     routes: Vec<(String, JsRef)>,
     fetch: Option<UserFn>,
 ) -> Result<Option<Arc<RemoteFn>>> {
@@ -2093,17 +1916,24 @@ fn legacy_remote(
         return Ok(None);
     }
     let table = Arc::new(LegacyTable { routes, fetch });
+    let pending = inner.pending.clone();
     let adapter: Function<String, Unknown> =
         env.create_function_from_closure("legacy", move |ctx| {
             let payload: String = ctx.first_arg()?;
-            dispatch_legacy(ctx.env, &table, &payload)
+            let id: u64 = payload.parse().unwrap_or(0);
+            let Some(prepared) = pending.legacy.lock().unwrap().remove(&id) else {
+                return Err(Error::from_reason("request finished"));
+            };
+            dispatch_legacy(ctx.env, &table, &prepared)
         })?;
     Ok(Some(Arc::new(as_remote(adapter)?)))
 }
 
-fn dispatch_legacy(env: &Env, table: &LegacyTable, payload: &str) -> Result<Unknown<'static>> {
-    let value: Value = serde_json::from_str(payload).unwrap_or(Value::Null);
-    let prepared = prepared_from_payload(&value);
+fn dispatch_legacy(
+    env: &Env,
+    table: &LegacyTable,
+    prepared: &Prepared,
+) -> Result<Unknown<'static>> {
     let mut ordered: Vec<_> = table.routes.iter().collect();
     ordered.sort_by(|left, right| legacy_score(&right.0).cmp(&legacy_score(&left.0)));
     for (pattern, reference) in ordered {
@@ -2111,91 +1941,50 @@ fn dispatch_legacy(env: &Env, table: &LegacyTable, payload: &str) -> Result<Unkn
             continue;
         };
         let route = reference.get(env)?;
-        return promise_json(env, materialize_legacy(env, route, &prepared, &params)?);
+        return promise_reply(env, materialize_legacy(env, route, prepared, &params)?);
     }
     if let Some(fetch) = table.fetch.as_ref() {
-        let request = legacy_request(env, &prepared, &HashMap::new())?;
+        let request = legacy_request(env, prepared, &HashMap::new())?;
         let func = fetch.borrow_back(env)?;
         let missing = undefined(env)?;
-        return promise_json(
+        return promise_reply(
             env,
             func.call(CallArgs((to_static(request), to_static(missing))))?,
         );
     }
-    promise_of(env, js_string(env, r#"{"kind":"miss"}"#)?)
-}
-
-fn prepared_from_payload(value: &Value) -> Prepared {
-    let headers = value
-        .get("headers")
-        .and_then(Value::as_array)
-        .map(|pairs| {
-            pairs
-                .iter()
-                .filter_map(|pair| {
-                    let pair = pair.as_array()?;
-                    Some((
-                        pair.first()?.as_str()?.to_owned(),
-                        pair.get(1)?.as_str()?.to_owned(),
-                    ))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    Prepared {
-        method: value
-            .get("method")
-            .and_then(Value::as_str)
-            .unwrap_or("GET")
-            .to_owned(),
-        url: value
-            .get("url")
-            .and_then(Value::as_str)
-            .unwrap_or("http://localhost/")
-            .to_owned(),
-        path: value
-            .get("path")
-            .and_then(Value::as_str)
-            .unwrap_or("/")
-            .to_owned(),
-        headers,
-        body: value
-            .get("body")
-            .and_then(Value::as_str)
-            .and_then(|text| STANDARD.decode(text).ok())
-            .unwrap_or_default(),
-    }
+    promise_of(env, empty_reply(env, "miss")?)
 }
 
 async fn call_legacy(inner: &Inner, prepared: &Prepared) -> Result<Option<Wire>> {
     let Some(remote) = inner.legacy_remote.lock().unwrap().clone() else {
         return Ok(None);
     };
-    let payload = json!({
-        "method": prepared.method,
-        "url": prepared.url,
-        "path": prepared.path,
-        "headers": prepared.headers,
-        "body": STANDARD.encode(&prepared.body),
-    })
-    .to_string();
-    let text = match remote.call_async_catch(payload).await {
-        Ok(promise) => match promise.await {
-            Ok(text) => text,
-            Err(error) => return Ok(Some(error_wire(&error_message(&error)))),
-        },
+    let id = inner.pending.next_id.fetch_add(1, Ordering::Relaxed);
+    inner
+        .pending
+        .legacy
+        .lock()
+        .unwrap()
+        .insert(id, prepared.clone());
+    let outcome = match remote.call_async_catch(id.to_string()).await {
+        Ok(promise) => promise.await,
+        Err(error) => Err(error),
+    };
+    inner.pending.legacy.lock().unwrap().remove(&id);
+    let (kind, status, headers, body) = match outcome {
+        Ok(reply) => reply,
         Err(error) => return Ok(Some(error_wire(&error_message(&error)))),
     };
-    let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-    match value.get("kind").and_then(Value::as_str) {
-        Some("response") => Ok(Some(Wire {
-            status: value.get("status").and_then(Value::as_u64).unwrap_or(200) as u16,
-            headers: json_headers(value.get("headers")),
-            body: decode_body(&value),
+    match kind.as_str() {
+        "response" => Ok(Some(Wire {
+            status,
+            headers,
+            body: body.to_vec(),
             head: prepared.method.eq_ignore_ascii_case("HEAD"),
+            head_content_length: None,
             execution: None,
         })),
-        Some("miss") => Ok(None),
+        "miss" => Ok(None),
         _ => Ok(Some(error_wire("Internal Server Error"))),
     }
 }
@@ -2206,6 +1995,7 @@ fn error_wire(message: &str) -> Wire {
         headers: vec![("content-type".into(), "text/plain; charset=UTF-8".into())],
         body: message.as_bytes().to_vec(),
         head: false,
+        head_content_length: None,
         execution: None,
     }
 }
@@ -2311,7 +2101,8 @@ fn finish_wire(env: &Env, wire: Wire) -> Result<Unknown<'static>> {
             .iter()
             .any(|(key, _)| key.eq_ignore_ascii_case("content-length"))
         {
-            headers.push(("content-length".into(), wire.body.len().to_string()));
+            let length = wire.head_content_length.unwrap_or(wire.body.len());
+            headers.push(("content-length".into(), length.to_string()));
         }
         Vec::new()
     } else {
@@ -2402,11 +2193,6 @@ fn new_request_from(env: &Env, request: &Unknown, init: &Unknown) -> Result<Unkn
     let ctor: Function<CallArgs<(Unknown, Unknown)>, Unknown> =
         env.get_global()?.get_named_property("Request")?;
     Ok(own(ctor.new_instance(CallArgs((*request, *init)))?))
-}
-
-fn request_method(env: &Env, _request: &Unknown, _method: &str) -> Option<()> {
-    let _ = env;
-    None
 }
 
 fn install_timer(env: &Env, inner: &Inner) -> Result<()> {
@@ -2593,7 +2379,10 @@ async fn axum_dispatch(
     if wire.head && status != StatusCode::NO_CONTENT && status != StatusCode::NOT_MODIFIED {
         response = response.header(
             axum::http::header::CONTENT_LENGTH,
-            declared_length.unwrap_or(wire.body.len()).to_string(),
+            declared_length
+                .or(wire.head_content_length)
+                .unwrap_or(wire.body.len())
+                .to_string(),
         );
     }
     let body =
