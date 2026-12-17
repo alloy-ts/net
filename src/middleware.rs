@@ -25,7 +25,9 @@ use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::net::{Context, Handler, HandlerFuture, Next, Response, Result, Server};
+use crate::net::{
+    Context, Handler, HandlerFuture, LockRecover, Next, Response, Result, Server, valid_header,
+};
 
 /// An endomorphism: a function `T -> T`. The monoid unit is
 /// [`Endo::identity`]; the operation is [`Endo::compose`].
@@ -82,7 +84,7 @@ struct NextAsHandler<E> {
 
 impl<E: Send + Sync + 'static> Handler<E> for NextAsHandler<E> {
     fn call(&self, ctx: Context<E>, _next: Next<E>) -> HandlerFuture<'_, Result<Response>> {
-        let next = self.next.lock().unwrap().take();
+        let next = self.next.lock_recover().take();
         Box::pin(async move {
             match next {
                 Some(next) => Ok(next.run(ctx).await),
@@ -158,6 +160,9 @@ async fn call_inner<E: Send + Sync + 'static>(
 }
 
 fn set_response_header(response: &mut Response, name: &str, value: &str) {
+    if !valid_header(name, value) {
+        return;
+    }
     response
         .headers
         .retain(|(key, _)| !key.eq_ignore_ascii_case(name));
@@ -165,6 +170,9 @@ fn set_response_header(response: &mut Response, name: &str, value: &str) {
 }
 
 fn append_vary(response: &mut Response, value: &str) {
+    if !valid_header("vary", value) {
+        return;
+    }
     if let Some((_, existing)) = response
         .headers
         .iter_mut()
@@ -738,9 +746,9 @@ mod tests {
         wrap(move |ctx: Context<()>, inner: HandlerFn<()>| {
             let log = log.clone();
             async move {
-                log.lock().unwrap().push(format!("{name} in"));
+                log.lock_recover().push(format!("{name} in"));
                 let response = call_inner(&inner, ctx).await?;
-                log.lock().unwrap().push(format!("{name} out"));
+                log.lock_recover().push(format!("{name} out"));
                 Ok(response)
             }
         })
@@ -753,7 +761,7 @@ mod tests {
         let app = layered(Middleware::identity().then(tracer("a", log.clone())));
         let response = dispatch(&app, request("GET", "/hello", &[])).await;
         assert_eq!(response.status, 200);
-        assert_eq!(*log.lock().unwrap(), ["a in", "a out"]);
+        assert_eq!(*log.lock_recover(), ["a in", "a out"]);
 
         // compose: a.compose(b) == a ∘ b, a outermost.
         // then: a.then(b) == a outermost, then b. Same stack.
@@ -761,11 +769,11 @@ mod tests {
             tracer("a", log.clone()).compose(tracer("b", log.clone())),
             tracer("a", log.clone()).then(tracer("b", log.clone())),
         ] {
-            log.lock().unwrap().clear();
+            log.lock_recover().clear();
             let app = layered(stack);
             dispatch(&app, request("GET", "/hello", &[])).await;
             assert_eq!(
-                *log.lock().unwrap(),
+                *log.lock_recover(),
                 ["a in", "b in", "b out", "a out"],
                 "first in stack listing is outermost"
             );
@@ -780,10 +788,10 @@ mod tests {
             tracer("a", log.clone())
                 .compose(tracer("b", log.clone()).compose(tracer("c", log.clone()))),
         ] {
-            log.lock().unwrap().clear();
+            log.lock_recover().clear();
             let app = layered(stack);
             dispatch(&app, request("GET", "/hello", &[])).await;
-            logs.push(log.lock().unwrap().clone());
+            logs.push(log.lock_recover().clone());
         }
         assert_eq!(logs[0], logs[1]);
         assert_eq!(logs[0], ["a in", "b in", "c in", "c out", "b out", "a out"]);
@@ -798,7 +806,7 @@ mod tests {
         routes(&app);
         dispatch(&app, request("GET", "/hello", &[])).await;
         assert_eq!(
-            *log.lock().unwrap(),
+            *log.lock_recover(),
             ["first in", "second in", "second out", "first out"]
         );
     }
@@ -1008,10 +1016,10 @@ mod tests {
     async fn logger_callback_invoked() {
         let lines = Arc::new(Mutex::new(Vec::new()));
         let sink_lines = lines.clone();
-        let app = layered(logger(move |line| sink_lines.lock().unwrap().push(line)));
+        let app = layered(logger(move |line| sink_lines.lock_recover().push(line)));
         dispatch(&app, request("GET", "/hello", &[])).await;
         assert_eq!(
-            *lines.lock().unwrap(),
+            *lines.lock_recover(),
             ["<-- GET /hello", "--> GET /hello 200"]
         );
     }

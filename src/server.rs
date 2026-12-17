@@ -32,7 +32,8 @@ use serde_json::Value;
 use tokio::sync::{Mutex, oneshot};
 
 use super::router;
-use crate::net::{self, Context as NetContext, HandlerFuture, Next as NetNext};
+use crate::js_ref::JsRef;
+use crate::net::{self, Context as NetContext, HandlerFuture, LockRecover, Next as NetNext};
 
 const MAX_BODY_BYTES: u64 = 16 * 1024 * 1024;
 const NOT_FINALIZED: &str = "Context is not finalized. Return a Response or await next().";
@@ -119,6 +120,27 @@ struct PendingRegistry {
     next_id: AtomicU64,
 }
 
+/// Removes a pending-registry entry exactly once, on every exit path:
+/// completion, timeout, cancellation, or panic unwinding through the
+/// dispatch future. JS-side pickup also removes the entry; removing an
+/// absent id is a no-op, and late JS completion finds nothing and gets
+/// the existing "request finished" behavior.
+struct RegistryGuard {
+    pending: Arc<PendingRegistry>,
+    id: u64,
+    legacy: bool,
+}
+
+impl Drop for RegistryGuard {
+    fn drop(&mut self) {
+        if self.legacy {
+            self.pending.legacy.lock_recover().remove(&self.id);
+        } else {
+            self.pending.invocations.lock_recover().remove(&self.id);
+        }
+    }
+}
+
 struct JsHandler {
     direct: UserFn,
     remote: RemoteFn,
@@ -139,7 +161,7 @@ impl JsHandler {
         };
         let called_next = Arc::new(AtomicBool::new(false));
         let id = self.pending.next_id.fetch_add(1, Ordering::Relaxed);
-        self.pending.invocations.lock().unwrap().insert(
+        self.pending.invocations.lock_recover().insert(
             id,
             Invocation {
                 ctx: ctx.clone(),
@@ -148,6 +170,11 @@ impl JsHandler {
                 kind,
             },
         );
+        let _guard = RegistryGuard {
+            pending: self.pending.clone(),
+            id,
+            legacy: false,
+        };
         let call = async {
             match self.remote.call_async_catch(id.to_string()).await {
                 Ok(promise) => promise.await,
@@ -157,23 +184,16 @@ impl JsHandler {
         let outcome = match ctx.env.deadline {
             Some(deadline) => match tokio::time::timeout_at(deadline, call).await {
                 Ok(outcome) => outcome,
-                Err(_) => {
-                    // Do not leak the registry entry. If the JS side
-                    // picks the invocation up later it finds nothing
-                    // and the handler never runs; if it already ran,
-                    // its late result is discarded with the promise.
-                    self.pending.invocations.lock().unwrap().remove(&id);
-                    return Err(net::Error::timeout());
-                }
+                // Guard removes the entry: late JS pickup finds
+                // nothing, late results are discarded with the promise.
+                Err(_) => return Err(net::Error::timeout()),
             },
             None => call.await,
         };
-        // If the JS side never picked the invocation up, do not leak it.
-        self.pending.invocations.lock().unwrap().remove(&id);
         let state = ctx.env.state.clone();
         match outcome {
             Ok((kind, status, headers, body)) => {
-                let mut state = state.lock().unwrap();
+                let mut state = state.lock_recover();
                 if matches!(invocation_kind, InvocationKind::Error(_)) {
                     // An error handler replaces the finalized response;
                     // pending headers still apply via finalize().
@@ -574,7 +594,7 @@ impl Server {
             timer: StdMutex::new(None),
             timeout,
         });
-        *inner.legacy_remote.lock().unwrap() =
+        *inner.legacy_remote.lock_recover() =
             legacy_remote(&env, &inner, legacy_routes, legacy_fetch)?;
         Ok(Self {
             view: View {
@@ -746,7 +766,7 @@ impl Server {
         let methods = either_list(method);
         let paths = either_list(path);
         for route_path in &paths {
-            *self.view.path.lock().unwrap() = route_path.clone();
+            *self.view.path.lock_recover() = route_path.clone();
             for route_method in &methods {
                 self.add_route(
                     &env,
@@ -775,13 +795,13 @@ impl Server {
     ) -> Result<Self> {
         match first {
             Either::A(path) => {
-                *self.view.path.lock().unwrap() = path.clone();
+                *self.view.path.lock_recover() = path.clone();
                 if let Some(handler) = second {
                     self.add_route(&env, "ALL", &path, &handler)?;
                 }
             }
             Either::B(handler) => {
-                *self.view.path.lock().unwrap() = "*".to_owned();
+                *self.view.path.lock_recover() = "*".to_owned();
                 self.add_route(&env, "ALL", "*", &handler)?;
                 if let Some(extra) = second {
                     self.add_route(&env, "ALL", "*", &extra)?;
@@ -817,7 +837,7 @@ impl Server {
     )]
     pub fn not_found(&self, env: Env, handler: Unknown) -> Result<Self> {
         let handler = make_handler(&env, handler, &self.view.inner)?;
-        *self.view.inner.not_found_js.lock().unwrap() = Some(handler.clone());
+        *self.view.inner.not_found_js.lock_recover() = Some(handler.clone());
         self.view
             .inner
             .net
@@ -930,7 +950,7 @@ impl Server {
                         {
                             prepared.body = bytes;
                         }
-                        let execution = execution.lock().unwrap().take();
+                        let execution = execution.lock_recover().take();
                         dispatch_prepared(
                             ctx.env,
                             &server,
@@ -1030,7 +1050,7 @@ impl Server {
             view: View {
                 inner: self.view.inner.clone(),
                 net: self.view.net.clone(),
-                path: StdMutex::new(self.view.path.lock().unwrap().clone()),
+                path: StdMutex::new(self.view.path.lock_recover().clone()),
             },
         }
     }
@@ -1046,7 +1066,7 @@ impl Server {
         let mut handlers = Vec::new();
         match first {
             Either::A(path) => {
-                *self.view.path.lock().unwrap() = path;
+                *self.view.path.lock_recover() = path;
                 if let Some(handler) = second {
                     handlers.push(handler);
                 }
@@ -1061,7 +1081,7 @@ impl Server {
         if let Some(extra) = third {
             handlers.push(extra);
         }
-        let path = self.view.path.lock().unwrap().clone();
+        let path = self.view.path.lock_recover().clone();
         for handler in handlers {
             self.add_route(env, method, &path, &handler)?;
         }
@@ -1124,47 +1144,8 @@ fn router_kind_of(env: &Env, value: Unknown) -> Result<net::RouterKind> {
     }
 }
 
-struct JsRef {
-    inner: sys::napi_ref,
-    env: sys::napi_env,
-}
-
-unsafe impl Send for JsRef {}
-
-impl JsRef {
-    fn get<'env>(&self, env: &'env Env) -> Result<Unknown<'env>> {
-        let mut result = std::ptr::null_mut();
-        check_status!(unsafe {
-            sys::napi_get_reference_value(env.raw(), self.inner, &mut result)
-        })?;
-        unsafe { Unknown::from_napi_value(env.raw(), result) }
-    }
-
-    fn unref(self, env: &Env) -> Result<()> {
-        let mut count = 0;
-        check_status!(unsafe { sys::napi_reference_unref(env.raw(), self.inner, &mut count) })?;
-        check_status!(unsafe { sys::napi_delete_reference(env.raw(), self.inner) })?;
-        std::mem::forget(self);
-        Ok(())
-    }
-}
-
-impl Drop for JsRef {
-    fn drop(&mut self) {
-        // The reference is released on the JavaScript thread via `unref`.
-        // Dropping it from another thread would touch V8 off-thread.
-    }
-}
-
 fn create_js_ref(env: &Env, value: &Unknown) -> Result<JsRef> {
-    let mut reference = std::ptr::null_mut();
-    check_status!(unsafe {
-        sys::napi_create_reference(env.raw(), value.raw(), 1, &mut reference)
-    })?;
-    Ok(JsRef {
-        inner: reference,
-        env: env.raw(),
-    })
+    JsRef::new(env, value)
 }
 
 fn undefined<'a>(env: &'a Env) -> Result<Unknown<'a>> {
@@ -1304,7 +1285,7 @@ fn invoke_handler(
 ) -> Result<Unknown<'static>> {
     let payload: String = ctx.first_arg()?;
     let id: u64 = payload.parse().unwrap_or(0);
-    let Some(invocation) = pending.invocations.lock().unwrap().remove(&id) else {
+    let Some(invocation) = pending.invocations.lock_recover().remove(&id) else {
         return Err(Error::from_reason("request finished"));
     };
     let context = build_context(ctx.env, &invocation.ctx)?;
@@ -1345,7 +1326,7 @@ fn make_next(
             if called_next.swap(true, Ordering::SeqCst) {
                 return Err(Error::from_reason("next() called multiple times"));
             }
-            let Some((net_ctx, net_next)) = slot.lock().unwrap().take() else {
+            let Some((net_ctx, net_next)) = slot.lock_recover().take() else {
                 return Err(Error::from_reason("next() called multiple times"));
             };
             let promise = ctx.env.spawn_future(async move {
@@ -1397,7 +1378,7 @@ fn build_context(env: &Env, ctx: &NetContext<JsEnv>) -> Result<Object<'static>> 
         Some(execution) => object.set_named_property("executionCtx", execution)?,
         None => object.set_named_property("executionCtx", undefined(env)?)?,
     }
-    object.set_named_property("finalized", state.lock().unwrap().finalized)?;
+    object.set_named_property("finalized", state.lock_recover().finalized)?;
     attach_context_methods(env, &mut object, ctx)?;
     Ok(object)
 }
@@ -1436,7 +1417,7 @@ fn attach_context_methods(env: &Env, object: &mut Object, ctx: &NetContext<JsEnv
     let status_fn: Function<(), Unknown<'static>> =
         env.create_function_from_closure("status", move |ctx| {
             let code: u16 = ctx.first_arg()?;
-            let mut state = status_state.lock().unwrap();
+            let mut state = status_state.lock_recover();
             state.status = code;
             if state.finalized {
                 state.res_status = code;
@@ -1454,7 +1435,7 @@ fn attach_context_methods(env: &Env, object: &mut Object, ctx: &NetContext<JsEnv
                 .ok()
                 .and_then(|options| options.get_named_property::<bool>("append").ok())
                 .unwrap_or(false);
-            let mut state = header_state.lock().unwrap();
+            let mut state = header_state.lock_recover();
             state.wrote = true;
             header_set(&mut state.pending, &name, &value, append);
             if state.finalized {
@@ -1469,7 +1450,7 @@ fn attach_context_methods(env: &Env, object: &mut Object, ctx: &NetContext<JsEnv
             let key: String = ctx.get(0)?;
             let value: Unknown = ctx.get(1)?;
             let json = js_to_json(ctx.env, &value).unwrap_or(Value::Null);
-            set_state.lock().unwrap().vars.insert(key, json);
+            set_state.lock_recover().vars.insert(key, json);
             Ok(own(undefined(ctx.env)?))
         })?;
     object.set_named_property("set", set_fn)?;
@@ -1505,7 +1486,7 @@ fn attach_context_methods(env: &Env, object: &mut Object, ctx: &NetContext<JsEnv
     let res_state = state.clone();
     let res_fn: Function<(), Unknown<'static>> =
         env.create_function_from_closure("res", move |ctx| {
-            let state = res_state.lock().unwrap();
+            let state = res_state.lock_recover();
             if !state.finalized {
                 return Err(Error::from_reason("Context is not finalized"));
             }
@@ -1534,7 +1515,7 @@ fn text_response(
         ctx.first_arg::<String>()?
     };
     let (current, mut headers) = {
-        let state = state.lock().unwrap();
+        let state = state.lock_recover();
         (state.status, state.pending.clone())
     };
     let status = ctx.get::<u16>(1).unwrap_or(current);
@@ -1553,7 +1534,7 @@ fn body_response(
 ) -> Result<Unknown<'static>> {
     let data: String = ctx.first_arg()?;
     let (current, mut headers) = {
-        let state = state.lock().unwrap();
+        let state = state.lock_recover();
         (state.status, state.pending.clone())
     };
     let status = ctx.get::<u16>(1).unwrap_or(current);
@@ -1577,7 +1558,7 @@ fn redirect_response(
     let url: String = ctx.first_arg()?;
     let status = ctx.get::<u16>(1).unwrap_or(302);
     let _ = URL::parse_with_base(&url);
-    let mut headers = state.lock().unwrap().pending.clone();
+    let mut headers = state.lock_recover().pending.clone();
     header_set(&mut headers, "location", &url, false);
     web_response(ctx.env, status, headers, Vec::new())
 }
@@ -1946,7 +1927,7 @@ fn dispatch_prepared(
     env_value: Option<Value>,
     execution: Option<JsRef>,
 ) -> Result<Unknown<'static>> {
-    if let Some(func) = server.view.inner.get_path.lock().unwrap().as_ref() {
+    if let Some(func) = server.view.inner.get_path.lock_recover().as_ref() {
         let request = build_raw_request(
             env,
             &prepared.url,
@@ -2020,7 +2001,7 @@ async fn dispatch_inner(
     let env = Arc::new(JsEnv {
         env_value,
         state: state.clone(),
-        not_found: inner.not_found_js.lock().unwrap().clone(),
+        not_found: inner.not_found_js.lock_recover().clone(),
         deadline,
     });
     let mut request = net::Request::new(&prepared.method, &prepared.url);
@@ -2028,7 +2009,7 @@ async fn dispatch_inner(
     request.headers = prepared.headers;
     request.body = prepared.body;
     let response = inner.net.dispatch(request, env).await;
-    let execution = state.lock().unwrap().execution.take();
+    let execution = state.lock_recover().execution.take();
     Ok(Wire {
         status: response.status,
         headers: response.headers,
@@ -2091,7 +2072,7 @@ fn legacy_remote(
         env.create_function_from_closure("legacy", move |ctx| {
             let payload: String = ctx.first_arg()?;
             let id: u64 = payload.parse().unwrap_or(0);
-            let Some(prepared) = pending.legacy.lock().unwrap().remove(&id) else {
+            let Some(prepared) = pending.legacy.lock_recover().remove(&id) else {
                 return Err(Error::from_reason("request finished"));
             };
             dispatch_legacy(ctx.env, &table, &prepared)
@@ -2130,7 +2111,7 @@ async fn call_legacy(
     prepared: &Prepared,
     deadline: Option<tokio::time::Instant>,
 ) -> Result<Option<Wire>> {
-    let Some(remote) = inner.legacy_remote.lock().unwrap().clone() else {
+    let Some(remote) = inner.legacy_remote.lock_recover().clone() else {
         return Ok(None);
     };
     let id = inner.pending.next_id.fetch_add(1, Ordering::Relaxed);
@@ -2140,6 +2121,11 @@ async fn call_legacy(
         .lock()
         .unwrap()
         .insert(id, prepared.clone());
+    let _guard = RegistryGuard {
+        pending: inner.pending.clone(),
+        id,
+        legacy: true,
+    };
     let call = async {
         match remote.call_async_catch(id.to_string()).await {
             Ok(promise) => promise.await,
@@ -2150,7 +2136,6 @@ async fn call_legacy(
         Some(deadline) => match tokio::time::timeout_at(deadline, call).await {
             Ok(outcome) => outcome,
             Err(_) => {
-                inner.pending.legacy.lock().unwrap().remove(&id);
                 return Ok(Some(timeout_wire(
                     prepared.method.eq_ignore_ascii_case("HEAD"),
                 )));
@@ -2158,7 +2143,6 @@ async fn call_legacy(
         },
         None => call.await,
     };
-    inner.pending.legacy.lock().unwrap().remove(&id);
     let (kind, status, headers, body) = match outcome {
         Ok(reply) => reply,
         Err(error) => return Ok(Some(error_wire(&error_message(&error)))),
@@ -2401,12 +2385,12 @@ fn install_timer(env: &Env, inner: &Inner) -> Result<()> {
         global.get_named_property("setInterval")?;
     let noop: Function<(), ()> = env.create_function_from_closure("keepalive", |_| Ok(()))?;
     let timer = set_interval.call(CallArgs((noop, 1 << 30)))?;
-    *inner.timer.lock().unwrap() = Some(create_js_ref(env, &timer)?);
+    *inner.timer.lock_recover() = Some(create_js_ref(env, &timer)?);
     Ok(())
 }
 
 fn clear_timer(env: &Env, inner: &Inner) {
-    if let Some(timer) = inner.timer.lock().unwrap().take() {
+    if let Some(timer) = inner.timer.lock_recover().take() {
         if let Ok(global) = env.get_global()
             && let Ok(clear) =
                 global.get_named_property::<Function<Unknown, Unknown>>("clearInterval")
@@ -2615,6 +2599,38 @@ async fn axum_stop(inner: Arc<Inner>) -> Result<()> {
 #[cfg(test)]
 mod dispatch_tests {
     use super::header_set;
+    use super::{PendingRegistry, RegistryGuard};
+    use std::collections::HashMap;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    #[test]
+    fn registry_guard_removes_entry_on_panic() {
+        let pending = Arc::new(PendingRegistry {
+            invocations: StdMutex::new(HashMap::new()),
+            legacy: StdMutex::new(HashMap::from([(
+                7,
+                super::Prepared {
+                    method: "GET".into(),
+                    url: "http://x/".into(),
+                    path: "/".into(),
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                },
+            )])),
+            next_id: AtomicU64::new(0),
+        });
+        let guard_pending = pending.clone();
+        let _ = std::panic::catch_unwind(move || {
+            let _guard = RegistryGuard {
+                pending: guard_pending,
+                id: 7,
+                legacy: true,
+            };
+            panic!("handler panic");
+        });
+        assert!(pending.legacy.lock().unwrap().is_empty());
+    }
 
     #[test]
     fn append_joins_header_values() {
