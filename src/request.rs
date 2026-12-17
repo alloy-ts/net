@@ -53,14 +53,14 @@ use crate::response::{BodyStream, FORM_DATA_FACTORY, mime_essence, parse_form_en
 pub use crate::response::{Response, ResponseInit, response_from_http_response};
 
 /// One header name/value pair. Repeated names are preserved.
-#[napi(object)]
+#[napi(object, namespace = "net")]
 pub struct HeaderPair {
     pub name: String,
     pub value: String,
 }
 
 /// Options for constructing a [`Request`].
-#[napi(object)]
+#[napi(object, namespace = "net")]
 #[derive(Default)]
 pub struct RequestInit {
     pub method: Option<String>,
@@ -84,13 +84,13 @@ pub struct RequestInit {
 ///
 /// The blocking HTTP client cannot interrupt a socket read that has already
 /// started; the flag is observed before each attempt and while waiting.
-#[napi]
+#[napi(namespace = "net")]
 #[derive(Clone)]
 pub struct AbortFlag {
     inner: Arc<AtomicBool>,
 }
 
-#[napi]
+#[napi(namespace = "net")]
 impl AbortFlag {
     #[napi(constructor)]
     pub fn new() -> Self {
@@ -122,7 +122,7 @@ impl Default for AbortFlag {
 /// A Web Fetch API `Request` object.
 ///
 /// Implements https://developer.mozilla.org/en-US/docs/Web/API/Request
-#[napi]
+#[napi(namespace = "net")]
 pub struct Request {
     url: String,
     method: String,
@@ -171,7 +171,7 @@ fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a s
         .map(|(_, value)| value.as_str())
 }
 
-#[napi]
+#[napi(namespace = "net")]
 impl Request {
     /// Construct a new `Request`.
     ///

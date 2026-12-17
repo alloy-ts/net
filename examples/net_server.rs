@@ -1,8 +1,8 @@
 //! Hono-style API in pure Rust, served by the Axum adapter.
 //!
-//! Run: `cargo run --example core_server` (PORT env, default 3000).
+//! Run: `cargo run --example net_server` (PORT env, default 3000).
 
-use alloy_net::core::{Context, Error, Next, Server};
+use alloy_net::net::{Context, Error, Next, Server};
 use serde_json::json;
 
 #[derive(Default)]

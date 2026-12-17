@@ -15,7 +15,7 @@ use crate::request::{AbortFlag, Request, RequestInit, Response};
 /// Accepts a URL string or a `Request` instance, and optional `RequestInit`.
 /// Returns a Promise that resolves to a `Response` object.
 /// `abort` rejects the operation when {@link AbortFlag.abort} has been called.
-#[napi]
+#[napi(namespace = "net")]
 pub async fn fetch(
     input: Either<String, &Request>,
     init: Option<RequestInit>,

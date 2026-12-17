@@ -24,10 +24,10 @@ export async function fetch(
   request.signal.throwIfAborted();
   const body = request.body ? Buffer.from(await request.arrayBuffer()) : undefined;
   request.signal.throwIfAborted();
-  const flag = new native.AbortFlag();
+  const flag = new native.net.AbortFlag();
   if (request.signal.aborted) flag.abort();
   else request.signal.addEventListener("abort", () => flag.abort(), { once: true });
-  const operation = native
+  const operation = native.net
     .fetch(
       request.url,
       {

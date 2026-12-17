@@ -46,21 +46,21 @@ test("Node HTTP invokes listeners and writes the requested status, headers and b
   }
 });
 test("native TCP close cancels pending accept and releases its listening port", async () => {
-  const server = new native.NetServer();
+  const server = new native.net.NetServer();
   const port = await server.listen(0, "127.0.0.1");
   const pending = server.accept();
   const rejected = expect(pending).rejects.toThrow(/closed/);
   await server.close();
-  const next = new native.NetServer();
+  const next = new native.net.NetServer();
   await next.listen(port, "127.0.0.1");
   await next.close();
   await rejected;
 });
 test("native destroy cancels an outstanding read", async () => {
-  const server = new native.NetServer();
+  const server = new native.net.NetServer();
   const port = await server.listen(0, "127.0.0.1");
   const accepted = server.accept();
-  const client = await native.connectSocket(port, "127.0.0.1");
+  const client = await native.net.connectSocket(port, "127.0.0.1");
   const peer = await accepted;
   try {
     const read = client.read();

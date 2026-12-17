@@ -185,7 +185,7 @@ describe("Web Response API conformance", () => {
 
 describe("Native NAPI Response class", () => {
   test("native constructor and properties", async () => {
-    const res = new native.Response("hello world", {
+    const res = new native.net.Response("hello world", {
       status: 201,
       statusText: "Created",
       headers: { "x-native": "yes" },
@@ -211,7 +211,7 @@ describe("Native NAPI Response class", () => {
   });
 
   test("native clone() before consuming body", async () => {
-    const res = new native.Response("clone-me", { status: 200 });
+    const res = new native.net.Response("clone-me", { status: 200 });
     const copy = res.clone();
     expect(await res.text()).toBe("clone-me");
     expect(res.bodyUsed).toBe(true);
@@ -221,59 +221,59 @@ describe("Native NAPI Response class", () => {
   });
 
   test("native Response.json factory", async () => {
-    const res = native.Response.json({ alpha: 1, beta: "two" }, { status: 200 });
+    const res = native.net.Response.json({ alpha: 1, beta: "two" }, { status: 200 });
     expect(res.status).toBe(200);
     expect(res.headers["content-type"]).toBe("application/json");
     expect(await res.json()).toEqual({ alpha: 1, beta: "two" });
   });
 
   test("native Response.redirect factory and validation", () => {
-    const res = native.Response.redirect("http://example.com/dest", 307);
+    const res = native.net.Response.redirect("http://example.com/dest", 307);
     expect(res.status).toBe(307);
     expect(res.headers["location"]).toBe("http://example.com/dest");
 
-    expect(() => native.Response.redirect("http://example.com", 200)).toThrow();
-    expect(() => native.Response.redirect("not a valid url", 302)).toThrow();
+    expect(() => native.net.Response.redirect("http://example.com", 200)).toThrow();
+    expect(() => native.net.Response.redirect("not a valid url", 302)).toThrow();
   });
 
   test("native Response.error factory", () => {
-    const res = native.Response.error();
+    const res = native.net.Response.error();
     expect(res.status).toBe(0);
     expect(res.type).toBe("error");
     expect(res.ok).toBe(false);
   });
 
   test("native status validation and null-body rejection", () => {
-    expect(() => new native.Response(null, { status: 100 })).toThrow();
-    expect(() => new native.Response(null, { status: 601 })).toThrow();
-    expect(() => new native.Response("body", { status: 204 })).toThrow();
-    expect(() => new native.Response("body", { status: 304 })).toThrow();
-    expect(new native.Response(null, { status: 204 }).status).toBe(204);
+    expect(() => new native.net.Response(null, { status: 100 })).toThrow();
+    expect(() => new native.net.Response(null, { status: 601 })).toThrow();
+    expect(() => new native.net.Response("body", { status: 204 })).toThrow();
+    expect(() => new native.net.Response("body", { status: 304 })).toThrow();
+    expect(new native.net.Response(null, { status: 204 }).status).toBe(204);
   });
 
   test("native UTF-8 BOM stripping, lossy replacement, and json parse failure", async () => {
     // BOM stripping
-    const bomRes = new native.Response(Buffer.from([0xef, 0xbb, 0xbf, 0x68, 0x69]));
+    const bomRes = new native.net.Response(Buffer.from([0xef, 0xbb, 0xbf, 0x68, 0x69]));
     expect(await bomRes.text()).toBe("hi");
 
     // Lossy replacement of invalid UTF-8
-    const invalidRes = new native.Response(Buffer.from([0x61, 0xff, 0x62]));
+    const invalidRes = new native.net.Response(Buffer.from([0x61, 0xff, 0x62]));
     expect(await invalidRes.text()).toBe("a\uFFFDb");
 
     // Invalid JSON throws SyntaxError
-    const notJsonRes = new native.Response("not json");
+    const notJsonRes = new native.net.Response("not json");
     await expect(notJsonRes.json()).rejects.toThrow(/SyntaxError/);
   });
 
   test("native redirect serialization and empty statusText", () => {
-    const res = native.Response.redirect("https://example.com/dest?key=val#frag", 301);
+    const res = native.net.Response.redirect("https://example.com/dest?key=val#frag", 301);
     expect(res.status).toBe(301);
     expect(res.statusText).toBe("");
     expect(res.headers["location"]).toBe("https://example.com/dest?key=val#frag");
   });
 
   test("native body stream, blob, and formData", async () => {
-    const streamed = new native.Response("streamed content");
+    const streamed = new native.net.Response("streamed content");
     expect(streamed.bodyUsed).toBe(false);
     const reader = streamed.body?.getReader();
     expect(reader).toBeTruthy();
@@ -283,12 +283,12 @@ describe("Native NAPI Response class", () => {
     expect(streamed.bodyUsed).toBe(true);
     expect(() => streamed.clone()).toThrow();
 
-    const empty = new native.Response();
+    const empty = new native.net.Response();
     expect(empty.body).toBeNull();
     expect(await empty.text()).toBe("");
     expect(empty.bodyUsed).toBe(false);
 
-    const blobRes = new native.Response("blob content", {
+    const blobRes = new native.net.Response("blob content", {
       headers: { "content-type": "text/custom" },
     });
     const blob = await blobRes.blob();
@@ -297,7 +297,7 @@ describe("Native NAPI Response class", () => {
     expect(await blob.text()).toBe("blob content");
     expect(blobRes.bodyUsed).toBe(true);
 
-    const encoded = new native.Response("foo=bar&baz=a%20b", {
+    const encoded = new native.net.Response("foo=bar&baz=a%20b", {
       headers: { "content-type": "application/x-www-form-urlencoded" },
     });
     const form = await encoded.formData();
@@ -319,7 +319,7 @@ describe("Native NAPI Response class", () => {
       `--${boundary}--`,
       "",
     ].join("\r\n");
-    const multipartRes = new native.Response(multipart, {
+    const multipartRes = new native.net.Response(multipart, {
       headers: { "content-type": `multipart/form-data; boundary=${boundary}` },
     });
     const multipartForm = await multipartRes.formData();
@@ -329,8 +329,8 @@ describe("Native NAPI Response class", () => {
     expect((file as globalThis.File).name).toBe("a.txt");
     expect(await (file as globalThis.File).text()).toBe("file-body");
 
-    expect(() => new native.Response("plain").formData()).toThrow(/formData/);
-    const customType = native.Response.json(
+    expect(() => new native.net.Response("plain").formData()).toThrow(/formData/);
+    const customType = native.net.Response.json(
       { ok: true },
       { headers: { "Content-Type": "application/problem+json" } },
     );
@@ -343,7 +343,7 @@ describe("Native NAPI Response class", () => {
 // refactor cannot silently drift from the spec.
 describe("MDN Response conformance — native NAPI class", () => {
   test("instance properties expose the MDN Response interface", () => {
-    const res = new native.Response("hello", { status: 201, statusText: "Created" });
+    const res = new native.net.Response("hello", { status: 201, statusText: "Created" });
     expect(res.body).toBeInstanceOf(ReadableStream);
     expect(res.bodyUsed).toBe(false);
     expect(res.headers).toEqual({ "content-type": "text/plain;charset=UTF-8" });
@@ -356,47 +356,47 @@ describe("MDN Response conformance — native NAPI class", () => {
   });
 
   test("ok is true for 200..299 and false otherwise", () => {
-    expect(new native.Response(null, { status: 200 }).ok).toBe(true);
-    expect(new native.Response(null, { status: 299 }).ok).toBe(true);
-    expect(new native.Response(null, { status: 300 }).ok).toBe(false);
-    expect(new native.Response(null, { status: 404 }).ok).toBe(false);
-    expect(native.Response.error().ok).toBe(false);
+    expect(new native.net.Response(null, { status: 200 }).ok).toBe(true);
+    expect(new native.net.Response(null, { status: 299 }).ok).toBe(true);
+    expect(new native.net.Response(null, { status: 300 }).ok).toBe(false);
+    expect(new native.net.Response(null, { status: 404 }).ok).toBe(false);
+    expect(native.net.Response.error().ok).toBe(false);
   });
 
   test("type is 'default' for constructed responses and 'error' for error()", () => {
-    expect(new native.Response().type).toBe("default");
-    expect(native.Response.error().type).toBe("error");
-    expect(native.Response.redirect("https://example.test", 302).type).toBe("default");
+    expect(new native.net.Response().type).toBe("default");
+    expect(native.net.Response.error().type).toBe("error");
+    expect(native.net.Response.redirect("https://example.test", 302).type).toBe("default");
   });
 
   test("statusText validates to HTTP token/obsolete-text bytes", () => {
-    expect(new native.Response(null, { status: 200, statusText: "OK" }).statusText).toBe("OK");
+    expect(new native.net.Response(null, { status: 200, statusText: "OK" }).statusText).toBe("OK");
     // bytes >= 0x80 (UTF-8 'é' = 0xc3 0xa9) are allowed
-    expect(new native.Response(null, { status: 200, statusText: "café" }).statusText).toBe("café");
+    expect(new native.net.Response(null, { status: 200, statusText: "café" }).statusText).toBe("café");
     // control characters (0x00, 0x0a, 0x7f) are rejected
-    expect(() => new native.Response(null, { status: 200, statusText: "bad\n" })).toThrow();
-    expect(() => new native.Response(null, { status: 200, statusText: "bad\x00" })).toThrow();
-    expect(() => new native.Response(null, { status: 200, statusText: "bad\x7f" })).toThrow();
+    expect(() => new native.net.Response(null, { status: 200, statusText: "bad\n" })).toThrow();
+    expect(() => new native.net.Response(null, { status: 200, statusText: "bad\x00" })).toThrow();
+    expect(() => new native.net.Response(null, { status: 200, statusText: "bad\x7f" })).toThrow();
   });
 
   test("null-body statuses reject a body but accept none", () => {
-    expect(() => new native.Response("x", { status: 204 })).toThrow();
-    expect(() => new native.Response("x", { status: 205 })).toThrow();
-    expect(() => new native.Response("x", { status: 304 })).toThrow();
-    expect(new native.Response(null, { status: 204 }).status).toBe(204);
-    expect(new native.Response(null, { status: 205 }).status).toBe(205);
-    expect(new native.Response(null, { status: 304 }).status).toBe(304);
+    expect(() => new native.net.Response("x", { status: 204 })).toThrow();
+    expect(() => new native.net.Response("x", { status: 205 })).toThrow();
+    expect(() => new native.net.Response("x", { status: 304 })).toThrow();
+    expect(new native.net.Response(null, { status: 204 }).status).toBe(204);
+    expect(new native.net.Response(null, { status: 205 }).status).toBe(205);
+    expect(new native.net.Response(null, { status: 304 }).status).toBe(304);
   });
 
   test("status is constrained to the 200..599 range", () => {
-    expect(() => new native.Response(null, { status: 199 })).toThrow();
-    expect(() => new native.Response(null, { status: 600 })).toThrow();
-    expect(new native.Response(null, { status: 200 }).status).toBe(200);
-    expect(new native.Response(null, { status: 599 }).status).toBe(599);
+    expect(() => new native.net.Response(null, { status: 199 })).toThrow();
+    expect(() => new native.net.Response(null, { status: 600 })).toThrow();
+    expect(new native.net.Response(null, { status: 200 }).status).toBe(200);
+    expect(new native.net.Response(null, { status: 599 }).status).toBe(599);
   });
 
   test("bytes() returns a Uint8Array view and disturbs the body", async () => {
-    const res = new native.Response(Buffer.from([1, 2, 3, 4]), { status: 202 });
+    const res = new native.net.Response(Buffer.from([1, 2, 3, 4]), { status: 202 });
     const b = await res.bytes();
     expect(b).toBeInstanceOf(Uint8Array);
     expect(Array.from(b)).toEqual([1, 2, 3, 4]);
@@ -405,7 +405,7 @@ describe("MDN Response conformance — native NAPI class", () => {
   });
 
   test("Response.error() is a network-error response", () => {
-    const res = native.Response.error();
+    const res = native.net.Response.error();
     expect(res.status).toBe(0);
     expect(res.statusText).toBe("");
     expect(res.type).toBe("error");
@@ -415,7 +415,7 @@ describe("MDN Response conformance — native NAPI class", () => {
   });
 
   test("clone() copies metadata and remains independent", async () => {
-    const res = new native.Response("payload", {
+    const res = new native.net.Response("payload", {
       status: 201,
       statusText: "Created",
       headers: { "x-meta": "v" },
@@ -437,7 +437,7 @@ describe("MDN Response conformance — native NAPI class", () => {
   });
 
   test("body ReadableStream disturbs bodyUsed and locks clone", async () => {
-    const res = new native.Response("stream-me");
+    const res = new native.net.Response("stream-me");
     const stream = res.body;
     expect(stream).toBeInstanceOf(ReadableStream);
     expect(res.bodyUsed).toBe(false);

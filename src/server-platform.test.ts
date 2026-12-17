@@ -84,7 +84,7 @@ describe("Server platform surface", () => {
   });
 
   test("native request keeps duplicate headers and aborts before the socket is used", async () => {
-    const first = new native.Request("http://127.0.0.1/", {
+    const first = new native.net.Request("http://127.0.0.1/", {
       method: "POST",
       headerList: [
         { name: "X-A", value: "1" },
@@ -94,7 +94,7 @@ describe("Server platform surface", () => {
       body: "kept",
     });
     const copy = first.clone();
-    const replaced = new native.Request(first, { headers: { "X-B": "3" } });
+    const replaced = new native.net.Request(first, { headers: { "X-B": "3" } });
     expect(await copy.text()).toBe("kept");
     expect(first.bodyUsed).toBe(true);
     expect(() => first.clone()).toThrow();
@@ -108,9 +108,9 @@ describe("Server platform surface", () => {
       ["set-cookie", "b=2"],
     ]);
 
-    const flag = new native.AbortFlag();
+    const flag = new native.net.AbortFlag();
     flag.abort();
-    await expect(new native.Request("http://127.0.0.1:1/").start(flag)).rejects.toThrow(/abort/i);
+    await expect(new native.net.Request("http://127.0.0.1:1/").start(flag)).rejects.toThrow(/abort/i);
   });
 
   test("fetch rejects an aborted in-flight request", async () => {

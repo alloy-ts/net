@@ -11,7 +11,7 @@ export type Blob = globalThis.Blob;
 /** A lazy disk file, extending the Web Blob surface with Bun-style disk operations. */
 export class File extends globalThis.File {
   readonly #path: string;
-  readonly #native: InstanceType<typeof native.File>;
+  readonly #native: InstanceType<typeof native.net.File>;
   readonly #type: string;
   constructor(urlOrPath: string | URL, options: RequestOpts = {}) {
     super([], "");
@@ -25,7 +25,7 @@ export class File extends globalThis.File {
         new Headers(options.headers).get("content-type") ??
         "text/plain;charset=utf-8",
     }).type;
-    this.#native = new native.File(this.#path);
+    this.#native = new native.net.File(this.#path);
   }
   override get name(): string {
     return basename(this.#path);
@@ -83,7 +83,7 @@ export class File extends globalThis.File {
   }
   override slice(start?: number, end?: number, contentType = ""): Blob {
     // A slice is a snapshot; opening the source File itself remains lazy.
-    return new Blob([new Uint8Array(native.fsReadFileSync(this.#path))]).slice(
+    return new Blob([new Uint8Array(native.net.fsReadFileSync(this.#path))]).slice(
       start,
       end,
       contentType,

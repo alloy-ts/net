@@ -1,4 +1,4 @@
-//! Axum adapter for the platform-free [`crate::core::Server`].
+//! Axum adapter for the platform-free [`crate::net::Server`].
 //!
 //! Conversion only: Axum request -> core request -> dispatch -> Axum
 //! response. All routing and middleware semantics live in the core.
@@ -12,7 +12,7 @@ use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::response::Response as AxumResponse;
 use axum::routing::any;
 
-use crate::core::{Request, Server};
+use crate::net::{Request, Server};
 
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
@@ -73,12 +73,12 @@ async fn dispatch<E: Send + Sync + 'static>(
         .uri
         .path_and_query()
         .map_or("/", |value| value.as_str());
-    let mut core_request = Request::new(
+    let mut net_request = Request::new(
         parts.method.as_str(),
         &format!("http://{host}{path_and_query}"),
     );
-    core_request.path = parts.uri.path().to_owned();
-    core_request.headers = parts
+    net_request.path = parts.uri.path().to_owned();
+    net_request.headers = parts
         .headers
         .iter()
         .map(|(name, value)| {
@@ -88,9 +88,9 @@ async fn dispatch<E: Send + Sync + 'static>(
             )
         })
         .collect();
-    core_request.body = bytes.to_vec();
+    net_request.body = bytes.to_vec();
 
-    let response = app.server.dispatch(core_request, app.env.clone()).await;
+    let response = app.server.dispatch(net_request, app.env.clone()).await;
     let status = StatusCode::from_u16(response.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut builder = AxumResponse::builder().status(status);
     for (name, value) in &response.headers {

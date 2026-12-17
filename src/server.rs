@@ -1,4 +1,4 @@
-//! NAPI `Server` class: a registration shim over [`crate::core::Server`].
+//! NAPI `Server` class: a registration shim over [`crate::net::Server`].
 //!
 //! Routing, middleware composition and dispatch semantics live in the
 //! platform-free core, shared with Rust-native handlers and the future
@@ -31,7 +31,7 @@ use serde_json::Value;
 use tokio::sync::{Mutex, oneshot};
 
 use super::router;
-use crate::core::{self, Context as CoreContext, HandlerFuture, Next as CoreNext};
+use crate::net::{self, Context as NetContext, HandlerFuture, Next as NetNext};
 
 const MAX_BODY_BYTES: u64 = 16 * 1024 * 1024;
 const NOT_FINALIZED: &str = "Context is not finalized. Return a Response or await next().";
@@ -97,8 +97,8 @@ enum InvocationKind {
 /// One in-flight JS handler call, held in the owning server's pending map
 /// until the JS thread picks it up by id.
 struct Invocation {
-    ctx: CoreContext<JsEnv>,
-    next: Option<CoreNext<JsEnv>>,
+    ctx: NetContext<JsEnv>,
+    next: Option<NetNext<JsEnv>>,
     called_next: Arc<AtomicBool>,
     kind: InvocationKind,
 }
@@ -124,10 +124,10 @@ impl JsHandler {
     /// Invoke the JS handler for one core dispatch slot.
     async fn invoke(
         &self,
-        ctx: CoreContext<JsEnv>,
-        next: Option<CoreNext<JsEnv>>,
+        ctx: NetContext<JsEnv>,
+        next: Option<NetNext<JsEnv>>,
         kind: InvocationKind,
-    ) -> core::Result<core::Response> {
+    ) -> net::Result<net::Response> {
         let invocation_kind = match &kind {
             InvocationKind::Route => InvocationKind::Route,
             InvocationKind::Error(message) => InvocationKind::Error(message.clone()),
@@ -167,22 +167,22 @@ impl JsHandler {
                     // Downstream ran but produced no response (e.g. an
                     // empty notFound). Surface the unfinalized state as
                     // the current status with no body, as before.
-                    Ok(core::Response::new(state.status.max(200), Vec::new()))
+                    Ok(net::Response::new(state.status.max(200), Vec::new()))
                 } else {
-                    Err(core::Error::from(NOT_FINALIZED))
+                    Err(net::Error::from(NOT_FINALIZED))
                 }
             }
-            Err(error) => Err(core::Error(error_message(&error))),
+            Err(error) => Err(net::Error(error_message(&error))),
         }
     }
 }
 
-impl core::Handler<JsEnv> for JsHandler {
+impl net::Handler<JsEnv> for JsHandler {
     fn call(
         &self,
-        ctx: CoreContext<JsEnv>,
-        next: CoreNext<JsEnv>,
-    ) -> HandlerFuture<'_, core::Result<core::Response>> {
+        ctx: NetContext<JsEnv>,
+        next: NetNext<JsEnv>,
+    ) -> HandlerFuture<'_, net::Result<net::Response>> {
         Box::pin(self.invoke(ctx, Some(next), InvocationKind::Route))
     }
 }
@@ -190,12 +190,12 @@ impl core::Handler<JsEnv> for JsHandler {
 /// `notFound` handler: JS `next` is undefined, as before.
 struct JsNotFoundHandler(Arc<JsHandler>);
 
-impl core::Handler<JsEnv> for JsNotFoundHandler {
+impl net::Handler<JsEnv> for JsNotFoundHandler {
     fn call(
         &self,
-        ctx: CoreContext<JsEnv>,
-        _next: CoreNext<JsEnv>,
-    ) -> HandlerFuture<'_, core::Result<core::Response>> {
+        ctx: NetContext<JsEnv>,
+        _next: NetNext<JsEnv>,
+    ) -> HandlerFuture<'_, net::Result<net::Response>> {
         Box::pin(self.0.invoke(ctx, None, InvocationKind::Route))
     }
 }
@@ -203,12 +203,8 @@ impl core::Handler<JsEnv> for JsNotFoundHandler {
 /// `onError` handler: JS receives `(error, c)`.
 struct JsErrorHandler(Arc<JsHandler>);
 
-impl core::ErrorHandler<JsEnv> for JsErrorHandler {
-    fn call(
-        &self,
-        error: core::Error,
-        ctx: CoreContext<JsEnv>,
-    ) -> HandlerFuture<'_, core::Response> {
+impl net::ErrorHandler<JsEnv> for JsErrorHandler {
+    fn call(&self, error: net::Error, ctx: NetContext<JsEnv>) -> HandlerFuture<'_, net::Response> {
         Box::pin(async move {
             match self
                 .0
@@ -216,7 +212,7 @@ impl core::ErrorHandler<JsEnv> for JsErrorHandler {
                 .await
             {
                 Ok(response) => response,
-                Err(_) => core::Response::new(500, b"Internal Server Error".to_vec())
+                Err(_) => net::Response::new(500, b"Internal Server Error".to_vec())
                     .header("content-type", "text/plain; charset=UTF-8"),
             }
         })
@@ -238,8 +234,8 @@ fn finalize(state: &mut JsState, status: u16, mut headers: Vec<(String, String)>
     state.res_body = body;
 }
 
-fn state_response(state: &JsState) -> core::Response {
-    let mut response = core::Response::new(state.res_status, state.res_body.clone());
+fn state_response(state: &JsState) -> net::Response {
+    let mut response = net::Response::new(state.res_status, state.res_body.clone());
     response.headers = state.res_headers.clone();
     response
 }
@@ -249,7 +245,7 @@ struct Inner {
     configured_port: u16,
     bound_port: AtomicU16,
     listening: AtomicBool,
-    core: core::Server<JsEnv>,
+    net: net::Server<JsEnv>,
     not_found_js: StdMutex<Option<Arc<JsHandler>>>,
     pending: Arc<PendingRegistry>,
     get_path: StdMutex<Option<UserFn>>,
@@ -271,16 +267,16 @@ struct Running {
 struct View {
     inner: Arc<Inner>,
     /// Registration view into the shared core route table.
-    core: core::Server<JsEnv>,
+    net: net::Server<JsEnv>,
     path: StdMutex<String>,
 }
 
-#[napi]
+#[napi(namespace = "net")]
 pub struct Server {
     view: View,
 }
 
-#[napi]
+#[napi(namespace = "net")]
 pub struct RegExpRouter {
     // Held for instance identity; selection is by constructor name and
     // the route table lives in the core server.
@@ -288,7 +284,7 @@ pub struct RegExpRouter {
     inner: Arc<StdMutex<router::RegExpRouter<u32>>>,
 }
 
-#[napi]
+#[napi(namespace = "net")]
 pub struct TrieRouter {
     // Held for instance identity; selection is by constructor name and
     // the route table lives in the core server.
@@ -296,7 +292,7 @@ pub struct TrieRouter {
     inner: Arc<StdMutex<router::TrieRouter<u32>>>,
 }
 
-#[napi]
+#[napi(namespace = "net")]
 pub struct SmartRouter {
     // Held for instance identity; selection is by constructor name and
     // the route table lives in the core server.
@@ -304,7 +300,7 @@ pub struct SmartRouter {
     inner: Arc<StdMutex<router::SmartRouter<u32>>>,
 }
 
-#[napi]
+#[napi(namespace = "net")]
 impl RegExpRouter {
     #[napi(constructor)]
     pub fn new() -> Self {
@@ -320,7 +316,7 @@ impl Default for RegExpRouter {
     }
 }
 
-#[napi]
+#[napi(namespace = "net")]
 impl TrieRouter {
     #[napi(constructor)]
     pub fn new() -> Self {
@@ -336,7 +332,7 @@ impl Default for TrieRouter {
     }
 }
 
-#[napi]
+#[napi(namespace = "net")]
 impl SmartRouter {
     #[napi(constructor)]
     pub fn new() -> Self {
@@ -352,14 +348,14 @@ impl Default for SmartRouter {
     }
 }
 
-#[napi]
+#[napi(namespace = "net")]
 impl Server {
     #[napi(constructor)]
     pub fn new(env: Env, options: Option<Object>) -> Result<Self> {
         let mut strict = true;
         let mut port = 3000u16;
         let mut host = "127.0.0.1".to_owned();
-        let mut router_kind = core::RouterKind::Smart;
+        let mut router_kind = net::RouterKind::Smart;
         let mut get_path = None;
         let mut legacy_routes = Vec::new();
         let mut legacy_fetch = None;
@@ -412,14 +408,14 @@ impl Server {
                 legacy_fetch = Some(store_fn(&env, value)?);
             }
         }
-        let core_server = core::Server::with_router(router_kind);
-        core_server.strict(strict);
+        let net_server = net::Server::with_router(router_kind);
+        net_server.strict(strict);
         let inner = Arc::new(Inner {
             host,
             configured_port: port,
             bound_port: AtomicU16::new(port),
             listening: AtomicBool::new(false),
-            core: core_server.clone(),
+            net: net_server.clone(),
             not_found_js: StdMutex::new(None),
             pending: Arc::new(PendingRegistry::default()),
             get_path: StdMutex::new(get_path),
@@ -432,7 +428,7 @@ impl Server {
         Ok(Self {
             view: View {
                 inner,
-                core: core_server,
+                net: net_server,
                 path: StdMutex::new("/".to_owned()),
             },
         })
@@ -647,8 +643,8 @@ impl Server {
     #[napi]
     pub fn route(&self, path: String, app: ClassInstance<Server>) -> Result<Self> {
         self.view
-            .core
-            .try_route(&path, &app.view.core)
+            .net
+            .try_route(&path, &app.view.net)
             .map_err(|error| Error::from_reason(error.to_string()))?;
         Ok(self.clone_view())
     }
@@ -658,7 +654,7 @@ impl Server {
         Self {
             view: View {
                 inner: self.view.inner.clone(),
-                core: self.view.core.base_path(&path),
+                net: self.view.net.base_path(&path),
                 path: StdMutex::new("/".to_owned()),
             },
         }
@@ -673,7 +669,7 @@ impl Server {
         *self.view.inner.not_found_js.lock().unwrap() = Some(handler.clone());
         self.view
             .inner
-            .core
+            .net
             .set_not_found(Arc::new(JsNotFoundHandler(handler)));
         Ok(self.clone_view())
     }
@@ -686,14 +682,14 @@ impl Server {
         let handler = make_handler(&env, handler, &self.view.inner)?;
         self.view
             .inner
-            .core
+            .net
             .set_on_error(Arc::new(JsErrorHandler(handler)));
         Ok(self.clone_view())
     }
 
     #[napi]
     pub fn mount(&self, env: Env, path: String, application: Unknown) -> Result<Self> {
-        let prefix = merge_path(&self.view.core.base_path_str(), &path);
+        let prefix = merge_path(&self.view.net.base_path_str(), &path);
         let prefix = prefix.trim_end_matches('/').to_owned();
         let application = create_js_ref(&env, &application)?;
         let mounted: Function<CallArgs<(Unknown<'static>, Unknown<'static>)>, Unknown<'static>> =
@@ -882,7 +878,7 @@ impl Server {
         Self {
             view: View {
                 inner: self.view.inner.clone(),
-                core: self.view.core.clone(),
+                net: self.view.net.clone(),
                 path: StdMutex::new(self.view.path.lock().unwrap().clone()),
             },
         }
@@ -927,7 +923,7 @@ impl Server {
 
     fn add_handler(&self, method: &str, path: &str, handler: Arc<JsHandler>) -> Result<()> {
         self.view
-            .core
+            .net
             .try_add(method, path, handler)
             .map_err(|error| Error::from_reason(error.to_string()))
     }
@@ -950,13 +946,13 @@ fn constructor_name(env: &Env, value: &Unknown) -> String {
         .unwrap_or_default()
 }
 
-fn router_kind_of(env: &Env, value: Unknown) -> Result<core::RouterKind> {
+fn router_kind_of(env: &Env, value: Unknown) -> Result<net::RouterKind> {
     // The router instance selects matching semantics; the route table
     // itself lives in the core server.
     match constructor_name(env, &value).as_str() {
-        "RegExpRouter" => Ok(core::RouterKind::RegExp),
-        "TrieRouter" => Ok(core::RouterKind::Trie),
-        "SmartRouter" => Ok(core::RouterKind::Smart),
+        "RegExpRouter" => Ok(net::RouterKind::RegExp),
+        "TrieRouter" => Ok(net::RouterKind::Trie),
+        "SmartRouter" => Ok(net::RouterKind::Smart),
         _ => {
             clear_exception(env);
             Err(Error::from_reason(
@@ -1177,8 +1173,8 @@ fn invoke_handler(
 
 fn make_next(
     env: &Env,
-    ctx: CoreContext<JsEnv>,
-    next: CoreNext<JsEnv>,
+    ctx: NetContext<JsEnv>,
+    next: NetNext<JsEnv>,
     called_next: Arc<AtomicBool>,
 ) -> Result<Unknown<'static>> {
     let slot = StdMutex::new(Some((ctx, next)));
@@ -1187,11 +1183,11 @@ fn make_next(
             if called_next.swap(true, Ordering::SeqCst) {
                 return Err(Error::from_reason("next() called multiple times"));
             }
-            let Some((core_ctx, core_next)) = slot.lock().unwrap().take() else {
+            let Some((net_ctx, net_next)) = slot.lock().unwrap().take() else {
                 return Err(Error::from_reason("next() called multiple times"));
             };
             let promise = ctx.env.spawn_future(async move {
-                core_next.run(core_ctx).await;
+                net_next.run(net_ctx).await;
                 Ok(())
             })?;
             Ok(own(promise.to_unknown()))
@@ -1199,7 +1195,7 @@ fn make_next(
     Ok(own(next_fn.to_unknown()))
 }
 
-fn build_context(env: &Env, ctx: &CoreContext<JsEnv>) -> Result<Object<'static>> {
+fn build_context(env: &Env, ctx: &NetContext<JsEnv>) -> Result<Object<'static>> {
     let mut object = Object::new(env)?;
     let req = &ctx.req;
     let state = ctx.env.state.clone();
@@ -1244,7 +1240,7 @@ fn build_context(env: &Env, ctx: &CoreContext<JsEnv>) -> Result<Object<'static>>
     Ok(object)
 }
 
-fn attach_context_methods(env: &Env, object: &mut Object, ctx: &CoreContext<JsEnv>) -> Result<()> {
+fn attach_context_methods(env: &Env, object: &mut Object, ctx: &NetContext<JsEnv>) -> Result<()> {
     let state = ctx.env.state.clone();
     let text_state = state.clone();
     let text: Function<(), Unknown<'static>> = env
@@ -1838,7 +1834,7 @@ async fn dispatch_inner(
     execution: Option<JsRef>,
 ) -> Result<Wire> {
     let head = prepared.method.eq_ignore_ascii_case("HEAD");
-    if !inner.core.has_match(&prepared.method, &prepared.path)
+    if !inner.net.has_match(&prepared.method, &prepared.path)
         && let Some(wire) = call_legacy(&inner, &prepared).await?
     {
         return Ok(wire);
@@ -1853,11 +1849,11 @@ async fn dispatch_inner(
         state: state.clone(),
         not_found: inner.not_found_js.lock().unwrap().clone(),
     });
-    let mut request = core::Request::new(&prepared.method, &prepared.url);
+    let mut request = net::Request::new(&prepared.method, &prepared.url);
     request.path = prepared.path;
     request.headers = prepared.headers;
     request.body = prepared.body;
-    let response = inner.core.dispatch(request, env).await;
+    let response = inner.net.dispatch(request, env).await;
     let execution = state.lock().unwrap().execution.take();
     Ok(Wire {
         status: response.status,

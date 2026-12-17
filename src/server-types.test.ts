@@ -99,8 +99,8 @@ void routeArity;
 void generatedDeclarationAssertions;
 
 test("Server is the native constructor, not a wrapper", () => {
-  expect(Server).toBe(native.Server);
-  expect(new Server()).toBeInstanceOf(native.Server);
+  expect(Server).toBe(native.net.Server);
+  expect(new Server()).toBeInstanceOf(native.net.Server);
 });
 
 test("the public Response facade is still constructible", () => {

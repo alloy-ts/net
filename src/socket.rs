@@ -13,7 +13,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
 
 /// A TCP socket wrapping independent read and write halves.
-#[napi]
+#[napi(namespace = "net")]
 pub struct Socket {
     read_half: Arc<Mutex<Option<OwnedReadHalf>>>,
     write_half: Arc<Mutex<Option<OwnedWriteHalf>>>,
@@ -25,7 +25,7 @@ pub struct Socket {
     cancelled: tokio::sync::watch::Sender<bool>,
 }
 
-#[napi]
+#[napi(namespace = "net")]
 impl Socket {
     #[napi(constructor)]
     pub fn new() -> Self {
@@ -208,7 +208,7 @@ impl Default for Socket {
 }
 
 /// A TCP server wrapping `tokio::net::TcpListener`.
-#[napi]
+#[napi(namespace = "net")]
 pub struct NetServer {
     accepting: tokio::sync::RwLock<()>,
     listener: Arc<Mutex<Option<Arc<TcpListener>>>>,
@@ -217,7 +217,7 @@ pub struct NetServer {
     cancelled: tokio::sync::watch::Sender<bool>,
 }
 
-#[napi]
+#[napi(namespace = "net")]
 impl NetServer {
     #[napi(constructor)]
     pub fn new() -> Self {
@@ -311,13 +311,13 @@ impl Default for NetServer {
 }
 
 /// Helper function to create a new `NetServer`.
-#[napi]
+#[napi(namespace = "net")]
 pub fn create_net_server() -> NetServer {
     NetServer::new()
 }
 
 /// Helper function to connect to a TCP server.
-#[napi]
+#[napi(namespace = "net")]
 pub async fn connect_socket(port: u16, host: Option<String>) -> napi::Result<Socket> {
     let sock = Socket::new();
     sock.connect(port, host).await?;
