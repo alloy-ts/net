@@ -1,6 +1,8 @@
+pub mod core;
 pub mod fetch;
 pub mod fs;
 pub mod http;
+pub mod native;
 pub mod request;
 pub mod response;
 pub mod router;
