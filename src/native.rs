@@ -90,7 +90,16 @@ async fn dispatch<E: Send + Sync + 'static>(
         .collect();
     net_request.body = bytes.to_vec();
 
-    let response = app.server.dispatch(net_request, app.env.clone()).await;
+    // Handler timeout is opt-in on the core server; the timer lives
+    // here in the adapter, never in the platform-free core.
+    let response = match app.server.timeout_duration() {
+        Some(timeout) => {
+            app.server
+                .dispatch_with_timer(net_request, app.env.clone(), tokio::time::sleep(timeout))
+                .await
+        }
+        None => app.server.dispatch(net_request, app.env.clone()).await,
+    };
     let status = StatusCode::from_u16(response.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut builder = AxumResponse::builder().status(status);
     for (name, value) in &response.headers {

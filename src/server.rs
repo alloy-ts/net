@@ -16,6 +16,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
 
 use axum::{
     Router,
@@ -87,6 +88,10 @@ struct JsEnv {
     env_value: Value,
     state: Arc<StdMutex<JsState>>,
     not_found: Option<Arc<JsHandler>>,
+    /// Whole-dispatch handler deadline, when a timeout is configured.
+    /// Every JS invocation in the chain races against it, so a hung
+    /// handler, middleware, notFound or onError cannot outlive it.
+    deadline: Option<tokio::time::Instant>,
 }
 
 enum InvocationKind {
@@ -143,9 +148,25 @@ impl JsHandler {
                 kind,
             },
         );
-        let outcome = match self.remote.call_async_catch(id.to_string()).await {
-            Ok(promise) => promise.await,
-            Err(error) => Err(error),
+        let call = async {
+            match self.remote.call_async_catch(id.to_string()).await {
+                Ok(promise) => promise.await,
+                Err(error) => Err(error),
+            }
+        };
+        let outcome = match ctx.env.deadline {
+            Some(deadline) => match tokio::time::timeout_at(deadline, call).await {
+                Ok(outcome) => outcome,
+                Err(_) => {
+                    // Do not leak the registry entry. If the JS side
+                    // picks the invocation up later it finds nothing
+                    // and the handler never runs; if it already ran,
+                    // its late result is discarded with the promise.
+                    self.pending.invocations.lock().unwrap().remove(&id);
+                    return Err(net::Error::timeout());
+                }
+            },
+            None => call.await,
         };
         // If the JS side never picked the invocation up, do not leak it.
         self.pending.invocations.lock().unwrap().remove(&id);
@@ -172,7 +193,7 @@ impl JsHandler {
                     Err(net::Error::from(NOT_FINALIZED))
                 }
             }
-            Err(error) => Err(net::Error(error_message(&error))),
+            Err(error) => Err(net::Error::new(error_message(&error))),
         }
     }
 }
@@ -212,6 +233,7 @@ impl net::ErrorHandler<JsEnv> for JsErrorHandler {
                 .await
             {
                 Ok(response) => response,
+                Err(error) if error.is_timeout() => net::Response::gateway_timeout(),
                 Err(_) => net::Response::new(500, b"Internal Server Error".to_vec())
                     .header("content-type", "text/plain; charset=UTF-8"),
             }
@@ -252,6 +274,9 @@ struct Inner {
     legacy_remote: StdMutex<Option<Arc<RemoteFn>>>,
     running: Mutex<Option<Running>>,
     timer: StdMutex<Option<JsRef>>,
+    /// Handler timeout budget from `timeoutMs` (alias `timeout`), in
+    /// milliseconds. `None` (default) disables it.
+    timeout: Option<Duration>,
 }
 
 struct LegacyTable {
@@ -350,13 +375,17 @@ impl Default for SmartRouter {
 
 #[napi(namespace = "net")]
 impl Server {
-    #[napi(constructor)]
+    #[napi(
+        constructor,
+        ts_args_type = "options?: { strict?: boolean; port?: number; host?: string; router?: unknown; getPath?: (req: any) => string; routes?: Record<string, unknown>; fetch?: unknown; timeoutMs?: number; timeout?: number }"
+    )]
     pub fn new(env: Env, options: Option<Object>) -> Result<Self> {
         let mut strict = true;
         let mut port = 3000u16;
         let mut host = "127.0.0.1".to_owned();
         let mut router_kind = net::RouterKind::Smart;
         let mut get_path = None;
+        let mut timeout = None;
         let mut legacy_routes = Vec::new();
         let mut legacy_fetch = None;
         if let Some(options) = options {
@@ -402,6 +431,17 @@ impl Server {
                     }
                 }
             }
+            // Handler timeout in milliseconds; `timeoutMs` wins over
+            // the `timeout` alias. Non-positive or non-finite disables.
+            for name in ["timeoutMs", "timeout"] {
+                if let Ok(value) = options.get_named_property::<f64>(name)
+                    && value.is_finite()
+                    && value > 0.0
+                {
+                    timeout = Some(Duration::from_secs_f64(value / 1000.0));
+                    break;
+                }
+            }
             if let Ok(value) = options.get_named_property::<Unknown>("fetch")
                 && is_defined(&value)
             {
@@ -410,6 +450,7 @@ impl Server {
         }
         let net_server = net::Server::with_router(router_kind);
         net_server.strict(strict);
+        net_server.timeout(timeout);
         let inner = Arc::new(Inner {
             host,
             configured_port: port,
@@ -422,6 +463,7 @@ impl Server {
             legacy_remote: StdMutex::new(None),
             running: Mutex::new(None),
             timer: StdMutex::new(None),
+            timeout,
         });
         *inner.legacy_remote.lock().unwrap() =
             legacy_remote(&env, &inner, legacy_routes, legacy_fetch)?;
@@ -1834,8 +1876,11 @@ async fn dispatch_inner(
     execution: Option<JsRef>,
 ) -> Result<Wire> {
     let head = prepared.method.eq_ignore_ascii_case("HEAD");
+    let deadline = inner
+        .timeout
+        .map(|timeout| tokio::time::Instant::now() + timeout);
     if !inner.net.has_match(&prepared.method, &prepared.path)
-        && let Some(wire) = call_legacy(&inner, &prepared).await?
+        && let Some(wire) = call_legacy(&inner, &prepared, deadline).await?
     {
         return Ok(wire);
     }
@@ -1848,6 +1893,7 @@ async fn dispatch_inner(
         env_value,
         state: state.clone(),
         not_found: inner.not_found_js.lock().unwrap().clone(),
+        deadline,
     });
     let mut request = net::Request::new(&prepared.method, &prepared.url);
     request.path = prepared.path;
@@ -1951,7 +1997,11 @@ fn dispatch_legacy(
     promise_of(env, empty_reply(env, "miss")?)
 }
 
-async fn call_legacy(inner: &Inner, prepared: &Prepared) -> Result<Option<Wire>> {
+async fn call_legacy(
+    inner: &Inner,
+    prepared: &Prepared,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<Option<Wire>> {
     let Some(remote) = inner.legacy_remote.lock().unwrap().clone() else {
         return Ok(None);
     };
@@ -1962,9 +2012,23 @@ async fn call_legacy(inner: &Inner, prepared: &Prepared) -> Result<Option<Wire>>
         .lock()
         .unwrap()
         .insert(id, prepared.clone());
-    let outcome = match remote.call_async_catch(id.to_string()).await {
-        Ok(promise) => promise.await,
-        Err(error) => Err(error),
+    let call = async {
+        match remote.call_async_catch(id.to_string()).await {
+            Ok(promise) => promise.await,
+            Err(error) => Err(error),
+        }
+    };
+    let outcome = match deadline {
+        Some(deadline) => match tokio::time::timeout_at(deadline, call).await {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                inner.pending.legacy.lock().unwrap().remove(&id);
+                return Ok(Some(timeout_wire(
+                    prepared.method.eq_ignore_ascii_case("HEAD"),
+                )));
+            }
+        },
+        None => call.await,
     };
     inner.pending.legacy.lock().unwrap().remove(&id);
     let (kind, status, headers, body) = match outcome {
@@ -1991,6 +2055,18 @@ fn error_wire(message: &str) -> Wire {
         headers: vec![("content-type".into(), "text/plain; charset=UTF-8".into())],
         body: message.as_bytes().to_vec(),
         head: false,
+        head_content_length: None,
+        execution: None,
+    }
+}
+
+fn timeout_wire(head: bool) -> Wire {
+    let response = net::Response::gateway_timeout();
+    Wire {
+        status: response.status,
+        headers: response.headers,
+        body: response.body,
+        head,
         head_content_length: None,
         execution: None,
     }
