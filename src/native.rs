@@ -1,1 +1,144 @@
-Ly8hIEF4dW0gYWRhcHRlciBmb3IgdGhlIHBsYXRmb3JtLWZyZWUgW2BjcmF0ZTo6bmV0OjpTZXJ2ZXJgXS4KLy8hCi8vISBDb252ZXJzaW9uIG9ubHk6IEF4dW0gcmVxdWVzdCAtPiBjb3JlIHJlcXVlc3QgLT4gZGlzcGF0Y2ggLT4gQXh1bQovLyEgcmVzcG9uc2UuIEFsbCByb3V0aW5nIGFuZCBtaWRkbGV3YXJlIHNlbWFudGljcyBsaXZlIGluIHRoZSBjb3JlLgoKdXNlIHN0ZDo6c3luYzo6QXJjOwoKdXNlIGF4dW06OlJvdXRlcjsKdXNlIGF4dW06OmJvZHk6OntCb2R5LCB0b19ieXRlc307CnVzZSBheHVtOjpleHRyYWN0Ojp7UmVxdWVzdCBhcyBBeHVtUmVxdWVzdCwgU3RhdGV9Owp1c2UgYXh1bTo6aHR0cDo6e0hlYWRlck5hbWUsIEhlYWRlclZhbHVlLCBTdGF0dXNDb2RlfTsKdXNlIGF4dW06OnJlc3BvbnNlOjpSZXNwb25zZSBhcyBBeHVtUmVzcG9uc2U7CnVzZSBheHVtOjpyb3V0aW5nOjphbnk7Cgp1c2UgY3JhdGU6Om5ldDo6e1JlcXVlc3QsIFNlcnZlcn07Cgpjb25zdCBNQVhfQk9EWV9CWVRFUzogdXNpemUgPSAxNiAqIDEwMjQgKiAxMDI0OwoKc3RydWN0IEFwcDxFPiB7CiAgICBzZXJ2ZXI6IFNlcnZlcjxFPiwKICAgIGVudjogQXJjPEU+LAp9CgovLy8gQW4gQXh1bSByb3V0ZXIgc2VydmluZyBgc2VydmVyYCB3aXRoIGVudmlyb25tZW50IGBlbnZgLgpwdWIgZm4gcm91dGVyPEU6IFNlbmQgKyBTeW5jICsgJ3N0YXRpYz4oc2VydmVyOiBTZXJ2ZXI8RT4sIGVudjogRSkgLT4gUm91dGVyIHsKICAgIFJvdXRlcjo6bmV3KCkKICAgICAgICAuZmFsbGJhY2soYW55KGRpc3BhdGNoOjo8RT4pKQogICAgICAgIC53aXRoX3N0YXRlKEFyYzo6bmV3KEFwcCB7CiAgICAgICAgICAgIHNlcnZlciwKICAgICAgICAgICAgZW52OiBBcmM6Om5ldyhlbnYpLAogICAgICAgIH0pKQp9CgovLy8gU2VydmUgYHNlcnZlcmAgb24gYGhvc3Q6cG9ydGAgdW50aWwgdGhlIHByb2Nlc3MgaXMgc3RvcHBlZC4KcHViIGFzeW5jIGZuIHNlcnZlPEU6IFNlbmQgKyBTeW5jICsgJ3N0YXRpYz4oCiAgICBzZXJ2ZXI6IFNlcnZlcjxFPiwKICAgIGVudjogRSwKICAgIGhvc3Q6ICZzdHIsCiAgICBwb3J0OiB1MTYsCikgLT4gc3RkOjppbzo6UmVzdWx0PCgpPiB7CiAgICBzZXJ2ZV93aXRoX3NodXRkb3duKHNlcnZlciwgZW52LCBob3N0LCBwb3J0LCBzdGQ6OmZ1dHVyZTo6cGVuZGluZygpKS5hd2FpdAp9CgovLy8gU2VydmUgdW50aWwgYHNodXRkb3duYCByZXNvbHZlcywgdGhlbiBkcmFpbiBpbi1mbGlnaHQgcmVxdWVzdHMuCnB1YiBhc3luYyBmbiBzZXJ2ZV93aXRoX3NodXRkb3duPEU6IFNlbmQgKyBTeW5jICsgJ3N0YXRpYz4oCiAgICBzZXJ2ZXI6IFNlcnZlcjxFPiwKICAgIGVudjogRSwKICAgIGhvc3Q6ICZzdHIsCiAgICBwb3J0OiB1MTYsCiAgICBzaHV0ZG93bjogaW1wbCBzdGQ6OmZ1dHVyZTo6RnV0dXJlPE91dHB1dCA9ICgpPiArIFNlbmQgKyAnc3RhdGljLAopIC0+IHN0ZDo6aW86OlJlc3VsdDwoKT4gewogICAgbGV0IGxpc3RlbmVyID0gdG9raW86Om5ldDo6VGNwTGlzdGVuZXI6OmJpbmQoKGhvc3QsIHBvcnQpKS5hd2FpdD87CiAgICBheHVtOjpzZXJ2ZShsaXN0ZW5lciwgcm91dGVyKHNlcnZlciwgZW52KSkKICAgICAgICAud2l0aF9ncmFjZWZ1bF9zaHV0ZG93bihzaHV0ZG93bikKICAgICAgICAuYXdhaXQKfQoKYXN5bmMgZm4gZGlzcGF0Y2g8RTogU2VuZCArIFN5bmMgKyAnc3RhdGljPigKICAgIFN0YXRlKGFwcCk6IFN0YXRlPEFyYzxBcHA8RT4+PiwKICAgIHJlcXVlc3Q6IEF4dW1SZXF1ZXN0LAopIC0+IEF4dW1SZXNwb25zZSB7CiAgICBsZXQgKHBhcnRzLCBib2R5KSA9IHJlcXVlc3QuaW50b19wYXJ0cygpOwogICAgbGV0IGJ5dGVzID0gbWF0Y2ggdG9fYnl0ZXMoYm9keSwgTUFYX0JPRFlfQllURVMpLmF3YWl0IHsKICAgICAgICBPayhieXRlcykgPT4gYnl0ZXMsCiAgICAgICAgRXJyKF8pID0+IHJldHVybiBlcnJvcihTdGF0dXNDb2RlOjpQQVlMT0FEX1RPT19MQVJHRSksCiAgICB9OwogICAgbGV0IGhvc3QgPSBwYXJ0cwogICAgICAgIC5oZWFkZXJzCiAgICAgICAgLmdldChheHVtOjpodHRwOjpoZWFkZXI6OkhPU1QpCiAgICAgICAgLmFuZF90aGVuKHx2YWx1ZXwgdmFsdWUudG9fc3RyKCkub2soKSkKICAgICAgICAudW53cmFwX29yKCJsb2NhbGhvc3QiKTsKICAgIGxldCBwYXRoX2FuZF9xdWVyeSA9IHBhcnRzCiAgICAgICAgLnVyaQogICAgICAgIC5wYXRoX2FuZF9xdWVyeSgpCiAgICAgICAgLm1hcF9vcigiLyIsIHx2YWx1ZXwgdmFsdWUuYXNfc3RyKCkpOwogICAgbGV0IG11dCBuZXRfcmVxdWVzdCA9IFJlcXVlc3Q6Om5ldygKICAgICAgICBwYXJ0cy5tZXRob2QuYXNfc3RyKCksCiAgICAgICAgJmZvcm1hdCEoImh0dHA6Ly97aG9zdH17cGF0aF9hbmRfcXVlcnl9IiksCiAgICApOwogICAgbmV0X3JlcXVlc3QucGF0aCA9IHBhcnRzLnVyaS5wYXRoKCkudG9fb3duZWQoKTsKICAgIG5ldF9yZXF1ZXN0LmhlYWRlcnMgPSBwYXJ0cwogICAgICAgIC5oZWFkZXJzCiAgICAgICAgLml0ZXIoKQogICAgICAgIC5tYXAofChuYW1lLCB2YWx1ZSl8IHsKICAgICAgICAgICAgKAogICAgICAgICAgICAgICAgbmFtZS5hc19zdHIoKS50b19vd25lZCgpLAogICAgICAgICAgICAgICAgU3RyaW5nOjpmcm9tX3V0ZjhfbG9zc3kodmFsdWUuYXNfYnl0ZXMoKSkuaW50b19vd25lZCgpLAogICAgICAgICAgICApCiAgICAgICAgfSkKICAgICAgICAuY29sbGVjdCgpOwogICAgbmV0X3JlcXVlc3QuYm9keSA9IGJ5dGVzLnRvX3ZlYygpOwoKICAgIGxldCBoZWFkID0gbmV0X3JlcXVlc3QubWV0aG9kLmVxX2lnbm9yZV9hc2NpaV9jYXNlKCJIRUFEIik7CiAgICAvLyBIYW5kbGVyIHRpbWVvdXQgaXMgb3B0LWluIG9uIHRoZSBjb3JlIHNlcnZlcjsgdGhlIHRpbWVyIGxpdmVzCiAgICAvLyBoZXJlIGluIHRoZSBhZGFwdGVyLCBuZXZlciBpbiB0aGUgcGxhdGZvcm0tZnJlZSBjb3JlLgogICAgbGV0IHJlc3BvbnNlID0gbWF0Y2ggYXBwLnNlcnZlci50aW1lb3V0X2R1cmF0aW9uKCkgewogICAgICAgIFNvbWUodGltZW91dCkgPT4gewogICAgICAgICAgICBhcHAuc2VydmVyCiAgICAgICAgICAgICAgICAuZGlzcGF0Y2hfd2l0aF90aW1lcihuZXRfcmVxdWVzdCwgYXBwLmVudi5jbG9uZSgpLCB0b2tpbzo6dGltZTo6c2xlZXAodGltZW91dCkpCiAgICAgICAgICAgICAgICAuYXdhaXQKICAgICAgICB9CiAgICAgICAgTm9uZSA9PiBhcHAuc2VydmVyLmRpc3BhdGNoKG5ldF9yZXF1ZXN0LCBhcHAuZW52LmNsb25lKCkpLmF3YWl0LAogICAgfTsKICAgIGxldCBzdGF0dXMgPSBTdGF0dXNDb2RlOjpmcm9tX3UxNihyZXNwb25zZS5zdGF0dXMpLnVud3JhcF9vcihTdGF0dXNDb2RlOjpJTlRFUk5BTF9TRVJWRVJfRVJST1IpOwogICAgbGV0IG11dCBidWlsZGVyID0gQXh1bVJlc3BvbnNlOjpidWlsZGVyKCkuc3RhdHVzKHN0YXR1cyk7CiAgICBsZXQgbXV0IGRlY2xhcmVkX2xlbmd0aCA9IE5vbmU7CiAgICBmb3IgKG5hbWUsIHZhbHVlKSBpbiAmcmVzcG9uc2UuaGVhZGVycyB7CiAgICAgICAgaWYgbmFtZS5lcV9pZ25vcmVfYXNjaWlfY2FzZSgiY29udGVudC1sZW5ndGgiKSB7CiAgICAgICAgICAgIGRlY2xhcmVkX2xlbmd0aCA9IHZhbHVlLnBhcnNlOjo8dXNpemU+KCkub2soKTsKICAgICAgICAgICAgY29udGludWU7CiAgICAgICAgfQogICAgICAgIGlmIG5hbWUuZXFfaWdub3JlX2FzY2lpX2Nhc2UoInRyYW5zZmVyLWVuY29kaW5nIikKICAgICAgICAgICAgfHwgbmFtZS5lcV9pZ25vcmVfYXNjaWlfY2FzZSgiY29ubmVjdGlvbiIpCiAgICAgICAgewogICAgICAgICAgICBjb250aW51ZTsKICAgICAgICB9CiAgICAgICAgbGV0IChPayhuYW1lKSwgT2sodmFsdWUpKSA9ICgKICAgICAgICAgICAgSGVhZGVyTmFtZTo6dHJ5X2Zyb20obmFtZS5hc19zdHIoKSksCiAgICAgICAgICAgIEhlYWRlclZhbHVlOjp0cnlfZnJvbSh2YWx1ZS5hc19zdHIoKSksCiAgICAgICAgKSBlbHNlIHsKICAgICAgICAgICAgcmV0dXJuIGVycm9yKFN0YXR1c0NvZGU6OklOVEVSTkFMX1NFUlZFUl9FUlJPUik7CiAgICAgICAgfTsKICAgICAgICBidWlsZGVyID0gYnVpbGRlci5oZWFkZXIobmFtZSwgdmFsdWUpOwogICAgfQogICAgaWYgaGVhZCAmJiBzdGF0dXMgIT0gU3RhdHVzQ29kZTo6Tk9fQ09OVEVOVCAmJiBzdGF0dXMgIT0gU3RhdHVzQ29kZTo6Tk9UX01PRElGSUVEIHsKICAgICAgICBidWlsZGVyID0gYnVpbGRlci5oZWFkZXIoCiAgICAgICAgICAgIGF4dW06Omh0dHA6OmhlYWRlcjo6Q09OVEVOVF9MRU5HVEgsCiAgICAgICAgICAgIGRlY2xhcmVkX2xlbmd0aAogICAgICAgICAgICAgICAgLm9yKHJlc3BvbnNlLmhlYWRfY29udGVudF9sZW5ndGgpCiAgICAgICAgICAgICAgICAudW53cmFwX29yKHJlc3BvbnNlLmJvZHkubGVuKCkpCiAgICAgICAgICAgICAgICAudG9fc3RyaW5nKCksCiAgICAgICAgKTsKICAgIH0KICAgIGJ1aWxkZXIKICAgICAgICAuYm9keShCb2R5Ojpmcm9tKHJlc3BvbnNlLmJvZHkpKQogICAgICAgIC51bndyYXBfb3JfZWxzZSh8X3wgZXJyb3IoU3RhdHVzQ29kZTo6SU5URVJOQUxfU0VSVkVSX0VSUk9SKSkKfQoKZm4gZXJyb3Ioc3RhdHVzOiBTdGF0dXNDb2RlKSAtPiBBeHVtUmVzcG9uc2UgewogICAgQXh1bVJlc3BvbnNlOjpidWlsZGVyKCkKICAgICAgICAuc3RhdHVzKHN0YXR1cykKICAgICAgICAuYm9keShCb2R5OjplbXB0eSgpKQogICAgICAgIC5leHBlY3QoInZhbGlkIGVycm9yIHJlc3BvbnNlIikKfQo=
+//! Axum adapter for the platform-free [`crate::net::Server`].
+//!
+//! Conversion only: Axum request -> core request -> dispatch -> Axum
+//! response. All routing and middleware semantics live in the core.
+
+use std::sync::Arc;
+
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::extract::{Request as AxumRequest, State};
+use axum::http::{HeaderName, HeaderValue, StatusCode};
+use axum::response::Response as AxumResponse;
+use axum::routing::any;
+
+use crate::net::{Request, Server};
+
+const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+struct App<E> {
+    server: Server<E>,
+    env: Arc<E>,
+}
+
+/// An Axum router serving `server` with environment `env`.
+pub fn router<E: Send + Sync + 'static>(server: Server<E>, env: E) -> Router {
+    Router::new()
+        .fallback(any(dispatch::<E>))
+        .with_state(Arc::new(App {
+            server,
+            env: Arc::new(env),
+        }))
+}
+
+/// Serve `server` on `host:port` until the process is stopped.
+pub async fn serve<E: Send + Sync + 'static>(
+    server: Server<E>,
+    env: E,
+    host: &str,
+    port: u16,
+) -> std::io::Result<()> {
+    serve_with_shutdown(server, env, host, port, std::future::pending()).await
+}
+
+/// Serve until `shutdown` resolves, then drain in-flight requests.
+pub async fn serve_with_shutdown<E: Send + Sync + 'static>(
+    server: Server<E>,
+    env: E,
+    host: &str,
+    port: u16,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    let listener = tokio::net::TcpListener::bind((host, port)).await?;
+    axum::serve(listener, router(server, env))
+        .with_graceful_shutdown(shutdown)
+        .await
+}
+
+async fn dispatch<E: Send + Sync + 'static>(
+    State(app): State<Arc<App<E>>>,
+    request: AxumRequest,
+) -> AxumResponse {
+    let (parts, body) = request.into_parts();
+    let bytes = match to_bytes(body, MAX_BODY_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE),
+    };
+    let host = parts
+        .headers
+        .get(axum::http::header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("localhost");
+    let path_and_query = parts
+        .uri
+        .path_and_query()
+        .map_or("/", |value| value.as_str());
+    let mut net_request = Request::new(
+        parts.method.as_str(),
+        &format!("http://{host}{path_and_query}"),
+    );
+    net_request.path = parts.uri.path().to_owned();
+    net_request.headers = parts
+        .headers
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_owned(),
+                String::from_utf8_lossy(value.as_bytes()).into_owned(),
+            )
+        })
+        .collect();
+    net_request.body = bytes.to_vec();
+
+    let head = net_request.method.eq_ignore_ascii_case("HEAD");
+    // Handler timeout is opt-in on the core server; the timer lives
+    // here in the adapter, never in the platform-free core.
+    let response = match app.server.timeout_duration() {
+        Some(timeout) => {
+            app.server
+                .dispatch_with_timer(net_request, app.env.clone(), tokio::time::sleep(timeout))
+                .await
+        }
+        None => app.server.dispatch(net_request, app.env.clone()).await,
+    };
+    let status = StatusCode::from_u16(response.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut builder = AxumResponse::builder().status(status);
+    let mut declared_length = None;
+    for (name, value) in &response.headers {
+        if name.eq_ignore_ascii_case("content-length") {
+            declared_length = value.parse::<usize>().ok();
+            continue;
+        }
+        if name.eq_ignore_ascii_case("transfer-encoding")
+            || name.eq_ignore_ascii_case("connection")
+        {
+            continue;
+        }
+        let (Ok(name), Ok(value)) = (
+            HeaderName::try_from(name.as_str()),
+            HeaderValue::try_from(value.as_str()),
+        ) else {
+            return error(StatusCode::INTERNAL_SERVER_ERROR);
+        };
+        builder = builder.header(name, value);
+    }
+    if head && status != StatusCode::NO_CONTENT && status != StatusCode::NOT_MODIFIED {
+        builder = builder.header(
+            axum::http::header::CONTENT_LENGTH,
+            declared_length
+                .or(response.head_content_length)
+                .unwrap_or(response.body.len())
+                .to_string(),
+        );
+    }
+    builder
+        .body(Body::from(response.body))
+        .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR))
+}
+
+fn error(status: StatusCode) -> AxumResponse {
+    AxumResponse::builder()
+        .status(status)
+        .body(Body::empty())
+        .expect("valid error response")
+}
