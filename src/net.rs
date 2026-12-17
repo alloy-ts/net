@@ -13,13 +13,28 @@ use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::Poll;
 use std::time::Duration;
 
 use crate::router::{
     Matched, RegExpRouter, Router as RouteMap, SmartRouter, TrieRouter, UnsupportedPath,
 };
+
+/// Lock with poison recovery. State behind these mutexes is plain data
+/// (route records, pending headers, registries) whose invariants are not
+/// held across panic points, so a poisoned guard's contents are still
+/// consistent; recovering keeps one panicking handler from taking down
+/// every later request, which `.lock().unwrap()` would do.
+pub(crate) trait LockRecover<T> {
+    fn lock_recover(&self) -> MutexGuard<'_, T>;
+}
+
+impl<T> LockRecover<T> for Mutex<T> {
+    fn lock_recover(&self) -> MutexGuard<'_, T> {
+        self.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
 
 /// Handler future. `Send` on native targets (Axum/Tokio require it);
 /// local on wasm32, where JS values are `!Send`.
@@ -214,7 +229,41 @@ impl Response {
     }
 }
 
+/// RFC 9110 token characters for header names; values must not contain
+/// CR/LF or other controls (response-splitting defense in depth —
+/// adapters also validate at their boundaries). Invalid headers are
+/// dropped rather than emitted.
+pub(crate) fn valid_header(name: &str, value: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+        && value
+            .bytes()
+            .all(|b| b == b'\t' || (0x20..=0x7e).contains(&b) || b >= 0x80)
+}
+
 fn set_header(headers: &mut Vec<(String, String)>, name: &str, value: &str, append: bool) {
+    if !valid_header(name, value) {
+        return;
+    }
     if append {
         if let Some((_, existing)) = headers
             .iter_mut()
@@ -292,17 +341,12 @@ impl<E> Context<E> {
 
     /// Status applied to the final response unless a handler sets its own.
     pub fn status(&self, status: u16) {
-        self.pending.lock().unwrap().status = Some(status);
+        self.pending.lock_recover().status = Some(status);
     }
 
     /// Header applied to the final response, including after `next()`.
     pub fn header(&self, name: &str, value: &str) {
-        set_header(
-            &mut self.pending.lock().unwrap().headers,
-            name,
-            value,
-            false,
-        );
+        set_header(&mut self.pending.lock_recover().headers, name, value, false);
     }
 
     pub fn text(&self, body: impl Into<String>, status: u16) -> Response {
@@ -618,12 +662,12 @@ impl<E> Server<E> {
     /// opts in. The core owns no timer; adapters enforce the budget
     /// (see [`Server::dispatch_with_timer`]).
     pub fn timeout(&self, timeout: Option<Duration>) -> Self {
-        *self.inner.timeout.lock().unwrap() = timeout;
+        *self.inner.timeout.lock_recover() = timeout;
         self.clone()
     }
 
     pub fn timeout_duration(&self) -> Option<Duration> {
-        *self.inner.timeout.lock().unwrap()
+        *self.inner.timeout.lock_recover()
     }
 
     /// Register a handler, reporting unsupported patterns instead of
@@ -646,9 +690,9 @@ impl<E> Server<E> {
         on_error: Option<Arc<dyn ErrorHandler<E>>>,
     ) -> std::result::Result<(), UnsupportedPath> {
         let full = merge_path(&self.base_path, path);
-        let mut records = self.inner.records.lock().unwrap();
+        let mut records = self.inner.records.lock_recover();
         let id = records.len() as u32;
-        self.inner.router.lock().unwrap().add(method, &full, id)?;
+        self.inner.router.lock_recover().add(method, &full, id)?;
         records.push(Record {
             method: method.to_ascii_uppercase(),
             path: full,
@@ -719,8 +763,8 @@ impl<E> Server<E> {
         sub: &Server<E>,
     ) -> std::result::Result<(), UnsupportedPath> {
         let target = self.base_path(prefix);
-        let sub_error = sub.inner.on_error.lock().unwrap().clone();
-        let records = sub.inner.records.lock().unwrap().clone();
+        let sub_error = sub.inner.on_error.lock_recover().clone();
+        let records = sub.inner.records.lock_recover().clone();
         for record in records {
             if !belongs_to(&record.base_path, &sub.base_path) {
                 continue;
@@ -748,12 +792,12 @@ impl<E> Server<E> {
     }
 
     pub fn not_found(&self, handler: impl Handler<E> + 'static) -> Self {
-        *self.inner.not_found.lock().unwrap() = Some(Arc::new(handler));
+        *self.inner.not_found.lock_recover() = Some(Arc::new(handler));
         self.clone()
     }
 
     pub fn on_error(&self, handler: impl ErrorHandler<E> + 'static) -> Self {
-        *self.inner.on_error.lock().unwrap() = Some(Arc::new(handler));
+        *self.inner.on_error.lock_recover() = Some(Arc::new(handler));
         self.clone()
     }
 
@@ -762,11 +806,11 @@ impl<E> Server<E> {
     }
 
     pub(crate) fn set_not_found(&self, handler: Arc<dyn Handler<E>>) {
-        *self.inner.not_found.lock().unwrap() = Some(handler);
+        *self.inner.not_found.lock_recover() = Some(handler);
     }
 
     pub(crate) fn set_on_error(&self, handler: Arc<dyn ErrorHandler<E>>) {
-        *self.inner.on_error.lock().unwrap() = Some(handler);
+        *self.inner.on_error.lock_recover() = Some(handler);
     }
 
     /// Whether any route or middleware matches, before `not_found`.
@@ -866,7 +910,7 @@ impl<E> Server<E> {
             .unwrap()
             .match_route(&method, &req.path);
         let slots = {
-            let records = self.inner.records.lock().unwrap();
+            let records = self.inner.records.lock_recover();
             matched
                 .into_iter()
                 .filter_map(|matched| {
@@ -880,13 +924,13 @@ impl<E> Server<E> {
         };
         let chain = Arc::new(Chain {
             slots,
-            not_found: self.inner.not_found.lock().unwrap().clone(),
-            on_error: self.inner.on_error.lock().unwrap().clone(),
+            not_found: self.inner.not_found.lock_recover().clone(),
+            on_error: self.inner.on_error.lock_recover().clone(),
         });
         let pending = Arc::new(Mutex::new(Pending::default()));
         let ctx = Context::new(req, env, pending.clone());
         let mut response = run_chain(chain, 0, ctx).await;
-        let pending = pending.lock().unwrap();
+        let pending = pending.lock_recover();
         if let Some(status) = pending.status
             && response.status == 200
         {
@@ -1001,6 +1045,28 @@ mod tests {
         Arc::new(Env {
             token: "secret".into(),
         })
+    }
+
+    #[test]
+    fn lock_recover_survives_poisoning() {
+        let mutex = Mutex::new(vec![1]);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = mutex.lock_recover();
+            panic!("poison");
+        }));
+        assert!(mutex.is_poisoned());
+        mutex.lock_recover().push(2);
+        assert_eq!(*mutex.lock_recover(), [1, 2]);
+    }
+
+    #[test]
+    fn invalid_headers_are_dropped() {
+        let response = Response::new(200, Vec::new())
+            .header("x-ok", "fine")
+            .header("x-bad", "a\r\nInjected: 1")
+            .header("bad name", "v")
+            .header("", "v");
+        assert_eq!(response.headers, [("x-ok".into(), "fine".into())]);
     }
 
     #[tokio::test]

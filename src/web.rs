@@ -26,6 +26,8 @@ use std::sync::{Arc, Mutex as StdMutex};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 
+use crate::js_ref::JsRef;
+use crate::net::LockRecover;
 use crate::request::{RequestInit, execute_http_request_with_redirect};
 
 type Js = Unknown<'static>;
@@ -235,70 +237,6 @@ fn copy_bytes(env: &Env, value: Js) -> Result<Vec<u8>> {
     Ok(bytes[start..end].to_vec())
 }
 
-/// A `napi_ref` to a JS value, for captures that outlive one call (closure
-/// captures, promise callbacks). The reference is released on drop only on
-/// the thread that created it (the JS thread); dropping elsewhere leaks the
-/// reference rather than touching V8 off-thread.
-struct JsRef {
-    inner: sys::napi_ref,
-    env: sys::napi_env,
-    owner: std::thread::ThreadId,
-}
-
-unsafe impl Send for JsRef {}
-unsafe impl Sync for JsRef {}
-
-impl JsRef {
-    fn new(env: &Env, value: Js) -> Result<Self> {
-        let mut reference = std::ptr::null_mut();
-        check_status!(unsafe {
-            sys::napi_create_reference(env.raw(), value.raw(), 1, &mut reference)
-        })?;
-        Ok(Self {
-            inner: reference,
-            env: env.raw(),
-            owner: std::thread::current().id(),
-        })
-    }
-
-    fn get(&self, env: &Env) -> Result<Js> {
-        let mut result = std::ptr::null_mut();
-        check_status!(unsafe {
-            sys::napi_get_reference_value(env.raw(), self.inner, &mut result)
-        })?;
-        Ok(own(unsafe { Unknown::from_napi_value(env.raw(), result)? }))
-    }
-}
-
-impl Clone for JsRef {
-    fn clone(&self) -> Self {
-        let mut count = 0;
-        unsafe {
-            sys::napi_reference_ref(self.env, self.inner, &mut count);
-        }
-        Self {
-            inner: self.inner,
-            env: self.env,
-            owner: self.owner,
-        }
-    }
-}
-
-impl Drop for JsRef {
-    fn drop(&mut self) {
-        if std::thread::current().id() != self.owner {
-            return;
-        }
-        let mut count = 0;
-        unsafe {
-            sys::napi_reference_unref(self.env, self.inner, &mut count);
-            if count == 0 {
-                sys::napi_delete_reference(self.env, self.inner);
-            }
-        }
-    }
-}
-
 /// Constructors shared between the subclass closures (filled in as each is
 /// built; a constructor needs its own reference as `newTarget`).
 struct Shared {
@@ -350,7 +288,7 @@ where
     let super_ctor = global(env, super_name)?;
     let ctor: Function<Args, Js> = env.create_function_from_closure(name, constructor)?;
     let ctor_js = own(ctor.to_unknown());
-    *slot.lock().unwrap() = Some(Arc::new(ctor.create_ref()?));
+    *slot.lock_recover() = Some(Arc::new(ctor.create_ref()?));
     set_prototype_of(env, ctor_js, super_ctor)?;
     let prototype = get(env, ctor_js, "prototype")?;
     let super_prototype = get(env, super_ctor, "prototype")?;
@@ -493,12 +431,14 @@ fn native_file(path: &str, mime_type: &str) -> Result<crate::fs::File> {
 
 fn this_file_state(ctx: &FunctionCallContext, shared: &Shared) -> Result<(Js, String, String)> {
     let this: Js = ctx.this()?;
-    let (path, mime_type) = file_state(ctx.env, shared, this).ok_or_else(|| {
-        Error::new(
-            Status::InvalidArg,
+    let Some((path, mime_type)) = file_state(ctx.env, shared, this) else {
+        // Built-ins throw TypeError for incompatible receivers.
+        ctx.env.throw_type_error(
             "File method called on an incompatible receiver",
-        )
-    })?;
+            None::<&str>,
+        )?;
+        return Err(Error::new(Status::PendingException, "TypeError"));
+    };
     Ok((this, path, mime_type))
 }
 
@@ -768,7 +708,7 @@ fn with_metadata(
     url: String,
     redirected: bool,
 ) -> Result<Js> {
-    let response_ref = JsRef::new(env, response)?;
+    let response_ref = JsRef::new(env, &response.to_unknown())?;
     let clone_shared = shared.clone();
     let clone_url = url.clone();
     let clone: Function<Args, Js> = env.create_function_from_closure("clone", move |ctx| {
@@ -906,8 +846,8 @@ fn web_fetch_inner(env: &Env, shared: &Arc<Shared>, args: Vec<Js>) -> Result<Js>
         call_method(env, request, "arrayBuffer", Vec::new())?
     };
 
-    let request_ref = JsRef::new(env, request)?;
-    let signal_ref = JsRef::new(env, signal)?;
+    let request_ref = JsRef::new(env, &request.to_unknown())?;
+    let signal_ref = JsRef::new(env, &signal.to_unknown())?;
     let then_shared = shared.clone();
     let on_body: Function<Args, Js> =
         env.create_function_from_closure("fetchBody", move |ctx| {
@@ -928,7 +868,7 @@ fn web_fetch_inner(env: &Env, shared: &Arc<Shared>, args: Vec<Js>) -> Result<Js>
                 env.create_function_from_closure("forEach", move |ctx| {
                     let value: String = ctx.get(0)?;
                     let key: String = ctx.get(1)?;
-                    collect.lock().unwrap().push((key, value));
+                    collect.lock_recover().push((key, value));
                     undefined(ctx.env)
                 })?;
             call_method(
@@ -937,7 +877,7 @@ fn web_fetch_inner(env: &Env, shared: &Arc<Shared>, args: Vec<Js>) -> Result<Js>
                 "forEach",
                 vec![own(for_each.to_unknown())],
             )?;
-            for (key, value) in collected.lock().unwrap().iter() {
+            for (key, value) in collected.lock_recover().iter() {
                 headers.insert(key.clone(), value.clone());
             }
             let body_arg: Js = ctx.get(0)?;
@@ -1003,8 +943,8 @@ fn web_fetch_inner(env: &Env, shared: &Arc<Shared>, args: Vec<Js>) -> Result<Js>
     // Outer promise rejects promptly on abort even while transport is in
     // flight, exactly as the TS facade raced the operation against the
     // signal.
-    let operation_ref = JsRef::new(env, operation)?;
-    let outer_signal_ref = JsRef::new(env, signal)?;
+    let operation_ref = JsRef::new(env, &operation.to_unknown())?;
+    let outer_signal_ref = JsRef::new(env, &signal.to_unknown())?;
     let executor: Function<Args, Js> =
         env.create_function_from_closure("fetchExecutor", move |ctx| {
             let env: &Env = ctx.env;
@@ -1013,8 +953,8 @@ fn web_fetch_inner(env: &Env, shared: &Arc<Shared>, args: Vec<Js>) -> Result<Js>
             let signal = outer_signal_ref.get(env)?;
             let operation = operation_ref.get(env)?;
 
-            let abort_signal_ref = JsRef::new(env, signal)?;
-            let reject_ref = JsRef::new(env, reject)?;
+            let abort_signal_ref = JsRef::new(env, &signal.to_unknown())?;
+            let reject_ref = JsRef::new(env, &reject.to_unknown())?;
             let abort: Function<Args, Js> =
                 env.create_function_from_closure("abort", move |ctx| {
                     let signal = abort_signal_ref.get(ctx.env)?;
@@ -1037,8 +977,8 @@ fn web_fetch_inner(env: &Env, shared: &Arc<Shared>, args: Vec<Js>) -> Result<Js>
             )?;
 
             let settled = call_method(env, operation, "then", vec![resolve, reject])?;
-            let cleanup_signal_ref = JsRef::new(env, signal)?;
-            let abort_ref = JsRef::new(env, abort_js)?;
+            let cleanup_signal_ref = JsRef::new(env, &signal.to_unknown())?;
+            let abort_ref = JsRef::new(env, &abort_js.to_unknown())?;
             let cleanup: Function<Args, Js> =
                 env.create_function_from_closure("cleanup", move |ctx| {
                     let signal = cleanup_signal_ref.get(ctx.env)?;
@@ -1088,7 +1028,7 @@ pub fn web<'env>(env: &'env Env) -> Result<Object<'env>> {
         response: StdMutex::new(None),
         file: StdMutex::new(None),
         fetch: StdMutex::new(None),
-        file_state: JsRef::new(env, own(symbol.to_unknown()))?,
+        file_state: JsRef::new(env, &symbol.to_unknown())?,
     });
 
     let request = build_request(env, &shared)?;
@@ -1099,7 +1039,7 @@ pub fn web<'env>(env: &'env Env) -> Result<Object<'env>> {
     let fetch: Function<Args, Js> = env.create_function_from_closure("fetch", move |ctx| {
         web_fetch(ctx.env, &fetch_shared, ctx.arguments::<Js>()?)
     })?;
-    *shared.fetch.lock().unwrap() = Some(Arc::new(fetch.create_ref()?));
+    *shared.fetch.lock_recover() = Some(Arc::new(fetch.create_ref()?));
 
     let mut object = Object::new(env)?;
     object.set_named_property("Request", request)?;
