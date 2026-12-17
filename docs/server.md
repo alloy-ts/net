@@ -1,42 +1,132 @@
-# Local and portable servers
+# Servers and adapters
 
-The native `Server` listens with Axum. Its route and middleware API remains
-available through `@alloy-ts/net`. Unlike the earlier Rocket listener, the
-HTTP listener routes custom methods such as `QUERY` and `PURGE` as well as
-in-process `request()` calls. Request bodies are bounded to 16 MiB. The
-current native response bridge buffers the completed response before writing
-it to HTTP; use a pure Fetch handler when a runtime needs streaming output.
+One core, three adapters. The core (`net::Server`) owns routing,
+middleware, `Context`, dispatch, and the handler-timeout budget.
+Each adapter only converts between its platform's request/response
+types and the core's buffered types, and supplies a timer when a
+timeout is configured.
 
-## Local examples
+| Adapter | Entry point | Transport |
+| --- | --- | --- |
+| Native Rust | `alloy_net::native::serve(app, env, host, port)` | Axum listener |
+| Node (N-API) | `new Server(options)`, `await app.start()` | Axum listener, JS handlers |
+| Cloudflare Worker | `alloy_net::worker::dispatch(&app, req, env)` | `#[event(fetch)]`, wasm32 |
 
-Build the native package with `npm run build`, then run either example:
+## Core API
+
+Registration mirrors Hono in both Rust and JavaScript:
+
+- Verbs: `get`/`post`/`put`/`patch`/`delete`/`head`/`options`/
+  `query`, plus `all` and `on(methods, paths, …)` for custom
+  methods such as `QUERY` and `PURGE`.
+- Patterns: static segments, `:param`, `:param?`, `*` wildcards,
+  and `:param{regex}` constraints. Registration order is match
+  order. `strict` mode (default on) distinguishes `/hello` from
+  `/hello/`.
+- Grouping: `use`/`use_` middleware, `route(prefix, sub_app)`,
+  `basePath`/`base_path`, `mount` (JavaScript), `notFound`/
+  `not_found`, `onError`/`on_error` with sub-app error boundaries.
+- Context: `c.req.param/query/header`, `c.text/json/html/
+  redirect`, `c.status`, `c.header`, `c.set`/`c.get` variables,
+  `c.env` bindings. In JavaScript, `c.req.raw` is a Web `Request`.
+- In-process dispatch for tests: `app.request(...)` and
+  `app.fetch(request, env, ctx)` in JavaScript;
+  `app.dispatch(request, env)` in Rust.
+
+The environment type `E` is the caller's choice: a config struct
+natively, the bindings object in JavaScript, and `worker::Env`
+itself in a Worker, so bindings are reachable as `c.env`.
+
+## Native Rust
 
 ```sh
-node --import @oxc-node/core/register examples/server.ts
-node --import @oxc-node/core/register examples/server-static.ts
-node --import @oxc-node/core/register examples/cloud-function-local.ts
+cargo run --example net_server      # PORT env, default 3000
+cargo run --example static_server   # [dir] arg, default examples/static
 ```
 
-`server-static.ts` serves `examples/static` by default, including JSON and
-YAML fixtures. Pass a directory as the first argument and set `PORT` or
-`HOST` to change the listener. The file handler checks the resolved path so
-symlinks cannot escape the chosen directory.
+`native::serve` binds and serves until the process ends;
+`native::serve_with_shutdown` takes a shutdown future and drains
+gracefully. `native::router` exposes the app as an `axum::Router`
+for hosts that compose their own listener.
 
-`cloud-function-local.ts` hosts the portable app in `cloud-app.ts` through the
-native server. The same app is exported from `cloud-function.ts` for a
-Cloudflare Worker. The portable app and adapters are available from
-`@alloy-ts/net/cloud`; this entry point imports neither Node APIs nor the
-native addon. `lambda()`, `google()`, and `azure()` adapt the Fetch handler to
-their respective HTTP function events. The native Axum listener itself runs
-in a Rust/Node host and is not compiled into a Cloudflare Worker.
+`static_server` canonicalizes and confines paths to the chosen
+directory, so `..` and symlink escapes return 404. The reusable
+form is the `serve_static` middleware (native only, see
+[Middleware](middleware.md)).
+
+## Node
+
+Build the native package, then run the examples:
+
+```sh
+npm run build
+node --import @oxc-node/core/register examples/server.ts
+node --import @oxc-node/core/register examples/server-static.ts
+```
+
+Constructor options include `strict`, `port`, `host`, `router`
+(`RegExpRouter`/`TrieRouter`/`SmartRouter`), `getPath`, and
+`timeoutMs`. `await app.start()` starts the Axum listener;
+`app.request()` and `app.fetch()` dispatch in-process without one.
+
+All native exports live under the `net` namespace
+(`import { Server, net } from "@alloy-ts/net"`); top-level names
+are re-exported for convenience. The exported
+`Request`/`Response`/`File`/`Blob`/`Headers`/`fetch` are Web
+facades defined in Rust as subclasses of the global built-ins, so
+`instanceof` checks against the globals hold.
+
+Legacy `routes`/`fetch` constructor options are still accepted as
+a fallback consulted only when no registered route or middleware
+matches. New code should register routes.
+
+## Cloudflare Worker
+
+`examples/worker/` is a standalone crate: the same routes as
+`net_server.rs`, entered through `#[event(fetch)]` and
+`alloy_net::worker::dispatch`. It builds with `worker-build`
+(see its `wrangler.toml`).
+
+```sh
+cd examples/worker
+npx wrangler dev --local
+```
+
+Check the core stays platform-free at any time:
+
+```sh
+cargo check --target wasm32-unknown-unknown --lib
+```
+
+## Handler timeout
+
+Opt-in and off by default, because a default would break
+legitimate long handlers. The budget covers the whole dispatch,
+including middleware and error handlers; on expiry the response
+is `504 Gateway Timeout`, the late handler result is discarded,
+and per-request state is cleaned up.
+
+- Rust: `app.timeout(Some(Duration::from_secs(5)))` — the core
+  races dispatch against a timer future supplied by the adapter
+  (tokio natively, `setTimeout` in a Worker).
+- JavaScript: `new Server({ timeoutMs: 5000 })` (alias `timeout`,
+  milliseconds; non-positive disables).
+
+## Limits
+
+- Bodies are buffered end to end and capped at 16 MiB in every
+  adapter; oversized requests get `413`.
+- No streaming responses, server-sent events, or WebSocket
+  upgrade in the core yet. Handlers return complete responses.
+- A JavaScript handler that blocks the JS thread cannot be
+  preempted by the timeout; only its eventual result is discarded.
 
 ## MCP routes in a Rust host
 
-Build with `cargo build --features mcp` to enable the optional `tower-mcp`
-integration. `McpServer::new(mcp_router).into_router()` mounts streamable HTTP
-at `/mcp` and WebSocket at `/mcp/ws` as an ordinary `axum::Router`. A Rust
-host can pass it to `Server::start_with_router(...)` or call
-`Server::start_with_mcp(...)`. Configure tool middleware with
-`ToolBuilder::layer(...)`, transport middleware with `McpServer::http(...)`
-and `McpServer::websocket(...)`, and HTTP middleware on the final Axum router.
-The JavaScript `Server.start()` call does not install MCP routes.
+Build with `cargo build --features mcp` to enable the optional
+`tower-mcp` integration. `McpServer::new(mcp_router).into_router()`
+mounts streamable HTTP at `/mcp` and WebSocket at `/mcp/ws` as an
+ordinary `axum::Router`. A Rust host can pass it to
+`Server::start_with_router(...)` or call
+`Server::start_with_mcp(...)`. The JavaScript `Server.start()`
+call does not install MCP routes.
