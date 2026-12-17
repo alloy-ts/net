@@ -6,6 +6,7 @@
 //! core honest: `cargo check --target wasm32-unknown-unknown` proves
 //! `net` + `router` carry no platform dependencies.
 
+pub mod middleware;
 pub mod net;
 pub mod router;
 
@@ -24,6 +25,8 @@ pub mod native;
 pub mod request;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod response;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod serve_static;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod server;
 #[cfg(all(not(target_arch = "wasm32"), feature = "mcp"))]

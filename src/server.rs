@@ -26,7 +26,7 @@ use axum::{
     routing::any,
 };
 use napi::bindgen_prelude::*;
-use napi::threadsafe_function::ThreadsafeFunction;
+use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi_derive::napi;
 use serde_json::Value;
 use tokio::sync::{Mutex, oneshot};
@@ -371,6 +371,115 @@ impl Default for SmartRouter {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// A built-in onion middleware value (`crate::middleware`), created by
+/// the `net.cors()` / `net.etag()` / ... factories and registered
+/// with `app.use(path, middleware)` exactly like a JS handler. The
+/// middleware itself runs in Rust; no TS source is involved.
+#[napi(namespace = "net")]
+pub struct Middleware {
+    inner: crate::middleware::Middleware<JsEnv>,
+}
+
+#[napi(object, namespace = "net")]
+pub struct CorsOptions {
+    pub origin: Option<Either<String, Vec<String>>>,
+    pub allow_methods: Option<Vec<String>>,
+    pub allow_headers: Option<Vec<String>>,
+    pub expose_headers: Option<Vec<String>>,
+    pub allow_credentials: Option<bool>,
+    pub max_age: Option<u32>,
+}
+
+#[napi(namespace = "net", js_name = "cors")]
+pub fn cors_middleware(options: Option<CorsOptions>) -> Middleware {
+    let mut cors = crate::middleware::CorsOptions::default();
+    if let Some(options) = options {
+        if let Some(origin) = options.origin {
+            cors.origin = Some(match origin {
+                Either::A(origin) => vec![origin],
+                Either::B(origins) => origins,
+            });
+        }
+        if let Some(methods) = options.allow_methods {
+            cors.allow_methods = methods;
+        }
+        if options.allow_headers.is_some() {
+            cors.allow_headers = options.allow_headers;
+        }
+        if let Some(headers) = options.expose_headers {
+            cors.expose_headers = headers;
+        }
+        if let Some(credentials) = options.allow_credentials {
+            cors.allow_credentials = credentials;
+        }
+        cors.max_age = options.max_age.map(u64::from);
+    }
+    Middleware {
+        inner: crate::middleware::cors(cors),
+    }
+}
+
+#[napi(namespace = "net", js_name = "secureHeaders")]
+pub fn secure_headers_middleware() -> Middleware {
+    Middleware {
+        inner: crate::middleware::secure_headers(crate::middleware::SecureHeadersOptions::default()),
+    }
+}
+
+#[napi(namespace = "net", js_name = "etag")]
+pub fn etag_middleware(weak: Option<bool>) -> Middleware {
+    Middleware {
+        inner: crate::middleware::etag(crate::middleware::EtagOptions {
+            weak: weak.unwrap_or(true),
+        }),
+    }
+}
+
+#[napi(namespace = "net", js_name = "requestId")]
+pub fn request_id_middleware() -> Middleware {
+    Middleware {
+        inner: crate::middleware::request_id(),
+    }
+}
+
+#[napi(namespace = "net", js_name = "basicAuth")]
+pub fn basic_auth_middleware(username: String, password: String) -> Middleware {
+    Middleware {
+        inner: crate::middleware::basic_auth(username, password),
+    }
+}
+
+#[napi(namespace = "net", js_name = "bearerAuth")]
+pub fn bearer_auth_middleware(token: String) -> Middleware {
+    Middleware {
+        inner: crate::middleware::bearer_auth(token),
+    }
+}
+
+#[napi(namespace = "net", js_name = "bodyLimit")]
+pub fn body_limit_middleware(limit: u32) -> Middleware {
+    Middleware {
+        inner: crate::middleware::body_limit(limit as usize),
+    }
+}
+
+#[napi(namespace = "net", js_name = "logger")]
+pub fn logger_middleware(sink: Option<Function<String, ()>>) -> Result<Middleware> {
+    let inner = match sink {
+        Some(sink) => {
+            let remote = sink
+                .build_threadsafe_function::<String>()
+                .callee_handled::<false>()
+                .build()?;
+            crate::middleware::logger(move |line| {
+                remote.call(line, ThreadsafeFunctionCallMode::NonBlocking);
+            })
+        }
+        None => crate::middleware::logger(|line| eprintln!("{line}")),
+    };
+    Ok(Middleware { inner })
 }
 
 #[napi(namespace = "net")]
@@ -960,6 +1069,17 @@ impl Server {
     }
 
     fn add_route(&self, env: &Env, method: &str, path: &str, handler: &Unknown) -> Result<()> {
+        // Built-in middleware values register directly as core
+        // handlers; JS functions go through the handler bridge.
+        if Middleware::instance_of(env, handler).unwrap_or(false) {
+            let middleware =
+                unsafe { ClassInstance::<Middleware>::from_napi_value(env.raw(), handler.raw())? };
+            return self
+                .view
+                .net
+                .try_add(method, path, Arc::new(middleware.inner.clone()))
+                .map_err(|error| Error::from_reason(error.to_string()));
+        }
         self.add_handler(method, path, make_handler(env, *handler, &self.view.inner)?)
     }
 
@@ -1782,7 +1902,15 @@ fn web_response(
         header_object.set_named_property(&key, value)?;
     }
     init.set_named_property("headers", header_object)?;
-    let payload = js_bytes(env, &body)?;
+    // Null-body statuses (101/204/205/304) reject any body in the
+    // Web Response constructor, even an empty Uint8Array.
+    let payload = if body.is_empty() || matches!(status, 101 | 204 | 205 | 304) {
+        let mut null = std::ptr::null_mut();
+        check_status!(unsafe { sys::napi_get_null(env.raw(), &mut null) })?;
+        own(unsafe { Unknown::from_napi_value(env.raw(), null)? })
+    } else {
+        own(js_bytes(env, &body)?)
+    };
     ctor.new_instance(CallArgs((payload, init)))
 }
 

@@ -336,6 +336,20 @@ pub struct Next<E> {
 }
 
 impl<E> Next<E> {
+    /// An exhausted chain: running it yields the not-found response.
+    /// Middleware (`crate::middleware`) uses this when it invokes the
+    /// handler it wraps directly instead of through the chain.
+    pub(crate) fn empty() -> Self {
+        Self {
+            chain: Arc::new(Chain {
+                slots: Vec::new(),
+                not_found: None,
+                on_error: None,
+            }),
+            index: 0,
+        }
+    }
+
     pub fn run(self, ctx: Context<E>) -> HandlerFuture<'static, Response>
     where
         E: Send + Sync + 'static,
