@@ -7,9 +7,17 @@
 //! Paths are canonicalized and confined to the root directory, so
 //! `..` and symlink escapes fall through to the next handler (which
 //! usually 404s). A directory request serves its `index.html`.
+//!
+//! The file is streamed from disk: it is read in chunks as the
+//! response is written, so a large file never has to exist in memory
+//! as a whole.
 
 use std::path::{Path, PathBuf};
 
+use bytes::Bytes;
+use tokio::io::AsyncReadExt;
+
+use crate::body::{Body, StreamError};
 use crate::middleware::{HandlerFn, Middleware, wrap};
 use crate::net::{Context, Response};
 
@@ -33,7 +41,12 @@ fn content_type(path: &Path) -> &'static str {
 
 const MAX_STATIC_BYTES: u64 = 16 * 1024 * 1024;
 
-fn serve_file(root: &Path, request_path: &str) -> Option<Response> {
+/// The chunk size the file is read in.
+const CHUNK_BYTES: usize = 64 * 1024;
+
+/// Resolve a request path to a file under `root`, or `None` when the
+/// path escapes the root, does not exist, or is too large.
+fn resolve(root: &Path, request_path: &str) -> Option<PathBuf> {
     let decoded = crate::router::try_decode(request_path);
     let relative = decoded.trim_start_matches('/');
     let candidate = if relative.is_empty() {
@@ -54,8 +67,37 @@ fn serve_file(root: &Path, request_path: &str) -> Option<Response> {
     if metadata.len() > MAX_STATIC_BYTES {
         return None;
     }
-    let body = std::fs::read(&resolved).ok()?;
-    Some(Response::new(200, body).header("content-type", content_type(&resolved)))
+    Some(resolved)
+}
+
+/// Serve one file as a streamed response.
+async fn serve_file(root: &Path, request_path: &str) -> Option<Response> {
+    let root = root.to_path_buf();
+    let request_path = request_path.to_owned();
+    let resolved = tokio::task::spawn_blocking(move || resolve(&root, request_path.as_str()))
+        .await
+        .ok()
+        .flatten()?;
+    let length = std::fs::metadata(&resolved).ok()?.len();
+    let file = tokio::fs::File::open(&resolved).await.ok()?;
+    // The file is read in chunks as the response is written.
+    let stream = futures_util::stream::unfold(file, |mut file| async move {
+        let mut buffer = vec![0u8; CHUNK_BYTES];
+        match file.read(&mut buffer).await {
+            Ok(0) => None,
+            Ok(read) => {
+                buffer.truncate(read);
+                Some((Ok(Bytes::from(buffer)), file))
+            }
+            Err(error) => Some((Err(StreamError::new(error.to_string())), file)),
+        }
+    });
+    let mut response = Response::new(200, Body::stream(Box::pin(stream)))
+        .header("content-type", content_type(&resolved));
+    // A HEAD response has no body, but it still has the length the GET
+    // would have had.
+    response.head_content_length = Some(length as usize);
+    Some(response)
 }
 
 /// Serve files under `root` (canonicalized at construction; an
@@ -73,9 +115,7 @@ pub fn serve_static<E: Send + Sync + 'static>(root: impl Into<PathBuf>) -> Middl
                 && let Some(root) = root
             {
                 let path = ctx.req.path.clone();
-                if let Ok(Some(response)) =
-                    tokio::task::spawn_blocking(move || serve_file(&root, &path)).await
-                {
+                if let Some(response) = serve_file(&root, &path).await {
                     return Ok(response);
                 }
             }
@@ -110,7 +150,8 @@ mod tests {
             .dispatch(Request::new("GET", "http://localhost/"), Arc::new(()))
             .await;
         assert_eq!(index.status, 200);
-        assert_eq!(index.text(), "<h1>hi</h1>");
+        assert!(index.is_stream());
+        assert_eq!(index.read_text().await.unwrap(), "<h1>hi</h1>");
 
         let json = app
             .dispatch(

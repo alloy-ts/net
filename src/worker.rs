@@ -6,6 +6,10 @@
 //! itself works as `E` (workers-rs marks it `Send + Sync`, and handler
 //! futures are local on wasm32), so bindings are reachable as `c.env`.
 //!
+//! Bodies stream in both directions. The request body becomes a core
+//! stream (the Worker `ReadableStream` is read chunk by chunk), and a
+//! streamed core response is written back as a Worker `ReadableStream`.
+//!
 //! ```ignore
 //! #[event(fetch)]
 //! async fn fetch(req: worker::Request, env: worker::Env, _ctx: worker::Context)
@@ -17,15 +21,21 @@
 
 use std::sync::Arc;
 
+use bytes::Bytes;
+use futures_util::{StreamExt, TryStreamExt};
+
+use crate::body::{Body, StreamError};
 use crate::net::{self, Server};
 
-/// Same buffered-body cap as the native and NAPI adapters.
+/// The largest request body the adapter accepts.
 pub const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 /// Dispatch one Worker fetch event through a core [`Server`].
 ///
 /// Honors the server's handler timeout, racing dispatch against a
-/// `setTimeout`-backed [`worker::Delay`].
+/// `setTimeout`-backed [`worker::Delay`]. The timeout covers the
+/// dispatch; a streamed body is written after it, so the body is not
+/// covered by the handler budget.
 pub async fn dispatch<E>(
     app: &Server<E>,
     req: worker::Request,
@@ -49,7 +59,7 @@ where
     convert_response(response)
 }
 
-/// `worker::Request` -> buffered [`net::Request`]. The inner `Err` is a
+/// `worker::Request` -> core [`net::Request`]. The inner `Err` is a
 /// ready-made 413 response when the body exceeds [`MAX_BODY_BYTES`].
 pub async fn convert_request(
     mut req: worker::Request,
@@ -58,24 +68,25 @@ pub async fn convert_request(
     let url = req.url()?.to_string();
     let headers = req.headers().entries().collect::<Vec<_>>();
     let body = if matches!(method.as_str(), "GET" | "HEAD") {
-        Vec::new()
+        Body::empty()
     } else {
-        req.bytes().await?
+        // The body is a stream: the cap is enforced while it is read.
+        let stream = req.stream()?;
+        let chunks = stream.map(|chunk| {
+            chunk
+                .map(|bytes| Bytes::from(bytes))
+                .map_err(|error| StreamError::new(error.to_string()))
+        });
+        Body::stream(crate::body::limited(chunks, MAX_BODY_BYTES))
     };
-    if body.len() > MAX_BODY_BYTES {
-        return Ok(Err(worker::Response::builder()
-            .with_status(413)
-            .with_header("content-type", "text/plain; charset=UTF-8")?
-            .fixed(b"Payload Too Large".to_vec())));
-    }
     let mut request = net::Request::new(&method, &url);
     request.headers = headers;
     request.body = body;
     Ok(Ok(request))
 }
 
-/// Buffered [`net::Response`] -> `worker::Response`. Duplicate headers
-/// are appended; HEAD content-length is preserved.
+/// Buffered or streamed [`net::Response`] -> `worker::Response`.
+/// Duplicate headers are appended; HEAD content-length is preserved.
 pub fn convert_response(response: net::Response) -> worker::Result<worker::Response> {
     let headers = worker::Headers::new();
     for (name, value) in &response.headers {
@@ -91,8 +102,15 @@ pub fn convert_response(response: net::Response) -> worker::Result<worker::Respo
     if let Some(length) = response.head_content_length {
         headers.set("content-length", &length.to_string())?;
     }
-    Ok(worker::Response::builder()
+    let builder = worker::Response::builder()
         .with_status(response.status)
-        .with_headers(headers)
-        .fixed(response.body))
+        .with_headers(headers);
+    match response.body {
+        Body::Buffered(bytes) => Ok(builder.fixed(bytes.to_vec())),
+        Body::Stream(stream) => {
+            let source = stream.take().unwrap_or_else(crate::body::empty_stream);
+            let stream = source.map_err(|error| worker::Error::RustError(error.to_string()));
+            Ok(builder.from_stream(stream)?)
+        }
+    }
 }

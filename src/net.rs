@@ -17,6 +17,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::Poll;
 use std::time::Duration;
 
+use bytes::Bytes;
+
+pub use crate::body::Body;
+use crate::body::BoxByteStream;
 use crate::router::{
     Matched, RegExpRouter, Router as RouteMap, SmartRouter, TrieRouter, UnsupportedPath,
 };
@@ -97,15 +101,18 @@ impl From<String> for Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// A buffered HTTP request. Adapters enforce their own body-size cap
-/// before constructing this.
+/// An HTTP request.
+///
+/// The body is either buffered or a stream the adapter supplies. A
+/// streamed body is one-shot: reading it consumes it, exactly like a
+/// web `Request` whose body has been read.
 #[derive(Clone, Debug)]
 pub struct Request {
     pub method: String,
     pub url: String,
     pub path: String,
     pub headers: Vec<(String, String)>,
-    pub body: Vec<u8>,
+    pub body: Body,
     pub params: HashMap<String, String>,
 }
 
@@ -128,7 +135,7 @@ impl Request {
             url: url.to_owned(),
             path,
             headers: Vec::new(),
-            body: Vec::new(),
+            body: Body::empty(),
             params: HashMap::new(),
         }
     }
@@ -180,12 +187,61 @@ impl Request {
             .map(|(_, value)| value.as_str())
     }
 
-    pub fn text(&self) -> String {
-        String::from_utf8_lossy(&self.body).into_owned()
+    /// The buffered body as text.
+    ///
+    /// A streamed body has no buffered text: this returns an error and
+    /// [`Request::read_text`] drains the stream instead.
+    pub fn text(&self) -> Result<String> {
+        self.body
+            .as_bytes()
+            .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+            .ok_or_else(|| Error::new("request body is a stream; use `read_text`"))
     }
 
+    /// The buffered body as JSON.
+    ///
+    /// A streamed body has no buffered JSON: this returns an error and
+    /// [`Request::read_json`] drains the stream instead.
     pub fn json(&self) -> Result<serde_json::Value> {
-        serde_json::from_slice(&self.body).map_err(|error| Error::new(error.to_string()))
+        let bytes = self
+            .body
+            .as_bytes()
+            .ok_or_else(|| Error::new("request body is a stream; use `read_json`"))?;
+        serde_json::from_slice(bytes).map_err(|error| Error::new(error.to_string()))
+    }
+
+    /// Read the whole body as text, draining a stream if there is one.
+    pub async fn read_text(&self) -> Result<String> {
+        self.body
+            .clone()
+            .collect_text()
+            .await
+            .map_err(|error| Error::new(error.to_string()))
+    }
+
+    /// Read the whole body as JSON, draining a stream if there is one.
+    pub async fn read_json(&self) -> Result<serde_json::Value> {
+        let bytes = self
+            .body
+            .clone()
+            .collect()
+            .await
+            .map_err(|error| Error::new(error.to_string()))?;
+        serde_json::from_slice(&bytes).map_err(|error| Error::new(error.to_string()))
+    }
+
+    /// Read the whole body as bytes, draining a stream if there is one.
+    pub async fn read_bytes(&self) -> Result<Bytes> {
+        self.body
+            .clone()
+            .collect()
+            .await
+            .map_err(|error| Error::new(error.to_string()))
+    }
+
+    /// Whether the body is produced on demand.
+    pub fn is_streamed(&self) -> bool {
+        self.body.is_stream()
     }
 }
 
@@ -193,18 +249,22 @@ fn decode_query(value: &str) -> String {
     crate::router::try_decode(&value.replace('+', " "))
 }
 
-/// A buffered HTTP response.
+/// An HTTP response.
+///
+/// The body is either buffered or a stream the handler produced. A
+/// streamed body is one-shot: the adapter drains it when it writes the
+/// response.
 #[derive(Clone, Debug)]
 pub struct Response {
     pub status: u16,
     pub headers: Vec<(String, String)>,
-    pub body: Vec<u8>,
+    pub body: Body,
     /// For HEAD responses: length the equivalent GET body would have had.
     pub head_content_length: Option<usize>,
 }
 
 impl Response {
-    pub fn new(status: u16, body: impl Into<Vec<u8>>) -> Self {
+    pub fn new(status: u16, body: impl Into<Body>) -> Self {
         Self {
             status,
             headers: Vec::new(),
@@ -218,8 +278,30 @@ impl Response {
         self
     }
 
+    /// The buffered body as text.
+    ///
+    /// A streamed response has no buffered text: this returns the empty
+    /// string for it. Use [`Response::is_stream`] to tell the two
+    /// apart, or [`Response::read_text`] to drain the stream.
     pub fn text(&self) -> String {
-        String::from_utf8_lossy(&self.body).into_owned()
+        self.body
+            .as_bytes()
+            .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+            .unwrap_or_default()
+    }
+
+    /// Whether the body is produced on demand.
+    pub fn is_stream(&self) -> bool {
+        self.body.is_stream()
+    }
+
+    /// Drain the body and return it as text.
+    pub async fn read_text(&self) -> Result<String> {
+        self.body
+            .clone()
+            .collect_text()
+            .await
+            .map_err(|error| Error::new(error.to_string()))
     }
 
     /// 504 for a handler that exceeded the configured timeout.
@@ -372,6 +454,23 @@ impl<E> Context<E> {
 
     pub fn not_found(&self) -> Response {
         self.text("404 Not Found", 404)
+    }
+
+    /// A response whose body is produced by a stream.
+    ///
+    /// The stream is written as it produces chunks: the body is never
+    /// held in memory as a whole.
+    pub fn stream(&self, stream: BoxByteStream, content_type: &str) -> Response {
+        Response::new(200, Body::stream(stream)).header("content-type", content_type)
+    }
+
+    /// A Server-Sent Events response.
+    ///
+    /// The events are framed by [`crate::sse`]; the body is streamed to
+    /// the client as they are produced.
+    pub fn sse(&self, stream: crate::sse::SseStream) -> Response {
+        self.stream(stream.boxed(), "text/event-stream")
+            .header("cache-control", "no-cache")
     }
 }
 
@@ -889,8 +988,8 @@ impl<E> Server<E> {
         })
         .await;
         if head && response.status == 504 {
-            response.head_content_length = Some(response.body.len());
-            response.body.clear();
+            response.head_content_length = response.body.len();
+            response.body = Body::empty();
         }
         response
     }
@@ -939,8 +1038,10 @@ impl<E> Server<E> {
             set_header(&mut response.headers, name, value, false);
         }
         if head {
-            response.head_content_length = Some(response.body.len());
-            response.body.clear();
+            // A streamed body has no known length; a handler that knows
+            // it (serve_static) sets `head_content_length` itself.
+            response.head_content_length = response.body.len().or(response.head_content_length);
+            response.body = Body::empty();
         }
         response
     }
@@ -976,6 +1077,7 @@ fn merge_path(base: &str, sub: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::StreamExt;
     use serde_json::json;
 
     #[derive(Default)]
@@ -1098,7 +1200,7 @@ mod tests {
         assert_eq!(res.status, 401);
 
         let mut req = Request::new("POST", "http://x/posts");
-        req.body = br#"{"title":"hi"}"#.to_vec();
+        req.body = br#"{"title":"hi"}"#.to_vec().into();
         let res = app.dispatch(req, env()).await;
         assert_eq!(res.status, 201);
         assert_eq!(res.text(), r#"{"created":"hi"}"#);
@@ -1131,6 +1233,61 @@ mod tests {
         assert_eq!(res.status, 200);
         assert!(res.body.is_empty());
     }
+
+    #[tokio::test]
+    async fn a_handler_can_return_a_streamed_body() {
+        let app = Server::<Env>::new();
+        app.get("/stream", |c: Context<Env>, _next: Next<Env>| async move {
+            let chunks = futures_util::stream::iter(vec![
+                Ok::<bytes::Bytes, String>("one".into()),
+                Ok("two".into()),
+            ]);
+            Ok(c.stream(
+                Box::pin(chunks.map(|chunk| chunk.map_err(crate::body::StreamError::new))),
+                "text/plain",
+            ))
+        });
+        let res = app
+            .dispatch(Request::new("GET", "http://x/stream"), env())
+            .await;
+        assert_eq!(res.status, 200);
+        assert!(res.is_stream());
+        assert_eq!(res.text(), "");
+        assert_eq!(res.read_text().await.unwrap(), "onetwo");
+    }
+
+    #[tokio::test]
+    async fn a_streamed_request_body_is_read_through_read_text() {
+        let app = Server::<Env>::new();
+        app.post("/echo", |c: Context<Env>, _next: Next<Env>| async move {
+            let body = c.req.read_text().await?;
+            Ok(c.text(body, 200))
+        });
+        let mut request = Request::new("POST", "http://x/echo");
+        let chunks = futures_util::stream::iter(vec![
+            Ok::<bytes::Bytes, String>("he".into()),
+            Ok("llo".into()),
+        ]);
+        request.body = crate::body::Body::stream(Box::pin(
+            chunks.map(|chunk| chunk.map_err(crate::body::StreamError::new)),
+        ));
+        let res = app.dispatch(request, env()).await;
+        assert_eq!(res.status, 200);
+        assert_eq!(res.text(), "hello");
+    }
+
+    #[tokio::test]
+    async fn a_streamed_request_body_has_no_buffered_text() {
+        let request = Request::new("POST", "http://x/echo");
+        assert!(!request.is_streamed());
+        assert_eq!(request.text().unwrap(), "");
+        let mut streamed = Request::new("POST", "http://x/echo");
+        streamed.body = crate::body::Body::stream(Box::pin(futures_util::stream::empty()));
+        assert!(streamed.is_streamed());
+        let error = streamed.text().unwrap_err();
+        assert!(error.to_string().contains("stream"));
+    }
+
     #[tokio::test]
     async fn handler_timeout_returns_504_and_fast_handlers_are_unaffected() {
         let app = Server::<Env>::new();

@@ -112,12 +112,34 @@ and per-request state is cleaned up.
 - JavaScript: `new Server({ timeoutMs: 5000 })` (alias `timeout`,
   milliseconds; non-positive disables).
 
+## Bodies
+
+A body is either buffered (`Body::Buffered`) or a stream
+(`Body::Stream`). The core moves bytes; the adapters supply the
+source of a stream and the sink it is written to.
+
+- Buffered bodies are capped at 16 MiB; a request that declares
+  more gets `413`, and a streamed request that grows past the cap
+  fails the stream while it is read.
+- The Axum adapter (native Rust and the Node listener) hands the
+  request body to the handler as a stream and writes the response
+  body as the handler produces it: nothing is held in memory as a
+  whole. The Worker adapter does the same over a web
+  `ReadableStream`.
+- The in-process `app.request()` path buffers the request body: a
+  JavaScript `Request` carries its body as bytes.
+- `body_limit` rejects a request whose declared length or buffered
+  body is over the limit. A streamed body with no declared length is
+  skipped: the adapter's cap covers it.
+- `etag` needs the whole body to build a validator, so it skips a
+  streamed response: no `etag`, no `304`.
+- The handler timeout covers the dispatch, up to the response head.
+  A streamed body is written after that, so the Axum adapter stops
+  the stream when the budget runs out.
+
 ## Limits
 
-- Bodies are buffered end to end and capped at 16 MiB in every
-  adapter; oversized requests get `413`.
-- No streaming responses, server-sent events, or WebSocket
-  upgrade in the core yet. Handlers return complete responses.
+- No WebSocket upgrade in the core yet.
 - A JavaScript handler that blocks the JS thread cannot be
   preempted by the timeout; only its eventual result is discarded.
 

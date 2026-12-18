@@ -6,9 +6,12 @@
 //! core honest: `cargo check --target wasm32-unknown-unknown` proves
 //! `net` + `router` carry no platform dependencies.
 
+pub mod body;
+pub mod endo;
 pub mod middleware;
 pub mod net;
 pub mod router;
+pub mod sse;
 
 #[cfg(target_arch = "wasm32")]
 pub mod worker;
@@ -37,6 +40,9 @@ pub mod server_mcp;
 pub mod socket;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod web;
+
+pub use body::{Body, ByteStream, StreamError};
+pub use endo::Endo;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use fetch::*;

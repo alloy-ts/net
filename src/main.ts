@@ -5,6 +5,8 @@
 import { net } from "../dist/index.js";
 
 export { net, __napiBindingTarget } from "../dist/index.js";
+export { streamSSE } from "./streaming.ts";
+export type { SSEEventInit, SSEStream, SSECContext } from "./streaming.ts";
 export const {
   Server,
   RegExpRouter,
