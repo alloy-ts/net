@@ -1,5 +1,8 @@
 //! Onion middleware as endomorphisms: `Middleware<E> = Endo<HandlerFn<E>>`.
 //!
+//! [`Endo`] itself lives in [`crate::endo`], next to the other shape
+//! it takes: `Endo<Stream>`, the byte-stream transform.
+//!
 //! A middleware is a function from handler to handler. Endomorphisms
 //! form a monoid under composition — [`Endo::identity`] is the unit,
 //! [`Endo::compose`] is associative — so a stack of middleware is a
@@ -25,49 +28,10 @@ use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+pub use crate::endo::Endo;
 use crate::net::{
     Context, Handler, HandlerFuture, LockRecover, Next, Response, Result, Server, valid_header,
 };
-
-/// An endomorphism: a function `T -> T`. The monoid unit is
-/// [`Endo::identity`]; the operation is [`Endo::compose`].
-pub struct Endo<T> {
-    f: Arc<dyn Fn(T) -> T + Send + Sync>,
-}
-
-impl<T> Clone for Endo<T> {
-    fn clone(&self) -> Self {
-        Self { f: self.f.clone() }
-    }
-}
-
-impl<T: 'static> Endo<T> {
-    pub fn new(f: impl Fn(T) -> T + Send + Sync + 'static) -> Self {
-        Self { f: Arc::new(f) }
-    }
-
-    /// The monoid unit: passes its argument through unchanged.
-    pub fn identity() -> Self {
-        Self::new(|value| value)
-    }
-
-    pub fn apply(&self, value: T) -> T {
-        (self.f)(value)
-    }
-
-    /// `self ∘ other`: `other` applies first (innermost), `self` is
-    /// outermost. Associative, with [`Endo::identity`] as unit.
-    pub fn compose(self, other: Endo<T>) -> Endo<T> {
-        Endo::new(move |value| self.apply(other.apply(value)))
-    }
-
-    /// Pipeline order: `self.then(other)` registers `self` outermost,
-    /// then `other`. Equal to `self.compose(other)` read left-to-right
-    /// as a stack listing.
-    pub fn then(self, other: Endo<T>) -> Endo<T> {
-        self.compose(other)
-    }
-}
 
 /// A handler as a value: the thing middleware transforms.
 pub type HandlerFn<E> = Arc<dyn Handler<E>>;
@@ -378,7 +342,12 @@ pub fn etag<E: Send + Sync + 'static>(options: EtagOptions) -> Middleware<E> {
         if !cacheable_method || response.status != 200 {
             return Ok(response);
         }
-        let tag = format!("{:x}-{:x}", fnv1a(&response.body), response.body.len());
+        // A validator covers the whole body. A streamed body is not in
+        // memory, so this middleware skips it: no etag, no 304.
+        let Some(body) = response.body.as_bytes() else {
+            return Ok(response);
+        };
+        let tag = format!("{:x}-{:x}", fnv1a(body), body.len());
         let etag = if options.weak {
             format!("W/\"{tag}\"")
         } else {
@@ -392,7 +361,7 @@ pub fn etag<E: Send + Sync + 'static>(options: EtagOptions) -> Middleware<E> {
             });
             if matched {
                 response.status = 304;
-                response.body.clear();
+                response.body = crate::body::Body::empty();
                 response.headers.retain(|(key, _)| {
                     !key.eq_ignore_ascii_case("content-type")
                         && !key.eq_ignore_ascii_case("content-length")
@@ -640,13 +609,23 @@ pub fn bearer_auth<E: Send + Sync + 'static>(token: impl Into<String>) -> Middle
 /// Adapters already cap buffered bodies (16 MiB); this is the
 /// per-route/application limit, Hono `bodyLimit` parity. Checks the
 /// declared `Content-Length` first, then the buffered body.
+/// Reject a request body larger than the limit with a 413.
+///
+/// The limit is enforced against the declared content-length and
+/// against a buffered body. A *streamed* body has no known length
+/// until it is read, so this middleware skips it unless the request
+/// declares one: the cap on streamed bodies is the adapter's job (the
+/// native listener fails the stream once the limit is passed).
 pub fn body_limit<E: Send + Sync + 'static>(limit: usize) -> Middleware<E> {
     wrap(move |ctx: Context<E>, inner: HandlerFn<E>| async move {
         let declared = ctx
             .req
             .header("content-length")
             .and_then(|value| value.parse::<usize>().ok());
-        if declared.is_some_and(|length| length > limit) || ctx.req.body.len() > limit {
+        let buffered = ctx.req.body.len();
+        if declared.is_some_and(|length| length > limit)
+            || buffered.is_some_and(|length| length > limit)
+        {
             return Ok(Response::new(413, b"Payload Too Large".to_vec())
                 .header("content-type", "text/plain; charset=UTF-8"));
         }
@@ -908,10 +887,10 @@ mod tests {
     async fn body_limit_413() {
         let app = layered(body_limit(4));
         let mut big = request("POST", "/hello", &[]);
-        big.body = b"12345".to_vec();
+        big.body = b"12345".to_vec().into();
         assert_eq!(dispatch(&app, big).await.status, 413);
         let mut small = request("POST", "/hello", &[]);
-        small.body = b"1234".to_vec();
+        small.body = b"1234".to_vec().into();
         assert_eq!(dispatch(&app, small).await.status, 201);
         let declared = request("POST", "/hello", &[("content-length", "99")]);
         assert_eq!(dispatch(&app, declared).await.status, 413);

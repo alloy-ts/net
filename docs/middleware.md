@@ -18,6 +18,12 @@ is the unit and composition is associative. A stack of middleware
 is therefore a value — build it, name it, test it, reuse it —
 independent of any server, then register it as one layer.
 
+The same shape covers streams: `Endo<Stream>` is a byte-stream
+transform, applied chunk by chunk as the body is written. That is
+the shape compression will use later; no compression dependency is
+taken yet, the transform is proved with `Endo::uppercase()` and
+`Endo::count_chunks()`.
+
 Composition order is pinned: `a.compose(b)` is `a ∘ b`, so **a is
 outermost** (first on the way in, last on the way out).
 `a.then(b)` is the pipeline spelling of the same stack, read in
@@ -59,12 +65,12 @@ code runs under Node, native Rust, and Workers.
 | --- | --- | --- |
 | `cors(CorsOptions)` | `net.cors(options)` | Preflight `OPTIONS` short-circuits with 204. With credentials, the allowed origin is reflected explicitly — never `*` — with `Vary: Origin`. |
 | `logger(sink)` | `net.logger(sink?)` | `<-- METHOD path` / `--> METHOD path status` lines to a callback; no I/O in core. JS default sink is stderr. |
-| `etag(EtagOptions)` | `net.etag(weak?)` | Weak/strong validators, `If-None-Match` weak comparison → 304. Applies to 200 GET/HEAD; skipped when `Range` is present. |
+| `etag(EtagOptions)` | `net.etag(weak?)` | Weak/strong validators, `If-None-Match` weak comparison → 304. Applies to 200 GET/HEAD; skipped when `Range` is present, and skipped for a streamed response: a validator covers the whole body. |
 | `secure_headers(SecureHeadersOptions)` | `net.secureHeaders()` | Hono's default header set; each field can be omitted. |
 | `basic_auth(user, pass)` | `net.basicAuth(user, pass)` | Constant-time credential comparison. `basic_auth_with` takes a verifier closure. |
 | `bearer_auth(token)` | `net.bearerAuth(token)` | Constant-time token comparison. `bearer_auth_with` takes a verifier closure. |
 | `request_id()` | `net.requestId()` | Echoes or generates `x-request-id`; also stored as a typed context variable in Rust. |
-| `body_limit(bytes)` | `net.bodyLimit(bytes)` | `413` when the declared or buffered body exceeds the limit. |
+| `body_limit(bytes)` | `net.bodyLimit(bytes)` | `413` when the declared or buffered body exceeds the limit. A streamed body with no declared length is skipped: the adapter's cap covers it. |
 | `serve_static(root)` | — | Native only (filesystem). Canonicalizes and confines paths to `root`; directory requests serve `index.html`; misses fall through. |
 
 JavaScript factories return middleware values usable directly:
@@ -111,8 +117,11 @@ use the built-in auth middleware or their own session layer.
 
 ## Not built in (yet)
 
-- Compression and cache middleware: planned with streaming body
-  transforms, not buffered core.
+- Compression middleware: the shape is there (`Endo<Stream>`, the
+  byte-stream transform), but no compression dependency is taken
+  yet. `Endo::uppercase()` and `Endo::count_chunks()` prove the
+  shape.
+- Cache middleware: same story as compression.
 - CSRF and JWT verification: not in core; JWT needs a crypto
   dependency decision first.
 - Static files in Workers/JavaScript: `serve_static` needs a

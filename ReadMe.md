@@ -130,11 +130,33 @@ Opt-in, off by default. A handler that exceeds the budget gets a
 - Rust: `app.timeout(Some(Duration::from_secs(5)))`
 - JavaScript: `new Server({ timeoutMs: 5000 })`
 
+## Bodies and streaming
+
+A body is either buffered or a stream. The core (`src/body.rs`)
+knows only bytes: an adapter supplies the source of a stream and
+the sink it is written to.
+
+- The Axum adapter (native Rust, and the Node listener) hands the
+  request body to the handler as a stream and writes the response
+  body as it is produced. The Worker adapter does the same over a
+  web `ReadableStream`.
+- In JavaScript, a handler returns a stream with `c.body(stream)`
+  or `new Response(stream)`; the response body is a
+  `ReadableStream`, and the listener writes it chunk by chunk.
+- Server-sent events: `streamSSE(c, async (s) => s.writeSSE({...}))`
+  in JavaScript, `alloy_net::sse` in Rust. The framing lives in the
+  core, so both produce the same bytes on the wire.
+- `Endo<Stream>` is the byte-stream transform shape, the twin of
+  `Endo<Handler>`: a value applied to a stream chunk by chunk.
+
+See [Servers and adapters](docs/server.md) for the caps and the
+per-adapter semantics.
+
 ## Limits
 
-- Request and response bodies are buffered, capped at 16 MiB.
-- No streaming responses, server-sent events, or WebSocket upgrade
-  in the core yet.
+- Buffered bodies are capped at 16 MiB; a streamed request body
+  fails the stream once it passes the cap.
+- No WebSocket upgrade in the core yet.
 - The JavaScript constructor still accepts legacy `routes`/`fetch`
   options as a fallback when no registered route matches. Prefer
   registered routes.

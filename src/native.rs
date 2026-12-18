@@ -2,18 +2,29 @@
 //!
 //! Conversion only: Axum request -> core request -> dispatch -> Axum
 //! response. All routing and middleware semantics live in the core.
+//!
+//! Bodies stream in both directions. The request body is handed to the
+//! core as a stream, so the handler decides how much of it to read;
+//! the response body is written as the core produces it, so a large
+//! body never has to exist in memory as a whole. The 16 MiB cap still
+//! applies: a request body that declares more than the cap is refused
+//! with a 413 before dispatch, and a body that grows past the cap
+//! without declaring it fails the stream.
 
 use std::sync::Arc;
 
 use axum::Router;
-use axum::body::{Body, to_bytes};
+use axum::body::Body as AxumBody;
 use axum::extract::{Request as AxumRequest, State};
 use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::response::Response as AxumResponse;
 use axum::routing::any;
+use futures_util::StreamExt;
 
+use crate::body::{Body, BoxByteStream, StreamError};
 use crate::net::{Request, Server};
 
+/// The largest request body the adapter accepts.
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 struct App<E> {
@@ -60,10 +71,9 @@ async fn dispatch<E: Send + Sync + 'static>(
     request: AxumRequest,
 ) -> AxumResponse {
     let (parts, body) = request.into_parts();
-    let bytes = match to_bytes(body, MAX_BODY_BYTES).await {
-        Ok(bytes) => bytes,
-        Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE),
-    };
+    if declared_too_large(&parts.headers) {
+        return error(StatusCode::PAYLOAD_TOO_LARGE);
+    }
     let host = parts
         .headers
         .get(axum::http::header::HOST)
@@ -88,15 +98,27 @@ async fn dispatch<E: Send + Sync + 'static>(
             )
         })
         .collect();
-    net_request.body = bytes.to_vec();
+    // The request body is a stream: the handler reads what it needs.
+    let chunks = body
+        .into_data_stream()
+        .map(|chunk| chunk.map_err(|error| StreamError::new(error.to_string())));
+    net_request.body = Body::stream(crate::body::limited(chunks, MAX_BODY_BYTES));
 
     let head = net_request.method.eq_ignore_ascii_case("HEAD");
     // Handler timeout is opt-in on the core server; the timer lives
     // here in the adapter, never in the platform-free core.
-    let response = match app.server.timeout_duration() {
-        Some(timeout) => {
+    let deadline = app
+        .server
+        .timeout_duration()
+        .map(|timeout| tokio::time::Instant::now() + timeout);
+    let response = match deadline {
+        Some(deadline) => {
             app.server
-                .dispatch_with_timer(net_request, app.env.clone(), tokio::time::sleep(timeout))
+                .dispatch_with_timer(
+                    net_request,
+                    app.env.clone(),
+                    tokio::time::sleep_until(deadline),
+                )
                 .await
         }
         None => app.server.dispatch(net_request, app.env.clone()).await,
@@ -109,8 +131,7 @@ async fn dispatch<E: Send + Sync + 'static>(
             declared_length = value.parse::<usize>().ok();
             continue;
         }
-        if name.eq_ignore_ascii_case("transfer-encoding")
-            || name.eq_ignore_ascii_case("connection")
+        if name.eq_ignore_ascii_case("transfer-encoding") || name.eq_ignore_ascii_case("connection")
         {
             continue;
         }
@@ -127,18 +148,71 @@ async fn dispatch<E: Send + Sync + 'static>(
             axum::http::header::CONTENT_LENGTH,
             declared_length
                 .or(response.head_content_length)
-                .unwrap_or(response.body.len())
+                .unwrap_or(0)
                 .to_string(),
         );
     }
+    // The response body is written as it is produced.
+    let body = match response.body {
+        Body::Buffered(bytes) => AxumBody::from(bytes),
+        Body::Stream(stream) => {
+            let source = stream.take().unwrap_or_else(crate::body::empty_stream);
+            match deadline {
+                Some(deadline) => AxumBody::from_stream(until(source, deadline)),
+                None => AxumBody::from_stream(source),
+            }
+        }
+    };
     builder
-        .body(Body::from(response.body))
+        .body(body)
         .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR))
+}
+
+/// Whether the request declares a body larger than the cap.
+fn declared_too_large(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get_all(axum::http::header::CONTENT_LENGTH)
+        .iter()
+        .any(|value| {
+            value
+                .to_str()
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .is_some_and(|length| length > MAX_BODY_BYTES as u64)
+        })
+}
+
+/// A byte stream that stops when the handler deadline passes.
+///
+/// The handler timeout covers stream production too: a body that is
+/// still producing chunks when the budget runs out fails the stream
+/// instead of running forever.
+fn until(stream: BoxByteStream, deadline: tokio::time::Instant) -> BoxByteStream {
+    let stream = stream;
+    Box::pin(futures_util::stream::unfold(
+        (stream, false),
+        move |(mut stream, stopped)| async move {
+            if stopped {
+                return None;
+            }
+            let next = tokio::time::timeout_at(deadline, stream.next()).await;
+            match next {
+                Ok(Some(chunk)) => Some((chunk, (stream, false))),
+                Ok(None) => None,
+                Err(_) => Some((
+                    Err(StreamError::new(
+                        "response stream exceeded the handler timeout",
+                    )),
+                    (stream, true),
+                )),
+            }
+        },
+    ))
 }
 
 fn error(status: StatusCode) -> AxumResponse {
     AxumResponse::builder()
         .status(status)
-        .body(Body::empty())
+        .body(AxumBody::empty())
         .expect("valid error response")
 }
