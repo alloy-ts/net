@@ -2,8 +2,10 @@
 Drive: `net.cors({origin,maxAge})`, `net.secureHeaders()`, `net.requestId()`,
 `net.etag()`, `net.logger(fn)`, `net.bearerAuth("token-123")`,
 `net.bodyLimit(4)` via server.use("/*", ...).
-Observe: ACAO echo + Vary Origin; HSTS/nosniff/SAMEORIGIN etc; x-request-id
-req-1; weak etag; logger lines captured; bearer 401 without / 200 with;
-oversize body 413. JS middleware discarding inner 401/413/204/304 was fixed
-in a74e684 — re-drive those statuses after middleware changes.
-verified_sha: a74e684
+Observe: ACAO echo of the request origin; nosniff; x-request-id req-1;
+weak etag W/"8b05d07b5566bef-2"; 2 logger lines; bearer 401 without the
+token; oversize body 413.
+Gotcha: body_limit and etag skip streamed bodies: the limit needs a
+length it can see, the validator needs the whole body. See
+features/streaming.md.
+verified_sha: 4959a1b
