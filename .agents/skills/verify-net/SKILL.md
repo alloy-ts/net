@@ -20,8 +20,10 @@ returns port, `await app.stop()`. Doctor: `EXAMPLE_SMOKE=1 node --import
 - [static](features/static.md) — verified via example server
 - [web-primitives](features/web-primitives.md) — verified (File gotcha)
 - [routers](features/routers.md) — verified (Trie/RegExp/Smart)
-- [fs-helpers](features/fs-helpers.md) — verified
 - [worker](features/worker.md) — unverified: no miniflare runtime drive
+
+Removed: node:fs helper functions (`fsReadFileSync` etc.) — filesystem
+access is downstream's `node:fs`, not net's surface. Blob/File stay.
 
 ## Findings
 - After `start()` + fetch + `stop()` (listening=false) the Node process does
@@ -32,4 +34,3 @@ returns port, `await app.stop()`. Doctor: `EXAMPLE_SMOKE=1 node --import
   `new File(["xyz"], "x.txt")` throws StringExpected.
 - JS static serving is example code (`examples/server-static.ts`), not an
   export; `serve_static` middleware is native-Rust only.
-- `fsReadFileSync` returns a Buffer-like object, not a string.

@@ -11,14 +11,6 @@ export const {
   TrieRouter,
   SmartRouter,
   AbortFlag,
-  fsReadFile,
-  fsReadFileSync,
-  fsWriteFile,
-  fsWriteFileSync,
-  fsExistsSync,
-  fsUnlinkSync,
-  fsMkdirSync,
-  fsRmdirSync,
 } = net;
 export type Server = net.Server;
 export type RegExpRouter = net.RegExpRouter;
