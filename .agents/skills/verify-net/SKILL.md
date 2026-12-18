@@ -1,0 +1,35 @@
+---
+name: verify-net
+description: Feature map for @alloy-ts/net — how to drive each user-facing feature live and what to observe. Load before claiming a net change works.
+---
+
+# Verify @alloy-ts/net — feature map
+
+Driven live 2026-12-18 at `a74e684` (main = origin/main, clean).
+Launch: `node --import @oxc-node/core/register <script.ts>` from repo root,
+importing `src/main.ts`; in-process via `app.request(path, init?, env?)`,
+real socket via `new Server({port:0, host:"127.0.0.1"})`, `await app.start()`
+returns port, `await app.stop()`. Doctor: `EXAMPLE_SMOKE=1 node --import
+@oxc-node/core/register examples/server.ts` exits 0.
+
+## Features
+- [routing](features/routing.md) — verified
+- [context](features/context.md) — verified
+- [middleware](features/middleware.md) — verified
+- [listener](features/listener.md) — verified (teardown finding below)
+- [static](features/static.md) — verified via example server
+- [web-primitives](features/web-primitives.md) — verified (File gotcha)
+- [routers](features/routers.md) — verified (Trie/RegExp/Smart)
+- [fs-helpers](features/fs-helpers.md) — verified
+- [worker](features/worker.md) — unverified: no miniflare runtime drive
+
+## Findings
+- After `start()` + fetch + `stop()` (listening=false) the Node process does
+  not exit; reproduced minimal, also with `connection: close`. Event loop
+  held by something stop() does not release. Drive scripts need explicit
+  exit/timeout until fixed.
+- `File` is path-based, not web-standard: `new File(path, {type})`;
+  `new File(["xyz"], "x.txt")` throws StringExpected.
+- JS static serving is example code (`examples/server-static.ts`), not an
+  export; `serve_static` middleware is native-Rust only.
+- `fsReadFileSync` returns a Buffer-like object, not a string.
