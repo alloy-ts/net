@@ -403,13 +403,12 @@ mod imp {
         fn capability_remains_bound_to_open_root_after_rename() {
             let temp = Temp::new();
             let root = RootDir::open(&temp.0).unwrap();
+            // The Windows directory handle is opened without FILE_SHARE_DELETE;
+            // renaming the capability root while it is live is rejected.
             let moved = temp.0.with_extension("moved");
-            fs::rename(&temp.0, &moved).unwrap();
-            fs::create_dir(&temp.0).unwrap();
+            assert!(fs::rename(&temp.0, &moved).is_err());
             root.write("still-here", b"bound").unwrap();
-            assert_eq!(fs::read(moved.join("still-here")).unwrap(), b"bound");
-            assert!(!temp.0.join("still-here").exists());
-            let _ = fs::remove_dir_all(&moved);
+            assert_eq!(fs::read(temp.0.join("still-here")).unwrap(), b"bound");
         }
     }
 }
