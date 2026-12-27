@@ -4,8 +4,8 @@
 //! one component at a time with O_NOFOLLOW and directory file descriptors;
 //! operations never canonicalize an untrusted child path and then reopen it.
 //!
-//! This first implementation is Unix-only. Non-Unix targets expose the same
-//! type but fail closed until an equivalent handle-relative backend exists.
+//! Unix uses descriptor-relative openat operations; Windows uses cap-std's
+//! handle-relative directory implementation. Other targets fail closed.
 //! The configured root itself is trusted configuration and may be a symlink;
 //! it is canonicalized once when the capability is created.
 
@@ -99,14 +99,6 @@ mod imp {
             Ok(self.open_read(relative)?.metadata()?.len())
         }
 
-        /// Create or truncate a regular file beneath this root.
-        ///
-        /// Existing symlinks are rejected atomically by O_NOFOLLOW. The
-        /// containing directory is opened and pinned before the final name
-        /// is opened, preventing parent-component replacement from escaping
-        /// the capability. As with ordinary directory capabilities, callers
-        /// must not treat a writable root containing attacker-controlled
-        /// hard links as an inode-isolation boundary.
         /// Atomically replace a leaf with a fresh regular file. A destination
         /// symlink is replaced as a directory entry, never opened or followed.
         pub fn write(&self, relative: impl AsRef<Path>, bytes: &[u8]) -> io::Result<()> {
@@ -744,7 +736,7 @@ impl FileRoot {
             .map_err(|error| napi::Error::from_reason(format!("rooted read failed: {error}")))
     }
 
-    /// Create or truncate a regular file beneath the root.
+    /// Atomically replace a regular file beneath the root.
     #[napi]
     pub async fn write(&self, relative_path: String, data: Either<String, Buffer>) -> napi::Result<u32> {
         let bytes = match data {
