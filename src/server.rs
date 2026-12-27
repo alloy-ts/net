@@ -378,6 +378,12 @@ struct JsGeneration {
     timeout: Option<Duration>,
 }
 
+struct ActiveDispatch {
+    id: u64,
+    cancel: oneshot::Sender<()>,
+    streams: Weak<StreamRegistry>,
+}
+
 struct Inner {
     host: StdMutex<String>,
     configured_port: AtomicU16,
@@ -399,7 +405,7 @@ struct Inner {
     env: StdMutex<Option<JsRef>>,
     /// Weak handles to in-flight dispatches so shutdown can signal them
     /// at the bounded drain deadline without extending their lifetime.
-    active: StdMutex<Vec<Weak<StreamRegistry>>>,
+    active: StdMutex<Vec<ActiveDispatch>>,
 }
 
 struct LegacyTable {
@@ -2751,8 +2757,13 @@ async fn dispatch_inner(
     let streams = Arc::new(StreamRegistry::for_request(head, deadline.is_some()));
     {
         let mut active = inner.active.lock_recover();
-        active.retain(|entry| entry.strong_count() > 0);
-        active.push(Arc::downgrade(&streams));
+        let id = inner.pending.next_id.fetch_add(1, Ordering::Relaxed);
+        let (cancel, cancel_rx) = oneshot::channel();
+        active.push(ActiveDispatch {
+            id,
+            cancel,
+            streams: Arc::downgrade(&streams),
+        });
     }
     let env = Arc::new(JsEnv {
         env_value,
@@ -2765,7 +2776,16 @@ async fn dispatch_inner(
     request.path = prepared.path;
     request.headers = prepared.headers;
     request.body = prepared.body.clone();
-    let response = generation_stack.dispatch(request, env).await;
+    let active_id = inner.pending.next_id.load(Ordering::Relaxed).wrapping_sub(1);
+    let response = tokio::select! {
+        response = generation_stack.dispatch(request, env) => response,
+        _ = cancel_rx => {
+            streams.abort_once("Server shutdown deadline");
+            inner.active.lock_recover().retain(|entry| entry.id != active_id);
+            return Ok(timeout_wire(head));
+        }
+    };
+    inner.active.lock_recover().retain(|entry| entry.id != active_id);
     streams.timeout_active.store(false, Ordering::SeqCst);
     let response = guard_response(response, lease);
     let (execution, timeout_cleanup) = {
@@ -3453,17 +3473,18 @@ async fn axum_stop(inner: Arc<Inner>) -> Result<()> {
             // The graceful deadline is bounded. Signal every live
             // request before aborting the listener task so cooperative
             // handlers can stop and all response connections are dropped.
-            let active = inner.active.lock_recover().clone();
+            let active = std::mem::take(&mut *inner.active.lock_recover());
             for entry in active {
-                if let Some(streams) = entry.upgrade() {
+                if let Some(streams) = entry.streams.upgrade() {
                     streams.abort_once("Server shutdown deadline");
                 }
+                let _ = entry.cancel.send(());
             }
             server.task.abort();
             let _ = server.task.await;
         }
     }
-    inner.active.lock_recover().retain(|entry| entry.strong_count() > 0);
+    inner.active.lock_recover().clear();
     inner.listening.store(false, Ordering::SeqCst);
     inner.bound_port.store(0, Ordering::SeqCst);
     Ok(())
