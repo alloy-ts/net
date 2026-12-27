@@ -289,7 +289,7 @@ export class Server extends NativeServer {
                 : name === "use"
                   ? typeof args[0] === "string" ? args[0] : "*"
                   : name === "on"
-                    ? Array.isArray(args[1]) ? String(args[1].at(-1) ?? previousPath) : String(args[1] ?? previousPath)
+                    ? Array.isArray(args[1]) ? String(args[1][args[1].length - 1] ?? previousPath) : String(args[1] ?? previousPath)
                     : previousPath;
             server.#record(kind, (stack) => {
               const scoped = prefixes.reduce((current, prefix) => current.basePath(prefix), stack);
