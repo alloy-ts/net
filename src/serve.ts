@@ -83,6 +83,11 @@ function adaptValue(value: ServeHandler | Response): ServeHandler {
   return value;
 }
 
+const ROUTE_METHOD_KEYS = new Set([
+  "GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "QUERY",
+  "PURGE", "CONNECT", "TRACE",
+]);
+
 const SERVE_OPTION_KEYS = new Set([
   "port",
   "host",
@@ -143,13 +148,11 @@ export function compileServeOptions(options: ServeOptions): Stack {
       for (const [method, handler] of Object.entries(value)) {
         if (handler === undefined) continue;
         const verb = method.toUpperCase();
-        const fn = adaptValue(handler) as never;
-        const lower = verb.toLowerCase() as keyof Stack;
-        if (typeof stack[lower] === "function") {
-          (stack[lower] as (path: string, handler: never) => void).call(stack, path, fn);
-        } else {
-          stack.on(verb as never, path as never, fn);
+        if (!ROUTE_METHOD_KEYS.has(verb)) {
+          throw new TypeError(`unsupported route method key "${method}"`);
         }
+        const fn = adaptValue(handler) as never;
+        stack.on(verb as never, path as never, fn);
       }
     }
   }
