@@ -5,9 +5,20 @@
  */
 import { basename, isAbsolute, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { parseSourceUri, resolveSliceSteps, type FileStat, type SliceStep } from "./source-uri.ts";
+import { parseSourceUri, resolveSliceSteps, type SliceStep } from "./source-uri.ts";
 import type { RootedFs, RootedFile } from "./main.ts";
 
+export interface FileStat {
+  readonly size: number;
+  readonly type?: string;
+  readonly lastModified?: number;
+  readonly rangeReadable: boolean;
+}
+export interface BlobSource {
+  stat(): Promise<FileStat>;
+  read(range: { start: number; end: number }): Promise<Uint8Array>;
+  size(): Promise<number>;
+}
 export interface LazyBlobLike {
   readonly size: number | undefined;
   readonly type: string;
@@ -44,25 +55,34 @@ function relativeFilePath(rootPath: string, fileUrl: URL): string {
   return child.split(sep).join("/");
 }
 
-class RootedBlobSource {
-  readonly handlePromise: Promise<RootedFile>;
-  constructor(root: RootedFs, readonly path: string) {
-    this.handlePromise = root.open(path);
+class RootedBlobSource implements BlobSource {
+  private handlePromise?: Promise<RootedFile>;
+  private cachedStat?: FileStat;
+  constructor(
+    private readonly root: RootedFs,
+    readonly path: string,
+    private readonly canOpen: () => boolean,
+  ) {}
+  private handle(): Promise<RootedFile> {
+    if (!this.canOpen()) return Promise.reject(new Error("Io is closed"));
+    this.handlePromise ??= this.root.open(this.path);
+    return this.handlePromise;
   }
   async stat(): Promise<FileStat> {
-    const handle = await this.handlePromise;
-    return Object.freeze({ size: handle.size, rangeReadable: true });
+    const handle = await this.handle();
+    this.cachedStat ??= Object.freeze({ size: handle.size, rangeReadable: true });
+    return this.cachedStat;
   }
   async read(range: { start: number; end: number }): Promise<Uint8Array> {
-    const handle = await this.handlePromise;
+    const handle = await this.handle();
     return new Uint8Array(await handle.readRange(range.start, range.end));
   }
   async size(): Promise<number> {
-    return (await this.handlePromise).size;
+    return (await this.stat()).size;
   }
 }
 
-class LazyBlob implements LazyBlobLike {
+export class LazyBlob implements LazyBlobLike {
   constructor(
     protected readonly source: RootedBlobSource,
     protected readonly steps: readonly SliceStep[],
@@ -134,7 +154,7 @@ class LazyBlob implements LazyBlobLike {
   }
 }
 
-class LazyFile extends LazyBlob implements LazyFileLike {
+export class LazyFile extends LazyBlob implements LazyFileLike {
   constructor(
     source: RootedBlobSource,
     readonly uri: string,
@@ -160,7 +180,7 @@ export function createIo(options: IoOptions): Io {
       const parsed = parseSourceUri(uri);
       if (parsed.scheme !== "file") throw new TypeError("this Io instance has only a rooted file capability");
       const path = relativeFilePath(options.file.rootPath, parsed.url);
-      const source = new RootedBlobSource(options.file, path);
+      const source = new RootedBlobSource(options.file, path, () => !closed);
       const textUri = typeof uri === "string" ? uri : uri.href;
       return new LazyFile(
         source,
@@ -176,4 +196,4 @@ export function createIo(options: IoOptions): Io {
   });
 }
 
-export type { FileStat } from "./source-uri.ts";
+
