@@ -491,4 +491,48 @@ describe("ActiveSlot + specificity conformance", () => {
       await first.stop();
     }
   });
+  test("aborts c.signal when the HTTP client disconnects before the handler responds", async () => {
+    let entered!: () => void;
+    let aborted!: () => void;
+    const handlerEntered = new Promise<void>((resolve) => { entered = resolve; });
+    const signalAborted = new Promise<void>((resolve) => { aborted = resolve; });
+    let observedAbort = false;
+    const server = new Server({
+      port: 0,
+      host: "127.0.0.1",
+      routes: {
+        "/wait": async (c) => {
+          c.signal.addEventListener("abort", () => {
+            observedAbort = true;
+            aborted();
+          }, { once: true });
+          entered();
+          await new Promise<void>((resolve) => {
+            c.signal.addEventListener("abort", () => resolve(), { once: true });
+          });
+          return c.text("late");
+        },
+      },
+    });
+    const running = server.start();
+    try {
+      const port = await server.ready;
+      const controller = new AbortController();
+      const request = fetch(`http://127.0.0.1:${port}/wait`, { signal: controller.signal });
+      await handlerEntered;
+      controller.abort();
+      await expect(request).rejects.toThrow();
+      await Promise.race([
+        signalAborted,
+        new Promise<never>((_, reject) => {
+          setTimeout(() => reject(new Error("framework signal was not aborted")), 1000);
+        }),
+      ]);
+      expect(observedAbort).toBe(true);
+    } finally {
+      await server.stop();
+      await running;
+    }
+  });
+
 });
