@@ -31,7 +31,20 @@ if (process.platform !== "win32") {
       expect(await root.exists("nested/child/data.bin")).toBe(false);
     });
 
-    test("rejects absolute paths and traversal before filesystem access", async () => {
+    test("bounds whole-file reads while preserving streaming for larger files", async () => {
+    const root = new FileRoot(dir);
+    const bytes = new Uint8Array(16 * 1024 * 1024 + 1);
+    await root.write("large.bin", bytes);
+    await expect(root.read("large.bin")).rejects.toThrow(/16 MiB whole-file limit/);
+
+    const reader = root.stream("large.bin").getReader();
+    const first = await reader.read();
+    expect(first.done).toBe(false);
+    expect(first.value!.byteLength).toBeLessThanOrEqual(64 * 1024);
+    await reader.cancel();
+  });
+
+  test("rejects absolute paths and traversal before filesystem access", async () => {
       const root = new FileRoot(dir);
       await expect(root.read("../outside")).rejects.toThrow();
       await expect(root.read(join(dir, "absolute"))).rejects.toThrow();
