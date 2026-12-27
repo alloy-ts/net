@@ -204,11 +204,22 @@ describe("serve option contracts", () => {
     expect(() => new Server({ host: "a", hostname: "b" })).toThrow(/conflict/);
     expect(() => new Server({ timeoutMs: -1 })).toThrow(RangeError);
     expect(() => new Server({ timeoutMs: Number.NaN })).toThrow(RangeError);
+    expect(() => new Server({ drainTimeoutMs: -1 })).toThrow(RangeError);
+    expect(() => new Server({ drainTimeoutMs: Number.NaN })).toThrow(RangeError);
+    expect(() => new Server({ drainTimeoutMs: 60001 })).toThrow(RangeError);
     expect(() => new Server({ port: 70000 })).toThrow(RangeError);
-    // timeoutMs 0 disables; same host/hostname is fine.
-    expect(new Server({ timeoutMs: 0, host: "127.0.0.1", hostname: "127.0.0.1" })).toBeInstanceOf(
-      Server,
-    );
+    // timeoutMs 0 disables; drainTimeoutMs 0 means no graceful wait.
+    expect(
+      new Server({
+        timeoutMs: 0,
+        drainTimeoutMs: 0,
+        host: "127.0.0.1",
+        hostname: "127.0.0.1",
+      }),
+    ).toBeInstanceOf(Server);
+    const fixedDrain = new Server({ drainTimeoutMs: 125 });
+    expect(() => fixedDrain.reload({ drainTimeoutMs: 250 })).toThrow(/fixed when the Server is constructed/);
+    fixedDrain.reload({ drainTimeoutMs: 125 });
   });
 
   test("port before ready is the configured port; url/address shape", async () => {
