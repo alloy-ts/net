@@ -115,7 +115,7 @@ const server = serve({
   fetch: (c) => c.text("not found", 404),
   error: (error) => new Response("handled", { status: 500 }),
   timeoutMs: 5000,            // handler timeout budget
-  drainTimeoutMs: 2000,       // graceful stop bound; 0 aborts immediately
+  drainTimeoutMs: 2000,       // graceful stop bound; 0 means no extra grace period
 });
 await server.ready;           // resolves with the bound port
 server.listening; server.port; server.host; server.url;
@@ -174,7 +174,7 @@ Semantics:
   request signal.
 - `drainTimeoutMs` controls how long `stop()` waits for graceful
   shutdown before aborting remaining connections. It defaults to
-  2000 ms, accepts 0–60000 ms, and is fixed at Server construction
+  2000 ms, accepts 0–60000 ms (zero means no extra grace period), and is fixed at Server construction
   (reload cannot change listener lifecycle policy). The native Rust
   adapter exposes the equivalent `Server::drain_timeout(Duration)`
   builder.
