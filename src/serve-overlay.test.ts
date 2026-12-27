@@ -284,7 +284,7 @@ describe("ActiveSlot + specificity conformance", () => {
       server.get("/imperative", (c) => c.text("kept"));
       const before = server.stack;
       server.reload({ timeoutMs: 5000 });
-      expect(server.stack).not.toBe(before);
+      expect(server.stack).toBe(before);
       expect(await (await fetch(`${base}/imperative`)).text()).toBe("kept");
       expect(() => server.reload({ routes: { "/x": new Response("body") } })).toThrow(/factory/);
       expect(await (await fetch(`${base}/ping`)).text()).toBe("pong");
@@ -297,6 +297,43 @@ describe("ActiveSlot + specificity conformance", () => {
     }
     const direct = new Server(new Stack());
     expect(() => direct.reload({ timeoutMs: 1 })).toThrow(/overlay config base/);
+  });
+
+  test("post-reload registrations and pre-reload Stack handles publish to the listener", async () => {
+    const server = serve({
+      port: 0,
+      host: "127.0.0.1",
+      routes: { "/initial": (c) => c.text("initial") },
+    });
+    try {
+      const port = await server.ready;
+      const base = `http://127.0.0.1:${port}`;
+      const staleStack = server.stack;
+      const staleBase = server.basePath("/v1");
+
+      server.reload({ routes: { "/current": (c) => c.text("current") } });
+      server.get("/late", (c) => c.text("late"));
+      staleStack.get("/from-old-stack", (c) => c.text("old-stack-handle"));
+      staleBase.get("/from-old-base", (c) => c.text("old-base-handle"));
+
+      for (const [path, expected] of [
+        ["/current", "current"],
+        ["/late", "late"],
+        ["/from-old-stack", "old-stack-handle"],
+        ["/v1/from-old-base", "old-base-handle"],
+      ] as const) {
+        const network = await fetch(`${base}${path}`);
+        const inProcess = await server.request(path);
+        expect(network.status).toBe(200);
+        expect(await network.text()).toBe(expected);
+        expect(inProcess.status).toBe(200);
+        expect(await inProcess.text()).toBe(expected);
+      }
+      expect((await fetch(`${base}/initial`)).status).toBe(404);
+      expect((await server.request("/initial")).status).toBe(404);
+    } finally {
+      await server.stop();
+    }
   });
 
   test("in-flight request drains on old generation incl. stream", async () => {
