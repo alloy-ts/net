@@ -96,7 +96,7 @@ export function streamSSE(
     return promise;
   };
 
-  const write = (bytes: Uint8Array): Promise<void> => {
+  const write = (encode: () => Uint8Array): Promise<void> => {
     if (cancelled || closing) {
       return observeWrite(Promise.reject(new Error("SSE stream is closed")));
     }
@@ -108,6 +108,9 @@ export function streamSSE(
     writePending = true;
     inFlight = (async () => {
       try {
+        // Encoding happens only after the single-writer check above, so
+        // concurrent rejected writes cannot allocate unbounded frame buffers.
+        const bytes = encode();
         if (bytes.byteLength > MAX_SSE_FRAME_BYTES) {
           throw new RangeError("SSE frame exceeds MAX_SSE_FRAME_BYTES");
         }
@@ -144,10 +147,16 @@ export function streamSSE(
   const stream: SSEStream = {
     signal: aborter.signal,
     writeSSE(event) {
-      return write(new Uint8Array(net.sseFrame(event)));
+      return write(() => {
+        const frame = net.sseFrame(event);
+        if (frame.length > MAX_SSE_FRAME_BYTES) {
+          throw new RangeError("SSE frame exceeds MAX_SSE_FRAME_BYTES");
+        }
+        return new TextEncoder().encode(frame);
+      });
     },
     heartbeat() {
-      return write(new Uint8Array(net.sseFrame({ comment: "heartbeat" })));
+      return write(() => new TextEncoder().encode(net.sseFrame({ comment: "heartbeat" })));
     },
     close,
   };
