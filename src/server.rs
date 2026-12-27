@@ -104,7 +104,8 @@ struct JsState {
 /// shared JS response state, and the registered notFound handler (for
 /// `c.notFound()`).
 struct JsEnv {
-    env_value: Value,
+    /// Rooted original bindings object; preserves functions and live values.
+    env_value: Option<JsRef>,
     state: Arc<StdMutex<JsState>>,
     not_found: Option<Arc<JsHandler>>,
     /// Whole-dispatch handler deadline, when a timeout is configured.
@@ -1079,10 +1080,7 @@ impl Stack {
         execution: Option<Unknown>,
     ) -> Result<Unknown<'static>> {
         let mut prepared = read_request(&env, &request)?;
-        let env_value = match bindings {
-            Some(value) => js_to_json(&env, &value).unwrap_or(Value::Null),
-            None => Value::Null,
-        };
+        let env_value = bindings.map(|value| create_js_ref(&env, &value)).transpose()?;
         let execution = execution
             .map(|value| create_js_ref(&env, &value))
             .transpose()?;
@@ -1108,7 +1106,7 @@ impl Stack {
                 };
             }
         }
-        dispatch_prepared(&env, self, prepared, Some(env_value), execution)
+        dispatch_prepared(&env, self, prepared, env_value, execution)
     }
 
     #[napi(
@@ -1754,6 +1752,14 @@ fn signal_object(env: &Env, ctx: &NetContext<JsEnv>) -> Result<Unknown<'static>>
             .build()?,
     );
     *ctx.env.streams.abort.lock_recover() = Some(abort.clone());
+    // Cancellation may win before this callback is installed (for example,
+    // a peer disconnects while the JS invocation is still queued).
+    if terminal.load(Ordering::SeqCst) {
+        abort.call(
+            "HTTP request cancelled".to_owned(),
+            ThreadsafeFunctionCallMode::NonBlocking,
+        );
+    }
     if let Some(deadline) = ctx.env.deadline {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let timeout_abort = abort.clone();
@@ -1842,7 +1848,11 @@ fn build_context(env: &Env, ctx: &NetContext<JsEnv>) -> Result<Object<'static>> 
     attach_body_method(env, &mut req_object, "blob")?;
     attach_body_method(env, &mut req_object, "formData")?;
     object.set_named_property("req", req_object)?;
-    object.set_named_property("env", json_to_js(env, &ctx.env.env_value)?)?;
+    let bindings = match &ctx.env.env_value {
+        Some(reference) => reference.get(env)?,
+        None => undefined(env)?,
+    };
+    object.set_named_property("env", bindings)?;
     let execution = state
         .lock_recover()
         .execution
@@ -2438,14 +2448,10 @@ fn adopt_js_response_stream(
     let reader = readable.read()?;
     let cancel = reader.cancel_handle();
     if registry.head {
+        // Keep a stream-shaped body until the core HEAD adapter strips it.
+        // Its length is unknown, unlike Body::empty()'s known zero length;
+        // dropping it cancels the unread JS reader without issuing a pull.
         registry.abort_once("HEAD response body suppressed");
-        drop(reader);
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
-                let _ = cancel.cancel(Some("HEAD response body suppressed".to_owned())).await;
-            });
-        }
-        return Ok(net::Body::empty());
     }
     let chunks = reader.map(|chunk| {
         chunk
@@ -2455,7 +2461,7 @@ fn adopt_js_response_stream(
     let stream = CancelOnDropStream {
         inner: Box::pin(chunks),
         cancel: Some(cancel),
-        abort: registry.abort.lock_recover().clone(),
+        abort: if registry.head { None } else { registry.abort.lock_recover().clone() },
         terminal: registry.terminal.clone(),
     };
     Ok(net::Body::stream(Box::pin(stream)))
@@ -2644,7 +2650,7 @@ fn dispatch_prepared(
     env: &Env,
     server: &Stack,
     mut prepared: Prepared,
-    env_value: Option<Value>,
+    env_value: Option<JsRef>,
     execution: Option<JsRef>,
 ) -> Result<Unknown<'static>> {
     if let Some(func) = server.view.inner.get_path.lock_recover().as_ref() {
@@ -2669,7 +2675,6 @@ fn dispatch_prepared(
         }
     }
     let inner = server.view.inner.clone();
-    let env_value = env_value.unwrap_or(Value::Null);
     let promise = env.spawn_future_with_callback(
         async move { dispatch_inner(inner, prepared, env_value, execution).await },
         finish_wire,
@@ -2701,7 +2706,7 @@ struct Wire {
 async fn dispatch_inner(
     inner: Arc<Inner>,
     prepared: Prepared,
-    env_value: Value,
+    env_value: Option<JsRef>,
     execution: Option<JsRef>,
 ) -> Result<Wire> {
     let head = prepared.method.eq_ignore_ascii_case("HEAD");
@@ -3334,7 +3339,7 @@ async fn axum_dispatch(
             MAX_BODY_BYTES as usize,
         )),
     };
-    let wire = match dispatch_inner(inner, prepared, Value::Null, None).await {
+    let wire = match dispatch_inner(inner, prepared, None, None).await {
         Ok(wire) => wire,
         Err(_) => return axum_error(StatusCode::INTERNAL_SERVER_ERROR),
     };
