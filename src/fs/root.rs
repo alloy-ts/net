@@ -723,6 +723,7 @@ impl FileRoot {
             file: std::sync::Arc::new(std::sync::Mutex::new(Some(file))),
             size: metadata.len(),
             last_modified,
+            modified_time: metadata.modified().ok(),
         })
     }
 
@@ -844,6 +845,7 @@ pub struct FileRootSource {
     file: std::sync::Arc<std::sync::Mutex<Option<std::fs::File>>>,
     size: u64,
     last_modified: Option<f64>,
+    modified_time: Option<std::time::SystemTime>,
 }
 
 #[napi(namespace = "net")]
@@ -867,9 +869,11 @@ impl FileRootSource {
             return Err(napi::Error::from_reason("invalid rooted source byte range"));
         }
         let file = self.file.clone();
+        let expected_size = self.size;
+        let expected_modified = self.modified_time;
         let stream = futures::stream::try_unfold(
             (file, start as u64, end as u64),
-            |(file, position, end)| async move {
+            move |(file, position, end)| async move {
                 if position >= end { return Ok(None); }
                 let remaining = (end - position).min(65536) as usize;
                 let file_for_read = file.clone();
@@ -881,6 +885,14 @@ impl FileRootSource {
                     let handle = guard.as_mut().ok_or_else(|| std::io::Error::new(
                         std::io::ErrorKind::BrokenPipe, "rooted source is closed"
                     ))?;
+                    let current = handle.metadata()?;
+                    if current.len() != expected_size
+                        || expected_modified.is_some_and(|expected| current.modified().ok() != Some(expected))
+                    {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData, "rooted source changed after it was opened"
+                        ));
+                    }
                     handle.seek(SeekFrom::Start(position))?;
                     let mut bytes = vec![0; remaining];
                     let count = handle.read(&mut bytes)?;
