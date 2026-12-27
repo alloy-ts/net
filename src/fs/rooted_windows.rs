@@ -319,13 +319,22 @@ fn napi_error(error: impl std::fmt::Display) -> napi::Error {
 }
 
 #[napi(namespace = "net")]
-pub struct RootedFs { root: Root }
+pub struct RootedFs { root: Root, root_path: String }
 
 #[napi(namespace = "net")]
 impl RootedFs {
     #[napi(constructor)]
-    pub fn new(root: String) -> napi::Result<Self> {
-        Root::open(&root).map(|root| Self { root }).map_err(napi_error)
+    pub fn new(root_path: String) -> napi::Result<Self> {
+        Root::open(&root_path).map(|root| Self { root, root_path }).map_err(napi_error)
+    }
+    #[napi(getter, js_name = "rootPath")]
+    pub fn root_path(&self) -> String { self.root_path.clone() }
+    #[napi]
+    pub async fn open(&self, path: String) -> napi::Result<RootedFile> {
+        let root = self.root.clone();
+        let file = tokio::task::spawn_blocking(move || root.open_read(&path))
+            .await.map_err(napi_error)?.map_err(napi_error)?;
+        Ok(RootedFile { file: Arc::new(file) })
     }
     #[napi]
     pub async fn read(&self, path: String) -> napi::Result<Buffer> {
@@ -379,6 +388,67 @@ impl RootedFs {
             if count == 0 { return Ok(None); }
             bytes.truncate(count);
             Ok(Some((Buffer::from(bytes), (Some(file), root, path))))
+        }).boxed();
+        ReadableStream::new(env, stream)
+    }
+}
+
+
+/// An opened file pinned to the identity selected by RootedFs.open().
+#[napi(namespace = "net")]
+pub struct RootedFile { file: Arc<StdFile> }
+
+#[napi(namespace = "net")]
+impl RootedFile {
+    #[napi(getter)]
+    pub fn size(&self) -> napi::Result<f64> {
+        Ok(self.file.metadata().map_err(napi_error)?.len() as f64)
+    }
+    #[napi(js_name = "readRange")]
+    pub async fn read_range(&self, start: f64, end: f64) -> napi::Result<Buffer> {
+        if !start.is_finite() || !end.is_finite() || start < 0.0 || end < start
+            || start.fract() != 0.0 || end.fract() != 0.0 || end >= u64::MAX as f64 {
+            return Err(napi::Error::from_reason("invalid byte range"));
+        }
+        let start = start as u64;
+        let end = end as u64;
+        let file = self.file.clone();
+        let bytes = tokio::task::spawn_blocking(move || {
+            use std::os::windows::fs::FileExt;
+            let size = file.metadata()?.len();
+            if end > size { return Err(io::Error::new(io::ErrorKind::InvalidInput, "range exceeds file size")); }
+            let length = usize::try_from(end - start).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "range too large"))?;
+            if length > 8 * 1024 * 1024 { return Err(io::Error::new(io::ErrorKind::InvalidInput, "single range read is limited to 8 MiB")); }
+            let mut out = vec![0; length];
+            let mut offset = 0;
+            while offset < length {
+                let count = file.seek_read(&mut out[offset..], start + offset as u64)?;
+                if count == 0 { return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "file changed during range read")); }
+                offset += count;
+            }
+            Ok(out)
+        }).await.map_err(napi_error)?.map_err(napi_error)?;
+        Ok(bytes.into())
+    }
+    #[napi]
+    pub fn stream<'env>(&self, env: &'env Env) -> napi::Result<ReadableStream<'env, Buffer>> {
+        use futures::StreamExt;
+        let file = self.file.clone();
+        let size = file.metadata().map_err(napi_error)?.len();
+        let stream = futures::stream::try_unfold((file, 0u64, size), |(file, offset, size)| async move {
+            if offset >= size { return Ok(None); }
+            let file_for_read = file.clone();
+            let bytes = tokio::task::spawn_blocking(move || {
+                use std::os::windows::fs::FileExt;
+                let wanted = (size - offset).min(65536) as usize;
+                let mut out = vec![0; wanted];
+                let count = file_for_read.seek_read(&mut out, offset)?;
+                if count == 0 { return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "file changed during stream")); }
+                out.truncate(count);
+                Ok::<_, io::Error>(out)
+            }).await.map_err(napi_error)?.map_err(napi_error)?;
+            let next = offset + bytes.len() as u64;
+            Ok(Some((Buffer::from(bytes), (file, next, size))))
         }).boxed();
         ReadableStream::new(env, stream)
     }
