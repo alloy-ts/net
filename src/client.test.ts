@@ -45,14 +45,14 @@ describe("Client (stack over transport)", () => {
       ),
     );
     const server = stack.serve({ port: 0 });
-    const port = await server.start();
+    const port = await server.listen();
     try {
       const client = new Client({ baseUrl: `http://127.0.0.1:${port}` });
       const response = await client.get("/stream");
       expect(response.status).toBe(200);
       expect(await response.text()).toBe("chunk-1chunk-2");
       const posted = await client.post("/stream", "x");
-      expect(posted.status).toBe(404);
+      expect(posted.status).toBe(405); // path matches, method does not
     } finally {
       await server.stop();
     }

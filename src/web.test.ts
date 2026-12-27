@@ -45,7 +45,7 @@ describe("Rust-defined Web subclasses", () => {
     const stack = new Stack();
     const server = stack.serve({ port: 0 });
     stack.post("/echo", async (c) => c.text(await c.req.text()));
-    const port = await server.start();
+    const port = await server.listen();
     try {
       const nativeRequest = new net.Request(`http://127.0.0.1:${port}/echo`, {
         method: "POST",

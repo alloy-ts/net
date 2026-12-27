@@ -49,7 +49,7 @@ describe("Axum listener", () => {
     const server = stack.serve({ port: 0 });
     stack.post("/chunk", async (c) => c.text(await c.req.text()));
     stack.get("/dup", (c) => c.text(c.req.header("x-test") ?? ""));
-    const port = await server.start();
+    const port = await server.listen();
     try {
       const chunked = await exchange(
         port,
@@ -71,7 +71,7 @@ describe("Axum listener", () => {
     const server = stack.serve({ port: 0 });
     stack.post("/big", async (c) => c.text(await c.req.text()));
     stack.get("/wide", (c) => c.text("nope"));
-    const port = await server.start();
+    const port = await server.listen();
     try {
       const malformed = await exchange(port, "NOT A REQUEST\r\n\r\n");
       expect(statusOf(malformed)).toBe(400);
@@ -116,7 +116,7 @@ describe("Axum listener", () => {
     stack.post("/upload", async (c) => c.text(await c.req.text()));
     stack.head("/item", (c) => c.text("hidden"));
     stack.get("/item", (c) => c.text("visible"));
-    const port = await server.start();
+    const port = await server.listen();
     try {
       const client = connect(port, "127.0.0.1");
       const chunks: Buffer[] = [];
@@ -148,7 +148,7 @@ describe("Axum listener", () => {
     const server = stack.serve({ port: 0 });
     stack.query("/search", (c) => c.text("QUERY"));
     stack.on("PURGE", "/cache", (c) => c.text("PURGE"));
-    const port = await server.start();
+    const port = await server.listen();
     try {
       expect(await (await stack.request("/search", { method: "QUERY" })).text()).toBe("QUERY");
       expect(await (await stack.request("/cache", { method: "PURGE" })).text()).toBe("PURGE");
@@ -175,7 +175,7 @@ describe("in-process dispatch", () => {
     const stack = new Stack();
     const server = stack.serve({ port: 0 });
     stack.get("/local", (c) => c.text(new URL(c.req.url).pathname));
-    const port = await server.start();
+    const port = await server.listen();
     try {
       const local = await stack.request("http://example.com/local");
       expect(await local.text()).toBe("/local");

@@ -65,7 +65,7 @@ describe("Stack platform surface", () => {
     expect(await (await stack.request("/search", { method: "QUERY" })).text()).toBe("QUERY");
     expect(await (await stack.request("/cache", { method: "PURGE" })).text()).toBe("PURGE");
     expect(await (await stack.request("/custom?q=1", { method: "FOO" })).text()).toBe("FOO 1");
-    const port = await server.start();
+    const port = await server.listen();
     try {
       const base = `http://127.0.0.1:${port}`;
       expect(await (await fetch(`${base}/search`, { method: "QUERY" })).text()).toBe("QUERY");

@@ -9,8 +9,8 @@ Driven live 2026-12-18 at `4959a1b` (branch feat/streaming-bodies; main
 = 3188cf0). Launch: `node --import @oxc-node/core/register <script.ts>`
 from repo root, importing `src/main.ts`; in-process via
 `app.request(path, init?, env?)`, real socket via `stack.serve({port:0,
-host:"127.0.0.1"})`, `await server.start()` returns port, `await
-server.stop()`. Doctor: `EXAMPLE_SMOKE=1 node --import
+host:"127.0.0.1"})`, `await server.listen()` returns bound port (or blocking
+`await server.start()`, resolves on stop; `server.ready` for port). Doctor: `EXAMPLE_SMOKE=1 node --import
 @oxc-node/core/register examples/server.ts` exits 0.
 
 ## Features
@@ -20,7 +20,7 @@ server.stop()`. Doctor: `EXAMPLE_SMOKE=1 node --import
 - [middleware](features/middleware.md) — verified
 - [client](features/client.md) — verified (stack over transport)
 - [listener](features/listener.md) — verified (teardown finding below)
-- [serve-overlay](features/serve-overlay.md) — verified (serve/createServer)
+- [serve-overlay](features/serve-overlay.md) — verified (serve/new Server, app surface, blocking start)
 - [static](features/static.md) — verified via example server
 - [web-primitives](features/web-primitives.md) — verified (File gotcha)
 - [routers](features/routers.md) — verified (Trie/RegExp/Smart)

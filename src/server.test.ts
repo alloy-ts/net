@@ -33,7 +33,7 @@ describe("Rocket Stack", () => {
     });
     const server = stack.serve({ port: 0 });
     try {
-      const port = await server.start();
+      const port = await server.listen();
       expect(port).toBeGreaterThan(0);
       expect(server.listening).toBe(true);
       const base = `http://127.0.0.1:${port}`;
@@ -62,18 +62,31 @@ describe("Rocket Stack", () => {
       ).toEqual(new Uint8Array([0, 255, 1]));
       expect(await (await globalThis.fetch(`${base}/missing`)).text()).toBe("/missing");
       expect((await globalThis.fetch(`${base}/bad`)).status).toBe(500);
-      await expect(server.start()).rejects.toThrow();
+      // start() blocks: does not resolve while listening,
+      // resolves after stop().
+      let resolved = false;
+      const running = server.start().then(() => {
+        resolved = true;
+      });
+      await delay(20);
+      expect(resolved).toBe(false);
+      await server.stop();
+      await running;
+      expect(resolved).toBe(true);
     } finally {
       await server.stop();
       await rm(dir, { recursive: true, force: true });
     }
     expect(server.listening).toBe(false);
-    await server.start();
+    const restarted = server.start();
+    await server.ready;
+    expect(server.listening).toBe(true);
     await server.stop();
+    await restarted;
   });
   test("bind failure rejects and stop releases the port", async () => {
     const first = new Stack().serve({ port: 0 });
-    await first.start();
+    await first.listen();
     const second = new Stack().serve({ port: first.port });
     try {
       await expect(second.start()).rejects.toThrow();
@@ -81,8 +94,10 @@ describe("Rocket Stack", () => {
       await first.stop();
       await second.stop();
     }
-    await second.start();
+    const running = second.start();
+    await second.ready;
     await second.stop();
+    await running;
   });
 });
 
@@ -90,7 +105,7 @@ test("the packaged Rocket server keeps a standalone Node process alive", async (
   const entry = fileURLToPath(new URL("../dist/index.mjs", import.meta.url));
   const script = `import { Stack, Response } from ${JSON.stringify(entry)};
     const server = new Stack({ routes: { "/": new Response("alive") } }).serve({ port: 0 });
-    console.log(await server.start());`;
+    void server.start(); console.log(await server.ready);`;
   const child = spawn(process.execPath, ["--input-type=module", "-e", script], {
     stdio: ["ignore", "pipe", "pipe"],
   });

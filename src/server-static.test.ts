@@ -12,7 +12,7 @@ describe("static local server example", () => {
     await writeFile(join(directory, "index.html"), "<h1>Example</h1>");
     const server = createStaticServer(directory, { port: 0 });
     try {
-      const port = await server.start();
+      const port = await server.listen();
       const base = `http://127.0.0.1:${port}`;
 
       const json = await fetch(`${base}/data.json`);

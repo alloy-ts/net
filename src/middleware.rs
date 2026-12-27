@@ -612,12 +612,12 @@ pub fn bearer_auth<E: Send + Sync + 'static>(token: impl Into<String>) -> Middle
 /// Reject a request body larger than the limit with a 413.
 ///
 /// The limit is enforced against the declared content-length and
-/// against a buffered body. A *streamed* body has no known length
-/// until it is read, so this middleware skips it unless the request
-/// declares one: the cap on streamed bodies is the adapter's job (the
-/// native listener fails the stream once the limit is passed).
+/// against a buffered body. A streamed, undeclared body is counted
+/// explicitly by this middleware: at most `limit + 1` bytes are read
+/// ahead and replayed to downstream, so enforcement never buffers
+/// more than the limit.
 pub fn body_limit<E: Send + Sync + 'static>(limit: usize) -> Middleware<E> {
-    wrap(move |ctx: Context<E>, inner: HandlerFn<E>| async move {
+    wrap(move |mut ctx: Context<E>, inner: HandlerFn<E>| async move {
         let declared = ctx
             .req
             .header("content-length")
@@ -628,6 +628,41 @@ pub fn body_limit<E: Send + Sync + 'static>(limit: usize) -> Middleware<E> {
         {
             return Ok(Response::new(413, b"Payload Too Large".to_vec())
                 .header("content-type", "text/plain; charset=UTF-8"));
+        }
+        // Streamed, undeclared: this middleware explicitly opts into
+        // counting. Read at most limit+1 bytes; replay what was read
+        // ahead of the remaining stream so downstream sees the body
+        // intact and unbuffered beyond the limit.
+        if declared.is_none()
+            && let crate::body::Body::Stream(stream) = &ctx.req.body
+            && let Some(mut source) = stream.take()
+        {
+            use futures_util::StreamExt;
+            let mut head: Vec<u8> = Vec::new();
+            let mut exhausted = false;
+            while head.len() <= limit {
+                match source.next().await {
+                    Some(Ok(chunk)) => head.extend_from_slice(&chunk),
+                    Some(Err(error)) => return Err(crate::net::Error::new(error.message())),
+                    None => {
+                        exhausted = true;
+                        break;
+                    }
+                }
+            }
+            if head.len() > limit {
+                return Ok(Response::new(413, b"Payload Too Large".to_vec())
+                    .header("content-type", "text/plain; charset=UTF-8"));
+            }
+            ctx.req.body = if exhausted {
+                crate::body::Body::from(head)
+            } else {
+                let replay = futures_util::stream::once(async move {
+                    Ok::<bytes::Bytes, crate::body::StreamError>(bytes::Bytes::from(head))
+                })
+                .chain(source);
+                crate::body::Body::stream(Box::pin(replay))
+            };
         }
         call_inner(&inner, ctx).await
     })

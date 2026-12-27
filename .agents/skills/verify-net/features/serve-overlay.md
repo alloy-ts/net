@@ -1,16 +1,23 @@
-# serve-overlay — verified
-Drive: `serve({port:0, hostname:"127.0.0.1", middleware:[header layer],
-routes:{"/ping":c=>c.text("pong"), "/users/:id":req=>new Response(req.params.id),
-"/status":new Response("OK"), "/posts":{GET,POST echo body},
-"/boom":throws}, fetch:404 fallback, error:500 handler})`,
-`await server.ready`, live fetch each route, `server.reload({routes})`,
-fetch again, `await stop()`. `createServer(stack)` + `listen(0,"127.0.0.1")`
-+ late route registration + `close()`; `createServer(handler)` +
-`listen({port:0})` + `stop()`.
-Observe: pong + x-overlay header, param "42", static OK twice,
-list / created:hello, fallback 404, handled:boom 500; after reload
-pong-2 on same port and old route 404; listening true→false;
-instanceof Server; net.serve/net.createServer attached;
-websocket/idleTimeout options throw.
-Gotcha: binding is async — await server.ready for the bound port.
-verified_sha: pending
+# serve-overlay — verified by conformance suites below:
+# cargo 54/54, TS 119/119 (19 files), build/types/wasm32 exit 0,
+# 2026-12-27 on feat/activeslot-specificity.
+Drive: `src/serve-overlay.test.ts` conformance suite — specificity
+(static beats param), 405 + Allow "GET, HEAD, POST", OPTIONS 405,
+HEAD stripped, body-bearing static Response throws (factory rule),
+imperative registration survives reload Keep, failed reload keeps
+live generation, direct-stack reload throws, in-flight request
+drains on old generation, streaming request body answered from
+first chunk before stream end, detached next() 500, c.signal
+aborts on timeout, listen adopts binding, stop during binding,
+restart port 0, serve bind failure rejects ready with no
+unhandled rejection, same stack two servers.
+Observe: per test assertions; Rust side `active_slot::` tests
+(concurrent reload+registration, failed reload, generation lease
+through stream body, address patch) and `native::` same-stack
+two-servers test.
+Gotcha: binding is async — await server.ready for the bound port;
+server.port before ready is the configured port. serve() starts
+immediately (start() called for you, non-blocking for the caller).
+server.stack identity changes on reload. basePath returns a Stack
+view, not a Server.
+verified_sha: feat/activeslot-specificity (see branch head)

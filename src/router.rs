@@ -1,7 +1,10 @@
-//! Registration-order routers.
+//! Specificity-ordered routers.
 //!
-//! Overlapping patterns do not compete by specificity. Every match runs in the
-//! order it was registered. `RegExpRouter` refuses a parameter pattern when that
+//! Overlapping patterns compete segment-wise left to right: static >
+//! regex-param > param > optional-param > wildcard > rest. Registration
+//! order is the tie-breaker within equal specificity. Every match is
+//! returned (middleware chain semantics); ordering decides which route
+//! handler runs first. `RegExpRouter` refuses a parameter pattern when that
 //! segment already has a different expression, when the expression matches the
 //! empty string, or when it contains a capturing group. `TrieRouter` still
 //! matches those patterns. `SmartRouter` uses the regexp router until an add is
@@ -29,12 +32,46 @@ pub struct Matched<T> {
     pub params: HashMap<String, String>,
     /// `ALL` for middleware and `all()`, otherwise the registered method.
     pub method: String,
+    /// Segment ranks, lower is more specific (see module docs).
+    pub specificity: Vec<u8>,
+    /// Registration sequence, the tie-breaker.
+    pub index: usize,
+}
+
+/// Segment specificity ranks for a route pattern.
+pub fn specificity(pattern: &str) -> Vec<u8> {
+    if pattern == "*" || pattern == "/*" {
+        return vec![5];
+    }
+    let (marked, _groups) = mask_groups(pattern);
+    marked
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            if part == "*" {
+                4
+            } else if let Some(rest) = part.strip_prefix(':') {
+                if rest.contains('\u{E000}') {
+                    1 // :param{regex}
+                } else if rest.ends_with('?') {
+                    3 // :param?
+                } else {
+                    2 // :param
+                }
+            } else {
+                0 // static
+            }
+        })
+        .collect()
 }
 
 pub trait Router<T> {
     fn name(&self) -> &'static str;
     fn add(&mut self, method: &str, path: &str, handler: T) -> Result<(), UnsupportedPath>;
     fn match_route(&self, method: &str, path: &str) -> Vec<Matched<T>>;
+    /// Every path match regardless of method, specificity-ordered.
+    /// Dispatch uses this for (path, method) matching and 405/Allow.
+    fn match_all(&self, path: &str) -> Vec<Matched<T>>;
 }
 
 #[derive(Clone)]
@@ -43,11 +80,14 @@ struct Compiled<T> {
     expression: Regex,
     keys: Vec<String>,
     handler: T,
+    specificity: Vec<u8>,
+    index: usize,
 }
 
 pub struct RegExpRouter<T> {
     routes: Vec<Compiled<T>>,
     validators: HashMap<String, ValidatorNode>,
+    index: usize,
 }
 
 impl<T> Default for RegExpRouter<T> {
@@ -55,6 +95,7 @@ impl<T> Default for RegExpRouter<T> {
         Self {
             routes: Vec::new(),
             validators: HashMap::new(),
+            index: 0,
         }
     }
 }
@@ -77,18 +118,25 @@ impl<T: Clone> Router<T> for RegExpRouter<T> {
                 expression: compiled.expression,
                 keys: compiled.keys,
                 handler: handler.clone(),
+                specificity: specificity(path),
+                index: self.index,
             });
+            self.index += 1;
         }
         Ok(())
     }
 
     fn match_route(&self, method: &str, path: &str) -> Vec<Matched<T>> {
         let verb = method.to_ascii_uppercase();
+        self.match_all(path)
+            .into_iter()
+            .filter(|route| route.method == verb || route.method == "ALL")
+            .collect()
+    }
+
+    fn match_all(&self, path: &str) -> Vec<Matched<T>> {
         let mut matched = Vec::new();
         for route in &self.routes {
-            if route.method != verb && route.method != "ALL" {
-                continue;
-            }
             let Some(captures) = route.expression.captures(path) else {
                 continue;
             };
@@ -102,8 +150,15 @@ impl<T: Clone> Router<T> for RegExpRouter<T> {
                 handler: route.handler.clone(),
                 params,
                 method: route.method.clone(),
+                specificity: route.specificity.clone(),
+                index: route.index,
             });
         }
+        matched.sort_by(|a, b| {
+            a.specificity
+                .cmp(&b.specificity)
+                .then(a.index.cmp(&b.index))
+        });
         matched
     }
 }
@@ -112,6 +167,7 @@ struct TrieHandler<T> {
     method: String,
     handler: T,
     index: usize,
+    specificity: Vec<u8>,
 }
 
 struct ParamEdge<T> {
@@ -168,6 +224,7 @@ impl<T: Clone> Router<T> for TrieRouter<T> {
                 method: verb.clone(),
                 handler: handler.clone(),
                 index: self.index,
+                specificity: specificity(path),
             });
             self.index += 1;
         }
@@ -176,24 +233,38 @@ impl<T: Clone> Router<T> for TrieRouter<T> {
 
     fn match_route(&self, method: &str, path: &str) -> Vec<Matched<T>> {
         let verb = method.to_ascii_uppercase();
+        self.match_all(path)
+            .into_iter()
+            .filter(|route| route.method == verb || route.method == "ALL")
+            .collect()
+    }
+
+    fn match_all(&self, path: &str) -> Vec<Matched<T>> {
         let mut found = Vec::new();
         walk_trie(
             &self.root,
             &split_path(path),
             0,
             &HashMap::new(),
-            &verb,
+            None,
             &mut found,
         );
-        found.sort_by_key(|item| item.0);
-        found
+        let mut matched: Vec<Matched<T>> = found
             .into_iter()
-            .map(|(_, handler, params, method)| Matched {
+            .map(|(index, handler, params, method, specificity)| Matched {
                 handler,
                 params,
                 method,
+                specificity,
+                index,
             })
-            .collect()
+            .collect();
+        matched.sort_by(|a, b| {
+            a.specificity
+                .cmp(&b.specificity)
+                .then(a.index.cmp(&b.index))
+        });
+        matched
     }
 }
 
@@ -248,6 +319,13 @@ impl<T: Clone + Send + 'static> Router<T> for SmartRouter<T> {
         self.routers
             .first()
             .map(|router| router.match_route(method, path))
+            .unwrap_or_default()
+    }
+
+    fn match_all(&self, path: &str) -> Vec<Matched<T>> {
+        self.routers
+            .first()
+            .map(|router| router.match_all(path))
             .unwrap_or_default()
     }
 }
@@ -376,13 +454,16 @@ fn walk_trie<T: Clone>(
     segments: &[String],
     index: usize,
     params: &HashMap<String, String>,
-    method: &str,
-    found: &mut Vec<(usize, T, HashMap<String, String>, String)>,
+    method: Option<&str>,
+    found: &mut Vec<(usize, T, HashMap<String, String>, String, Vec<u8>)>,
 ) {
     let collect =
         |handlers: &[TrieHandler<T>], captured: &HashMap<String, String>, found: &mut Vec<_>| {
             for handler in handlers {
-                if handler.method != "ALL" && handler.method != method {
+                if let Some(method) = method
+                    && handler.method != "ALL"
+                    && handler.method != method
+                {
                     continue;
                 }
                 found.push((
@@ -390,6 +471,7 @@ fn walk_trie<T: Clone>(
                     handler.handler.clone(),
                     captured.clone(),
                     handler.method.clone(),
+                    handler.specificity.clone(),
                 ));
             }
         };
@@ -806,7 +888,7 @@ mod tests {
     }
 
     #[test]
-    fn regexp_matches_in_order_and_rejects_conflicts() {
+    fn regexp_matches_in_specificity_order_and_rejects_conflicts() {
         let mut router = RegExpRouter::default();
         router.add("GET", "/book/a", "a").unwrap();
         router.add("GET", "/book/:slug", "common").unwrap();
@@ -832,7 +914,7 @@ mod tests {
     }
 
     #[test]
-    fn trie_keeps_conflicting_patterns_in_registration_order() {
+    fn trie_keeps_conflicting_patterns_in_specificity_order() {
         let mut router = TrieRouter::default();
         router.add("GET", "/post/:id{[0-9]+}", "num").unwrap();
         router.add("GET", "/post/:name{[a-z]+}", "word").unwrap();
@@ -878,7 +960,7 @@ mod tests {
     }
 
     #[test]
-    fn smart_router_fallback_keeps_registration_order() {
+    fn smart_router_fallback_keeps_specificity_order() {
         let mut router = SmartRouter::default();
         router.add("GET", "/wild/*/card", "wild").unwrap();
         router.add("GET", "/api/animal/:type?", "animal").unwrap();
@@ -924,7 +1006,7 @@ mod tests {
                 .iter()
                 .map(|route| route.handler)
                 .collect::<Vec<_>>(),
-            ["star", "before"]
+            ["before", "star"]
         );
         assert_eq!(
             router
@@ -932,7 +1014,7 @@ mod tests {
                 .iter()
                 .map(|route| route.handler)
                 .collect::<Vec<_>>(),
-            ["star", "after"]
+            ["after", "star"]
         );
         router.add("GET", "/wild/blue/card", "later").unwrap();
         assert_eq!(
@@ -941,7 +1023,41 @@ mod tests {
                 .iter()
                 .map(|route| route.handler)
                 .collect::<Vec<_>>(),
-            ["wild", "star", "later"]
+            ["later", "wild", "star"]
         );
+    }
+    #[test]
+    fn specificity_matrix_static_regex_param_optional_wildcard() {
+        let mut router = SmartRouter::default();
+        // Registered least-specific first on purpose.
+        router.add("GET", "/u/*", "rest").unwrap();
+        router.add("GET", "/u/:opt?", "optional").unwrap();
+        router.add("GET", "/u/:id", "param").unwrap();
+        router.add("GET", "/u/:n{[0-9]+}", "regex").unwrap();
+        router.add("GET", "/u/me", "static").unwrap();
+        let names = |path: &str| {
+            router
+                .match_route("GET", path)
+                .iter()
+                .map(|route| route.handler)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names("/u/me"), ["static", "param", "optional", "rest"]);
+        assert_eq!(names("/u/42"), ["regex", "param", "optional", "rest"]);
+        assert_eq!(names("/u/abc"), ["param", "optional", "rest"]);
+        // Segment-wise left to right: earlier static beats later static.
+        let mut router = SmartRouter::default();
+        router.add("GET", "/a/:x/fixed", "param-first").unwrap();
+        router.add("GET", "/a/fixed/:y", "static-first").unwrap();
+        assert_eq!(
+            router.match_route("GET", "/a/fixed/fixed")[0].handler,
+            "static-first"
+        );
+        // match_all sees every method for 405/Allow.
+        let mut router = SmartRouter::default();
+        router.add("GET", "/x", "get").unwrap();
+        router.add("POST", "/x", "post").unwrap();
+        assert_eq!(router.match_all("/x").len(), 2);
+        assert_eq!(router.match_route("DELETE", "/x").len(), 0);
     }
 }

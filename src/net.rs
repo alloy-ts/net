@@ -522,6 +522,9 @@ struct Record<E> {
     base_path: String,
     handler: Arc<dyn Handler<E>>,
     on_error: Option<Arc<dyn ErrorHandler<E>>>,
+    /// Registered via `use_`/`layer`: pinned outermost in registration
+    /// order, ahead of specificity-ordered route handlers.
+    middleware: bool,
 }
 
 impl<E> Clone for Record<E> {
@@ -532,11 +535,12 @@ impl<E> Clone for Record<E> {
             base_path: self.base_path.clone(),
             handler: self.handler.clone(),
             on_error: self.on_error.clone(),
+            middleware: self.middleware,
         }
     }
 }
 
-/// Which registration-order router a [`Stack`] matches with.
+/// Which specificity-ordered router a [`Stack`] matches with.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RouterKind {
     #[default]
@@ -580,9 +584,18 @@ impl AnyRouter {
             Self::Trie(router) => router.match_route(method, path),
         }
     }
+
+    fn match_all(&self, path: &str) -> Vec<Matched<u32>> {
+        match self {
+            Self::Smart(router) => router.match_all(path),
+            Self::RegExp(router) => router.match_all(path),
+            Self::Trie(router) => router.match_all(path),
+        }
+    }
 }
 
 struct Inner<E> {
+    router_kind: RouterKind,
     router: Mutex<AnyRouter>,
     records: Mutex<Vec<Record<E>>>,
     not_found: Mutex<Option<Arc<dyn Handler<E>>>>,
@@ -598,7 +611,9 @@ struct Inner<E> {
 /// Cloning is cheap and shares the route table: a clone is a registration
 /// view (see [`Stack::base_path`]), matching the JS `Stack` semantics.
 /// Registration takes `&self` and may happen while dispatching; dispatch
-/// snapshots the matched chain before running it.
+/// snapshots the matched chain before running it. A server generation
+/// instead holds [`Stack::snapshot`], an immutable copy registration
+/// cannot mutate.
 pub struct Stack<E = ()> {
     inner: Arc<Inner<E>>,
     base_path: String,
@@ -628,6 +643,7 @@ impl<E> Stack<E> {
     pub fn with_router(kind: RouterKind) -> Self {
         Self {
             inner: Arc::new(Inner {
+                router_kind: kind,
                 router: Mutex::new(AnyRouter::new(kind)),
                 records: Mutex::new(Vec::new()),
                 not_found: Mutex::new(None),
@@ -674,7 +690,16 @@ impl<E> Stack<E> {
         path: &str,
         handler: Arc<dyn Handler<E>>,
     ) -> std::result::Result<(), UnsupportedPath> {
-        self.try_add_with_error(method, path, handler, None)
+        self.try_add_with_error(method, path, handler, None, false)
+    }
+
+    /// Register a middleware handler: pinned outermost, registration order.
+    pub fn try_add_middleware(
+        &self,
+        path: &str,
+        handler: Arc<dyn Handler<E>>,
+    ) -> std::result::Result<(), UnsupportedPath> {
+        self.try_add_with_error("ALL", path, handler, None, true)
     }
 
     pub(crate) fn try_add_with_error(
@@ -683,6 +708,7 @@ impl<E> Stack<E> {
         path: &str,
         handler: Arc<dyn Handler<E>>,
         on_error: Option<Arc<dyn ErrorHandler<E>>>,
+        middleware: bool,
     ) -> std::result::Result<(), UnsupportedPath> {
         let full = merge_path(&self.base_path, path);
         let mut records = self.inner.records.lock_recover();
@@ -694,6 +720,7 @@ impl<E> Stack<E> {
             base_path: self.base_path.clone(),
             handler,
             on_error,
+            middleware,
         });
         Ok(())
     }
@@ -707,7 +734,9 @@ impl<E> Stack<E> {
     }
 
     pub fn use_(&self, path: &str, handler: impl Handler<E> + 'static) -> Self {
-        self.add("ALL", path, Arc::new(handler))
+        self.try_add_middleware(path, Arc::new(handler))
+            .unwrap_or_else(|error| panic!("{error}"));
+        self.clone()
     }
 
     pub fn all(&self, path: &str, handler: impl Handler<E> + 'static) -> Self {
@@ -772,6 +801,7 @@ impl<E> Stack<E> {
                 relative,
                 record.handler,
                 record.on_error.or_else(|| sub_error.clone()),
+                record.middleware,
             )?;
         }
         Ok(())
@@ -800,6 +830,33 @@ impl<E> Stack<E> {
         &self.base_path
     }
 
+    /// Immutable generation snapshot: copies the route table, hooks,
+    /// strictness and timeout into a fresh stack. Later registration
+    /// on this (builder) stack does not affect the snapshot; handler
+    /// values themselves are shared `Arc`s.
+    pub fn snapshot(&self) -> Self {
+        let records = self.inner.records.lock_recover().clone();
+        let mut router = AnyRouter::new(self.inner.router_kind);
+        for (id, record) in records.iter().enumerate() {
+            // Patterns were validated at registration; rebuild cannot fail
+            // for a router kind that accepted them. SmartRouter fallback
+            // state is re-derived by re-adding in order.
+            let _ = router.add(&record.method, &record.path, id as u32);
+        }
+        Self {
+            inner: Arc::new(Inner {
+                router_kind: self.inner.router_kind,
+                router: Mutex::new(router),
+                records: Mutex::new(records),
+                not_found: Mutex::new(self.inner.not_found.lock_recover().clone()),
+                on_error: Mutex::new(self.inner.on_error.lock_recover().clone()),
+                strict: std::sync::atomic::AtomicBool::new(self.is_strict()),
+                timeout: Mutex::new(*self.inner.timeout.lock_recover()),
+            }),
+            base_path: self.base_path.clone(),
+        }
+    }
+
     pub(crate) fn set_not_found(&self, handler: Arc<dyn Handler<E>>) {
         *self.inner.not_found.lock_recover() = Some(handler);
     }
@@ -808,17 +865,12 @@ impl<E> Stack<E> {
         *self.inner.on_error.lock_recover() = Some(handler);
     }
 
-    /// Whether any route or middleware matches, before `not_found`.
-    /// Adapters use this to gate fallback handlers.
+    /// Whether any route or middleware matches the path, before
+    /// `not_found`. Adapters use this to gate fallback handlers.
     pub fn has_match(&self, method: &str, path: &str) -> bool {
+        let _ = method;
         let path = self.adjust_path(path);
-        let method = self.effective_method(method, &path);
-        !self
-            .inner
-            .router
-            .lock_recover()
-            .match_route(&method, &path)
-            .is_empty()
+        !self.inner.router.lock_recover().match_all(&path).is_empty()
     }
 
     fn adjust_path(&self, path: &str) -> String {
@@ -827,22 +879,6 @@ impl<E> Stack<E> {
             path.pop();
         }
         path
-    }
-
-    fn effective_method(&self, method: &str, path: &str) -> String {
-        if method.eq_ignore_ascii_case("HEAD")
-            && !self
-                .inner
-                .router
-                .lock_recover()
-                .match_route("HEAD", path)
-                .iter()
-                .any(|route| route.method == "HEAD")
-        {
-            "GET".to_owned()
-        } else {
-            method.to_ascii_uppercase()
-        }
     }
 
     /// Alias for [`Stack::dispatch`], the WinterCG fetch shape.
@@ -854,11 +890,12 @@ impl<E> Stack<E> {
     }
 
     /// Dispatch, racing the handler chain against an adapter-supplied
-    /// timer. If the timer fires first the dispatch future is dropped
-    /// (cancelling the handler) and a 504 is returned; a response that
-    /// is ready in the same poll wins. The timer is a plain future so
-    /// the core stays platform-free: Tokio `sleep` natively, a JS
-    /// `setTimeout` promise on wasm32.
+    /// timer. If the timer fires first the framework cancellation
+    /// signal fires, the dispatch future is dropped (cancelling the
+    /// handler), and a 504 is returned; a response ready in the same
+    /// poll wins. Timeout is a dispatch deadline, not forced
+    /// termination of detached work. The timer is a plain future so
+    /// the core stays platform-free.
     pub async fn dispatch_with_timer(
         &self,
         req: Request,
@@ -869,13 +906,15 @@ impl<E> Stack<E> {
         E: Send + Sync + 'static,
     {
         let head = req.method.eq_ignore_ascii_case("HEAD");
-        let mut dispatch = Box::pin(self.dispatch(req, env));
+        let signal = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut dispatch = Box::pin(self.dispatch_signal(req, env, signal.clone()));
         let mut timer = Box::pin(timer);
         let mut response = std::future::poll_fn(|cx| {
             if let Poll::Ready(response) = dispatch.as_mut().poll(cx) {
                 return Poll::Ready(response);
             }
             if timer.as_mut().poll(cx).is_ready() {
+                signal.store(true, std::sync::atomic::Ordering::SeqCst);
                 return Poll::Ready(Response::gateway_timeout());
             }
             Poll::Pending
@@ -889,38 +928,113 @@ impl<E> Stack<E> {
     }
 
     /// Dispatch one request. This is the fetch handler every adapter calls.
-    pub async fn dispatch(&self, mut req: Request, env: Arc<E>) -> Response
+    ///
+    /// Matching is (path, method): middleware pinned outermost in
+    /// registration order, route handlers specificity-ordered with
+    /// registration tie-break. A path that matches only other methods
+    /// yields 405 + `Allow` (synthesized HEAD after GET); the fetch
+    /// fallback / `not_found` runs only when no path matches.
+    pub async fn dispatch(&self, req: Request, env: Arc<E>) -> Response
+    where
+        E: Send + Sync + 'static,
+    {
+        self.dispatch_signal(
+            req,
+            env,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .await
+    }
+
+    pub(crate) async fn dispatch_signal(
+        &self,
+        mut req: Request,
+        env: Arc<E>,
+        signal: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Response
     where
         E: Send + Sync + 'static,
     {
         req.path = self.adjust_path(&req.path);
-        let head = req.method.eq_ignore_ascii_case("HEAD");
-        let method = self.effective_method(&req.method, &req.path);
-        let matched = self
-            .inner
-            .router
-            .lock_recover()
-            .match_route(&method, &req.path);
-        let slots = {
-            let records = self.inner.records.lock_recover();
-            matched
-                .into_iter()
-                .filter_map(|matched| {
-                    records.get(matched.handler as usize).map(|record| Slot {
-                        handler: record.handler.clone(),
-                        params: matched.params,
-                        on_error: record.on_error.clone(),
-                    })
-                })
-                .collect::<Vec<_>>()
+        let raw_method = req.method.to_ascii_uppercase();
+        let head = raw_method == "HEAD";
+        let matched = self.inner.router.lock_recover().match_all(&req.path);
+        let records = self.inner.records.lock_recover().clone();
+        let mut middleware: Vec<(usize, Slot<E>)> = Vec::new();
+        let mut routes: Vec<(Vec<u8>, usize, String, Slot<E>)> = Vec::new();
+        for matched in matched {
+            let Some(record) = records.get(matched.handler as usize) else {
+                continue;
+            };
+            let slot = Slot {
+                handler: record.handler.clone(),
+                params: matched.params,
+                on_error: record.on_error.clone(),
+            };
+            if record.middleware {
+                middleware.push((matched.index, slot));
+            } else {
+                routes.push((matched.specificity, matched.index, record.method.clone(), slot));
+            }
+        }
+        middleware.sort_by_key(|(index, _)| *index);
+        // matched_all is already specificity-ordered; keep that order.
+        let explicit_head = routes.iter().any(|(_, _, method, _)| method == "HEAD");
+        let method_matches = |method: &str| {
+            method == "ALL"
+                || method == raw_method
+                || (head && !explicit_head && method == "GET")
         };
+        let mut slots: Vec<Slot<E>> = middleware.into_iter().map(|(_, slot)| slot).collect();
+        let path_matched = !routes.is_empty();
+        let mut method_matched = false;
+        let mut allow: Vec<String> = Vec::new();
+        let mut by_registration: Vec<&(Vec<u8>, usize, String, Slot<E>)> = routes.iter().collect();
+        by_registration.sort_by_key(|(_, index, _, _)| *index);
+        for (_, _, method, _) in &by_registration {
+            if method != "ALL" && !allow.contains(method) {
+                allow.push(method.clone());
+            }
+        }
+        if allow.iter().any(|method| method == "GET") && !allow.iter().any(|m| m == "HEAD") {
+            let at = allow.iter().position(|m| m == "GET").unwrap() + 1;
+            allow.insert(at, "HEAD".to_owned());
+        }
+        for (_, _, method, slot) in routes {
+            if method_matches(&method) {
+                method_matched = true;
+                slots.push(slot);
+            }
+        }
+        if path_matched && !method_matched {
+            let allow = allow.join(", ");
+            slots.push(Slot {
+                handler: Arc::new(
+                    move |_c: Context<E>, _next: Next<E>| {
+                        let allow = allow.clone();
+                        async move {
+                            Ok(Response::new(405, b"Method Not Allowed".to_vec())
+                                .header("allow", &allow)
+                                .header("content-type", "text/plain; charset=UTF-8"))
+                        }
+                    },
+                ),
+                params: HashMap::new(),
+                on_error: None,
+            });
+        }
         let chain = Arc::new(Chain {
             slots,
-            not_found: self.inner.not_found.lock_recover().clone(),
+            not_found: if path_matched {
+                None
+            } else {
+                self.inner.not_found.lock_recover().clone()
+            },
             on_error: self.inner.on_error.lock_recover().clone(),
         });
         let pending = Arc::new(Mutex::new(Pending::default()));
-        let ctx = Context::new(req, env, pending.clone());
+        let mut ctx = Context::new(req, env, pending.clone());
+        ctx.set_signal_token(signal);
         let mut response = run_chain(chain, 0, ctx).await;
         let pending = pending.lock_recover();
         if let Some(status) = pending.status
@@ -932,9 +1046,16 @@ impl<E> Stack<E> {
             set_header(&mut response.headers, name, value, false);
         }
         if head {
-            // A streamed body has no known length; a handler that knows
-            // it (serve_static) sets `head_content_length` itself.
-            response.head_content_length = response.body.len().or(response.head_content_length);
+            // Preserve declared/buffered length, strip body, and drop
+            // (cancel) an unread stream instead of starting it.
+            let declared = response
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, value)| value.parse::<usize>().ok());
+            response.head_content_length = declared
+                .or_else(|| response.body.len())
+                .or(response.head_content_length);
             response.body = Body::empty();
         }
         response
@@ -1229,5 +1350,63 @@ mod tests {
             .dispatch(Request::new("GET", "http://x/slow"), env())
             .await;
         assert_eq!(res.status, 504);
+    }
+    #[tokio::test]
+    async fn specificity_405_allow_head_options_and_snapshot() {
+        let app = Stack::<Env>::new();
+        app.use_("/*", |c: Context<Env>, next: Next<Env>| async move {
+            let after = c.clone();
+            let response = next.run(c).await;
+            after.header("x-mw", "1");
+            Ok(response)
+        });
+        // Least specific first: specificity, not registration, decides.
+        app.get("/users/:id", |c: Context<Env>, _n: Next<Env>| async move {
+            Ok(c.text(format!("id:{}", c.req.param("id").unwrap_or("")), 200))
+        });
+        app.get("/users/me", |c: Context<Env>, _n: Next<Env>| async move {
+            Ok(c.text("me", 200))
+        });
+        app.get("/posts", |c: Context<Env>, _n: Next<Env>| async move {
+            Ok(c.text("list", 200))
+        });
+        app.post("/posts", |c: Context<Env>, _n: Next<Env>| async move {
+            Ok(c.text("created", 201))
+        });
+        app.not_found(|c: Context<Env>, _n: Next<Env>| async move {
+            Ok(c.text("missing", 404))
+        });
+        let get = |method: &'static str, path: &'static str| {
+            let app = app.clone();
+            async move { app.dispatch(Request::new(method, path), env()).await }
+        };
+        assert_eq!(get("GET", "/users/me").await.text(), "me");
+        assert_eq!(get("GET", "/users/42").await.text(), "id:42");
+        // (path, method): POST reaches its handler, DELETE is 405.
+        assert_eq!(get("POST", "/posts").await.status, 201);
+        let wrong = get("DELETE", "/posts").await;
+        assert_eq!(wrong.status, 405);
+        assert_eq!(
+            wrong.headers.iter().find(|(k, _)| k == "allow").map(|(_, v)| v.as_str()),
+            Some("GET, HEAD, POST")
+        );
+        assert!(wrong.headers.iter().any(|(k, _)| k == "x-mw"));
+        // OPTIONS undeclared is 405, not auto-answered.
+        assert_eq!(get("OPTIONS", "/posts").await.status, 405);
+        // HEAD falls back to GET, body stripped, length preserved.
+        let head = get("HEAD", "/posts").await;
+        assert_eq!(head.status, 200);
+        assert!(head.body.is_empty());
+        assert_eq!(head.head_content_length, Some(4));
+        // No path match still reaches not_found.
+        assert_eq!(get("GET", "/nope").await.status, 404);
+        // Snapshot is immutable against later registration.
+        let snap = app.snapshot();
+        app.get("/late", |c: Context<Env>, _n: Next<Env>| async move {
+            Ok(c.text("late", 200))
+        });
+        assert_eq!(get("GET", "/late").await.text(), "late");
+        let res = snap.dispatch(Request::new("GET", "/late"), env()).await;
+        assert_eq!(res.status, 404);
     }
 }

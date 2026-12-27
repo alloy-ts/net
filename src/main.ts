@@ -3,31 +3,33 @@
 // facade below already owns the name (Request, Response, File, Blob, fetch,
 // Socket, createNetServer, connectSocket).
 import { net } from "../dist/index.js";
-import { createServer, serve } from "./serve.ts";
+import { Server, serve } from "./serve.ts";
 
 export { net, __napiBindingTarget } from "../dist/index.js";
 export { streamSSE } from "./streaming.ts";
 export type { SSEEventInit, SSEStream, SSECContext } from "./streaming.ts";
 // Application defines, stack routes, server listens, client calls.
-// Server is the listener hosting a stack — not an alias.
+// Server is the listener hosting a stack — not an alias. The
+// exported Server is the overlay class (serve.ts) extending the
+// captured native listener: `new Server(stackOrHandler, options?)`,
+// not listening until listen()/start().
 export const Stack = net.Stack;
-export const Server = net.Server;
 export const { RegExpRouter, TrieRouter, SmartRouter, AbortFlag } = net;
 export type Stack = net.Stack;
-export type Server = net.Server;
 export { Client } from "./client.ts";
 export type { ClientOptions } from "./client.ts";
-// Declarative overlay: serve(options) / createServer(stackOrHandler)
-// compile into a Stack hosted by a Server. Also on the namespace.
-export { createServer, serve, OverlayServer, compileServeOptions } from "./serve.ts";
+// Declarative overlay: serve(options) compiles routes into a Stack
+// hosted by a Server. Also on the namespace.
+export { Server, serve, compileServeOptions } from "./serve.ts";
 export type {
   RouteValue,
   ServeErrorHandler,
   ServeHandler,
   ServeOptions,
-  ServeRequest,
+  ServeContext,
+  ServeReloadOptions,
 } from "./serve.ts";
-Object.assign(net, { serve, createServer });
+Object.assign(net, { serve, Server });
 export type RegExpRouter = net.RegExpRouter;
 export type TrieRouter = net.TrieRouter;
 export type SmartRouter = net.SmartRouter;

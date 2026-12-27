@@ -4,6 +4,7 @@
 
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::body::{Body, BoxByteStream};
@@ -21,6 +22,9 @@ pub struct Context<E> {
     pub env: Arc<E>,
     vars: Arc<Mutex<HashMap<TypeId, Box<dyn Any + Send + Sync>>>>,
     pending: Arc<Mutex<Pending>>,
+    /// Framework-owned cancellation: deadline expiry or disconnect.
+    /// Never the caller's request signal, which is read-only.
+    cancelled: Arc<AtomicBool>,
 }
 
 impl<E> Clone for Context<E> {
@@ -39,6 +43,7 @@ impl<E> Context<E> {
             env,
             vars: Arc::new(Mutex::new(HashMap::new())),
             pending,
+            cancelled: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -49,7 +54,27 @@ impl<E> Context<E> {
             env: self.env.clone(),
             vars: self.vars.clone(),
             pending: self.pending.clone(),
+            cancelled: self.cancelled.clone(),
         }
+    }
+
+    /// Whether framework cancellation fired (deadline/disconnect).
+    /// Cooperative: handlers poll this or race their work against it;
+    /// uncooperative work is not forcibly terminated.
+    pub fn signal_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn cancel_signal(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn signal_token(&self) -> Arc<AtomicBool> {
+        self.cancelled.clone()
+    }
+
+    pub(crate) fn set_signal_token(&mut self, token: Arc<AtomicBool>) {
+        self.cancelled = token;
     }
 
     /// Typed per-request variables, the Rust form of `c.set` / `c.get`.

@@ -158,7 +158,7 @@ describe("Stack routing", () => {
     const shadow = new Stack();
     shadow.get("*", (c) => c.text("common"));
     shadow.get("/foo", (c) => c.text("foo"));
-    expect(await (await shadow.request("/foo")).text()).toBe("common");
+    expect(await (await shadow.request("/foo")).text()).toBe("foo"); // specificity: static beats wildcard
 
     const fallback = new Stack();
     fallback.get("/bar", (c) => c.text("bar"));
@@ -322,7 +322,7 @@ describe("Stack routing", () => {
     expect(await direct.text()).toBe("ok");
     expect(await (await stack.request(new Request("http://localhost/hello"))).text()).toBe("ok");
     const posted = new Request("http://localhost/hello", { method: "POST" });
-    expect((await stack.request(posted)).status).toBe(404);
+    expect((await stack.request(posted)).status).toBe(405); // path matches, method does not
   });
 
   test("start serves the same routes over HTTP", async () => {
@@ -334,7 +334,7 @@ describe("Stack routing", () => {
       c.header("X-Message", "Hi!");
       return c.text(`${c.req.query("page")} of ${c.req.param("id")}`);
     });
-    const port = await server.start();
+    const port = await server.listen();
     try {
       expect(server.listening).toBe(true);
       const base = `http://127.0.0.1:${port}`;

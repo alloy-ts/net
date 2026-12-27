@@ -150,6 +150,8 @@ if (invoked) {
     process.exit(0);
   }
   const server = app.serve({ port: Number(process.env.PORT ?? 3000), host: "127.0.0.1" });
-  const port = await server.start();
-  console.log(`listening on http://${server.host}:${port}`);
+  void server.ready.then((port) =>
+    console.log(`listening on http://${server.host}:${port}`),
+  );
+  await server.start(); // blocks until stopped
 }

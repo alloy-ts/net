@@ -25,8 +25,10 @@ Registration mirrors Hono in both Rust and JavaScript:
   `query`, plus `all` and `on(methods, paths, …)` for custom
   methods such as `QUERY` and `PURGE`.
 - Patterns: static segments, `:param`, `:param?`, `*` wildcards,
-  and `:param{regex}` constraints. Registration order is match
-  order. `strict` mode (default on) distinguishes `/hello` from
+  and `:param{regex}` constraints. Matching is specificity-ordered
+  segment-wise (static > regex-param > param > optional > wildcard),
+  registration order tie-breaks; middleware stays outermost.
+  `strict` mode (default on) distinguishes `/hello` from
   `/hello/`.
 - Grouping: `use`/`use_` middleware, `route(prefix, sub_app)`,
   `basePath`/`base_path`, `mount` (JavaScript), `notFound`/
@@ -72,7 +74,10 @@ node --import @oxc-node/core/register examples/server-static.ts
 Stack constructor options include `strict`, `router`
 (`RegExpRouter`/`TrieRouter`/`SmartRouter`), `getPath`, and
 `timeoutMs`. `app.serve({port, host})` (or `new Server(app, {port, host})`)
-returns the listener; `await server.start()` binds it, `server.stop()`,
+returns the listener; `await server.start()` binds and blocks
+until stopped (the main loop), `server.ready` resolves with the
+bound port, `server.listen(port, host)` binds without blocking,
+`server.stop()`,
 `server.listening`, `server.port`, `server.host` are its surface;
 `app.request()` and `app.fetch()` dispatch in-process without one.
 
@@ -87,7 +92,7 @@ Legacy `routes`/`fetch` constructor options are still accepted as
 a fallback consulted only when no registered route or middleware
 matches. New code should register routes.
 
-## Declarative overlay: `serve` and `createServer`
+## Declarative overlay: `serve` and `new Server(...)`
 
 One options object compiles into a stack, and a server hosts it.
 This is the whole surface — there is no separate definition layer
@@ -95,7 +100,7 @@ above the stack; routes close over whatever schema/data wiring the
 caller already has.
 
 ```ts
-import { serve, createServer } from "@alloy-ts/net";
+import { serve, Server } from "@alloy-ts/net";
 
 const server = serve({
   port: 0,                    // default 3000
@@ -103,11 +108,11 @@ const server = serve({
   middleware: [layer],        // first is outermost
   routes: {
     "/ping": (c) => c.text("pong"),
-    "/users/:id": (request) => new Response(request.params.id),
-    "/status": new Response("OK"),          // static, cloned per request
+    "/users/:id": (c) => new Response(c.req.param("id")),
+    "/status": () => new Response("OK"),    // factory per request
     "/posts": { GET: list, POST: create },  // per-method map
   },
-  fetch: (request) => new Response("not found", { status: 404 }),
+  fetch: (c) => c.text("not found", 404),
   error: (error) => new Response("handled", { status: 500 }),
   timeoutMs: 5000,            // handler timeout budget
 });
@@ -116,36 +121,79 @@ server.listening; server.port; server.host; server.url;
 server.reload({ routes });    // swap compiled stack, no rebind
 await server.stop();          // alias: close()
 
-const other = createServer(app);        // existing stack, or one handler
+const other = new Server(app);          // existing stack, or one handler
 await other.listen(3000, "127.0.0.1");  // not listening until here
 ```
 
 Semantics:
 
-- `serve(options)` starts listening immediately and returns the
+- `serve(options)` starts listening immediately (`start()`
+  called for you, without blocking the caller) and returns the
   server; binding is async underneath, so `await server.ready`
-  gives the bound port (needed with `port: 0`). The returned server
-  is a real `Server` subclass instance.
-- `createServer(stackOrHandler, options?)` returns a server that
-  is not listening until `listen(port, host)` (or
-  `listen({port, host})`). Routes registered on the stack after
-  `createServer` still dispatch.
-- Handler argument: the web `Request`, augmented with `params`
-  and the Context surface (`req`, `env`, `text`, `json`, `html`,
-  `status`, `header`, `set`, `get`, `notFound`, `res`). Both
-  `(request) => new Response(...)` and `(c) => c.text(...)` work;
-  the full Context is the third argument. `request.text()` /
-  `request.json()` with no argument read the body, with an
-  argument they build a response. `request.redirect` stays the
-  Request's own property; use the Context for redirect responses.
+  gives the bound port (needed with `port: 0`; before that,
+  `server.port` is the configured port). The returned server is a
+  real `Server` subclass instance.
+- `new Server()`, `new Server(stackOrHandler, options?)`, and
+  `new Server(options)` are not listening until
+  `await server.start()` — manual and blocking: binds, then
+  resolves only on `stop()`/`close()`, rejects on bind failure;
+  the process stays alive while listening, and the server can be
+  started again after stopping — or `listen(port, host)` /
+  `listen({port, host})`, which binds without blocking and
+  resolves with the bound port. Routes registered on the stack
+  after construction still dispatch. `stack.serve(options)`
+  returns the same `Server` class, so `instanceof Server` holds
+  on every path. The same stack can back two servers with
+  independent listeners.
+- The server carries the application surface, delegating to its
+  stack: `get`/`post`/`put`/`delete`/`patch`/`head`/`options`/
+  `query`/`all`/`on`/`use`/`route`/`basePath`/`notFound`/
+  `onError` (registration returns the server for chaining;
+  `basePath` returns a prefixed Stack view, not a server),
+  `fetch(request, env, ctx)` and `request(...)` for in-process
+  dispatch with the same semantics as the wire path — so
+  `export default server` works serverless, the platform calling
+  `server.fetch`. Primary shape: construct, register,
+  `await server.start()`.
+- Handlers are Context-first: `(c, next) => c.text(...)`, with
+  `c.req` unmodified (`c.req.param("id")`, `c.req.raw` the web
+  `Request`). No augmented Request, no dual-use text/json. The
+  raw `(request) => Response` shape exists only at the
+  serverless fetch adapter boundary, `server.fetch(request, env,
+  ctx)`. Error handlers are `(error, c)`.
+- Matching is (path, method): a path matching only other methods
+  answers `405` with `Allow` (synthesized `HEAD` after `GET`);
+  `OPTIONS` undeclared is `405`, not auto-answered; `HEAD` falls
+  back to `GET` when not declared, body stripped and stream
+  cancelled. A body-bearing static `Response` route throws at
+  compile time — use a factory handler; null-body static
+  responses are cloned per request. `next()` must be awaited;
+  detached `next()` rejects. `c.signal` is the framework-owned
+  cancellation signal (deadline/disconnect), never the caller's
+  request signal.
+- Option validation is fail-fast: unknown keys throw, deferred
+  keys (`websocket`/`idleTimeout`/`tls`/`unix`) throw,
+  `host`+`hostname` conflict throws, `timeoutMs` must be finite
+  and `>= 0` (`0` disables), `port` an integer in range.
+  Composition, outermost first: timeout, error boundary,
+  middleware, router, `fetch` fallback.
 - `fetch` is the fallback for unmatched routes (the stack's
   not-found handler, inside middleware). `error` is the error
   boundary. `middleware` entries are the same values `app.use`
   takes, including the `net.*` factories.
-- `reload(options)` merges over the previous options and swaps
-  the compiled stack behind the listener; port/host cannot change
-  there. In-process dispatch: `server.fetch(request)`.
-- Also on the namespace: `net.serve`, `net.createServer`.
+- `reload(patch)` is a generation transaction through the core
+  ActiveSlot: merge against the retained snapshot, compile,
+  publish; the listener never rebinds and in-flight requests
+  drain on their generation through body completion. Per field:
+  `undefined` keeps (declarative and imperative registrations
+  preserved), `null` clears, a value sets — Set/Clear replaces
+  the whole field, imperative entries included. Bound port/host
+  cannot change (`port: 0` keeps the bound ephemeral port);
+  pre-bind Set updates the configured bind. A bad patch leaves
+  the old generation serving. Direct-stack servers throw on
+  reload: no overlay base to merge against. `server.stack` is
+  the current snapshot; its identity changes on reload.
+- Also on the namespace: `net.serve`, `net.Server`.
   `compileServeOptions(options)` exposes the compiled stack.
 
 Deferred, explicitly: websocket upgrade (needs a duplex channel
@@ -157,7 +205,7 @@ Rust equivalent: `alloy_net::overlay::ServeOptions` — builder with
 `route` / `route_response` / `route_methods` / `middleware` /
 `fetch` / `error` / `timeout`, `compile()` into a `Stack`, and
 `into_server(env)` hosting it on the native listener (not yet
-listening; call `start()`).
+listening; `start().await` blocks until shutdown).
 
 ## Cloudflare Worker
 
@@ -205,8 +253,9 @@ source of a stream and the sink it is written to.
   body as the handler produces it: nothing is held in memory as a
   whole. The Worker adapter does the same over a web
   `ReadableStream`.
-- The in-process `app.request()` path buffers the request body: a
-  JavaScript `Request` carries its body as bytes.
+- The in-process `app.request()`/`fetch()` path adopts the
+  JavaScript `Request` body stream as-is; dispatch never buffers
+  it as a whole before the handler reads.
 - `body_limit` rejects a request whose declared length or buffered
   body is over the limit. A streamed body with no declared length is
   skipped: the adapter's cap covers it.

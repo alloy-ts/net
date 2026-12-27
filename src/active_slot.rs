@@ -1,0 +1,518 @@
+//! ActiveSlot: the generation swap between listener and stack.
+//!
+//! One immutable generation serves each request from dispatch through
+//! response-body completion. Reload and imperative registration are
+//! transactions serialized by one gate; request dispatch never takes
+//! that gate, only a brief read lock to clone the generation `Arc`.
+//!
+//! Lock order, never held across `.await`:
+//! lifecycle -> reload_gate -> current. Reload snapshots the listener
+//! binding and releases the lifecycle lock before compiling, so a
+//! slow compile blocks neither bind/stop nor dispatch. The retired
+//! generation is dropped outside every lock.
+//!
+//! Zero new dependencies: `std::sync` only, wasm32-clean.
+
+use std::fmt;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::task::{Context as TaskContext, Poll};
+
+use bytes::Bytes;
+use futures_core::Stream;
+
+use crate::body::{Body, BoxByteStream, StreamError};
+use crate::net::{Request, Response, Stack};
+
+/// Tri-state patch field: absent keeps, explicit clear resets,
+/// a value sets. Clear meaning is per-field (see overlay merge).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum PatchField<T> {
+    #[default]
+    Keep,
+    Clear,
+    Set(T),
+}
+
+impl<T> PatchField<T> {
+    pub fn resolve_opt(self, current: Option<T>) -> Option<T> {
+        match self {
+            PatchField::Keep => current,
+            PatchField::Clear => None,
+            PatchField::Set(value) => Some(value),
+        }
+    }
+
+    pub fn resolve_or(self, current: T, default: impl FnOnce() -> T) -> T {
+        match self {
+            PatchField::Keep => current,
+            PatchField::Clear => default(),
+            PatchField::Set(value) => value,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReloadError {
+    /// Direct-stack server: no config snapshot to merge against.
+    NoOverlayBase,
+    PortChangeUnsupported { current: u16, requested: u16 },
+    HostChangeUnsupported { current: String, requested: String },
+    CannotClearAddress(&'static str),
+    TransitionInProgress,
+    Invalid(String),
+}
+
+impl fmt::Display for ReloadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ReloadError::NoOverlayBase => {
+                write!(f, "reload needs an overlay config base; direct-stack server has none")
+            }
+            ReloadError::PortChangeUnsupported { current, requested } => {
+                write!(f, "reload cannot change bound port {current} to {requested}")
+            }
+            ReloadError::HostChangeUnsupported { current, requested } => {
+                write!(f, "reload cannot change bound host {current} to {requested}")
+            }
+            ReloadError::CannotClearAddress(field) => {
+                write!(f, "reload cannot clear {field}")
+            }
+            ReloadError::TransitionInProgress => {
+                write!(f, "reload during bind/stop transition")
+            }
+            ReloadError::Invalid(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+impl std::error::Error for ReloadError {}
+
+/// One immutable application generation: compiled stack plus the
+/// normalized config snapshot it was compiled from (`None` for a
+/// direct-stack server). Never reconstructed from the stack.
+pub struct Generation<E, C = ()> {
+    pub id: u64,
+    pub stack: Stack<E>,
+    pub config: Option<Arc<C>>,
+}
+
+/// Keeps a generation alive until the last clone drops — for a
+/// streamed response, until the body completes, errors, is
+/// cancelled, or is dropped.
+pub struct GenerationLease<E, C = ()>(Arc<Generation<E, C>>);
+
+impl<E, C> Clone for GenerationLease<E, C> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<E, C> GenerationLease<E, C> {
+    pub fn generation(&self) -> &Generation<E, C> {
+        &self.0
+    }
+
+    pub fn id(&self) -> u64 {
+        self.0.id
+    }
+}
+
+/// Response body stream carrying its generation lease.
+pub struct GuardedBody<E, C = ()> {
+    inner: BoxByteStream,
+    _lease: GenerationLease<E, C>,
+}
+
+impl<E, C> GuardedBody<E, C> {
+    pub fn new(inner: BoxByteStream, lease: GenerationLease<E, C>) -> Self {
+        Self {
+            inner,
+            _lease: lease,
+        }
+    }
+
+    pub fn boxed(self) -> BoxByteStream
+    where
+        E: Send + Sync + 'static,
+        C: Send + Sync + 'static,
+    {
+        Box::pin(self)
+    }
+}
+
+impl<E, C> Stream for GuardedBody<E, C> {
+    type Item = Result<Bytes, StreamError>;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<Self::Item>> {
+        self.inner.as_mut().poll_next(cx)
+    }
+}
+
+/// Wrap a response body so its generation outlives the headers.
+pub fn guard_response<E, C>(mut response: Response, lease: GenerationLease<E, C>) -> Response
+where
+    E: Send + Sync + 'static,
+    C: Send + Sync + 'static,
+{
+    if let Body::Stream(stream) = &response.body
+        && let Some(source) = stream.take()
+    {
+        response.body = Body::stream(GuardedBody::new(source, lease).boxed());
+    }
+    response
+}
+
+pub struct ActiveSlot<E, C = ()> {
+    current: RwLock<Arc<Generation<E, C>>>,
+    reload_gate: Mutex<()>,
+    next_id: AtomicU64,
+}
+
+impl<E, C> ActiveSlot<E, C> {
+    pub fn new(stack: Stack<E>, config: Option<Arc<C>>) -> Self {
+        Self {
+            current: RwLock::new(Arc::new(Generation {
+                id: 0,
+                stack,
+                config,
+            })),
+            reload_gate: Mutex::new(()),
+            next_id: AtomicU64::new(1),
+        }
+    }
+
+    /// Load-clone-drop: read lock held for one `Arc` clone only.
+    /// Poison recovery is safe: the guarded value is only ever
+    /// replaced whole, never mutated in place.
+    pub fn load(&self) -> GenerationLease<E, C> {
+        GenerationLease(
+            self.current
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+        )
+    }
+
+    pub fn version(&self) -> u64 {
+        self.load().id()
+    }
+
+    /// Current immutable stack snapshot. Identity changes on publish;
+    /// this is a snapshot, not a stable delegating handle.
+    pub fn current_stack(&self) -> Stack<E> {
+        self.load().generation().stack.clone()
+    }
+
+    /// Reload/registration transaction: serialize on the gate, merge
+    /// and compile against the latest committed generation, publish
+    /// in one critical section, drop the retired generation outside
+    /// every lock. Any error (or panic) before publish leaves the
+    /// live generation untouched. Returns the new generation id;
+    /// does not wait for the old generation to drain.
+    pub fn transact<Err, F>(&self, build: F) -> Result<u64, Err>
+    where
+        F: FnOnce(&Generation<E, C>) -> Result<(Stack<E>, Option<Arc<C>>), Err>,
+    {
+        let gate = self
+            .reload_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let current = self.load();
+        let (stack, config) = build(current.generation())?;
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let next = Arc::new(Generation { id, stack, config });
+        let retired = {
+            let mut guard = self
+                .current
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            std::mem::replace(&mut *guard, next)
+        };
+        drop(current);
+        drop(gate);
+        // Retired generation (and any rooted callbacks it owns) drops
+        // here, outside locks; in-flight leases keep it alive longer.
+        drop(retired);
+        Ok(id)
+    }
+
+    /// Dispatch against one captured generation, lease held through
+    /// response-body completion.
+    pub async fn dispatch(&self, req: Request, env: Arc<E>) -> Response
+    where
+        E: Send + Sync + 'static,
+        C: Send + Sync + 'static,
+    {
+        let lease = self.load();
+        let response = lease.generation().stack.dispatch(req, env).await;
+        guard_response(response, lease)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LifecycleState {
+    Idle,
+    Binding,
+    Listening,
+    Stopping,
+}
+
+/// Listener binding, owned by the server — never by the stack.
+#[derive(Clone, Debug)]
+pub struct ListenerConfig {
+    pub host: String,
+    pub configured_port: u16,
+    pub bound_port: Option<u16>,
+    pub state: LifecycleState,
+}
+
+impl ListenerConfig {
+    pub fn new(host: impl Into<String>, configured_port: u16) -> Self {
+        Self {
+            host: host.into(),
+            configured_port,
+            bound_port: None,
+            state: LifecycleState::Idle,
+        }
+    }
+
+    pub fn port(&self) -> u16 {
+        self.bound_port.unwrap_or(self.configured_port)
+    }
+}
+
+/// Server core: ActiveSlot plus listener lifecycle. Adapters own the
+/// socket; this owns generation publication and binding rules.
+pub struct CoreServer<E, C = ()> {
+    pub slot: Arc<ActiveSlot<E, C>>,
+    pub lifecycle: Mutex<ListenerConfig>,
+}
+
+impl<E, C> CoreServer<E, C> {
+    pub fn new(stack: Stack<E>, config: Option<Arc<C>>, host: impl Into<String>, port: u16) -> Self {
+        Self {
+            slot: Arc::new(ActiveSlot::new(stack, config)),
+            lifecycle: Mutex::new(ListenerConfig::new(host, port)),
+        }
+    }
+
+    pub fn listener_snapshot(&self) -> ListenerConfig {
+        self.lifecycle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Validate a host/port patch against the binding. Pre-bind, Set
+    /// updates the configured bind; post-bind, Set must equal the
+    /// bound value and port 0 keeps the bound ephemeral port. Clear
+    /// always throws. On success returns the listener config to store
+    /// after publish. Lifecycle lock is not held by the caller.
+    pub fn validate_address_patch(
+        snapshot: &ListenerConfig,
+        host: &PatchField<String>,
+        port: &PatchField<u16>,
+    ) -> Result<ListenerConfig, ReloadError> {
+        let mut next = snapshot.clone();
+        match host {
+            PatchField::Keep => {}
+            PatchField::Clear => return Err(ReloadError::CannotClearAddress("host")),
+            PatchField::Set(value) => {
+                if snapshot.bound_port.is_some()
+                    && !value.eq_ignore_ascii_case(&snapshot.host)
+                {
+                    return Err(ReloadError::HostChangeUnsupported {
+                        current: snapshot.host.clone(),
+                        requested: value.clone(),
+                    });
+                }
+                next.host = value.clone();
+            }
+        }
+        match port {
+            PatchField::Keep => {}
+            PatchField::Clear => return Err(ReloadError::CannotClearAddress("port")),
+            PatchField::Set(0) if snapshot.bound_port.is_some() => {}
+            PatchField::Set(value) => {
+                if let Some(bound) = snapshot.bound_port
+                    && *value != bound
+                {
+                    return Err(ReloadError::PortChangeUnsupported {
+                        current: bound,
+                        requested: *value,
+                    });
+                }
+                next.configured_port = *value;
+            }
+        }
+        Ok(next)
+    }
+
+    /// Reload transaction with address validation. The lifecycle
+    /// snapshot is taken and released before the gate/compile, so
+    /// compilation never blocks bind/stop; a transition in progress
+    /// rejects instead of racing the binding.
+    pub fn reload<Err, F>(
+        &self,
+        host: &PatchField<String>,
+        port: &PatchField<u16>,
+        build: F,
+    ) -> Result<u64, Err>
+    where
+        Err: From<ReloadError>,
+        F: FnOnce(&Generation<E, C>) -> Result<(Stack<E>, Option<Arc<C>>), Err>,
+    {
+        let snapshot = self.listener_snapshot();
+        if matches!(
+            snapshot.state,
+            LifecycleState::Binding | LifecycleState::Stopping
+        ) {
+            return Err(ReloadError::TransitionInProgress.into());
+        }
+        let next_listener =
+            Self::validate_address_patch(&snapshot, host, port).map_err(Err::from)?;
+        let version = self.slot.transact(build)?;
+        // Publish succeeded: store pre-bind address updates. Bound
+        // values are unchanged by validation, so this cannot move a
+        // live listener.
+        let mut guard = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.bound_port.is_none() {
+            guard.host = next_listener.host;
+            guard.configured_port = next_listener.configured_port;
+        }
+        Ok(version)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::{Context, Next};
+    use std::sync::atomic::AtomicBool;
+
+    fn text_stack(body: &'static str) -> Stack<()> {
+        let stack = Stack::new();
+        stack.get("/ping", move |c: Context<()>, _n: Next<()>| async move {
+            Ok(c.text(body, 200))
+        });
+        stack.snapshot()
+    }
+
+    #[tokio::test]
+    async fn concurrent_reload_and_registration_no_lost_updates() {
+        let slot = Arc::new(ActiveSlot::<(), Vec<String>>::new(
+            text_stack("v0"),
+            Some(Arc::new(Vec::new())),
+        ));
+        let mut threads = Vec::new();
+        for i in 0..8 {
+            let slot = slot.clone();
+            threads.push(std::thread::spawn(move || {
+                slot.transact(|generation| {
+                    let mut config = generation.config.as_ref().unwrap().as_ref().clone();
+                    config.push(format!("op{i}"));
+                    Ok::<_, ReloadError>((text_stack("v"), Some(Arc::new(config))))
+                })
+                .unwrap()
+            }));
+        }
+        let mut versions: Vec<u64> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        versions.sort_unstable();
+        assert_eq!(versions, (1..=8).collect::<Vec<_>>());
+        assert_eq!(slot.load().generation().config.as_ref().unwrap().len(), 8);
+    }
+
+    #[tokio::test]
+    async fn failed_reload_keeps_live_generation() {
+        let slot = ActiveSlot::<(), ()>::new(text_stack("old"), Some(Arc::new(())));
+        let result = slot.transact(|_gen| Err::<(Stack<()>, Option<Arc<()>>), _>(ReloadError::Invalid("bad".into())));
+        assert!(result.is_err());
+        assert_eq!(slot.version(), 0);
+        let res = slot.dispatch(Request::new("GET", "/ping"), Arc::new(())).await;
+        assert_eq!(res.text(), "old");
+    }
+
+    #[tokio::test]
+    async fn in_flight_stream_drains_on_old_generation() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        struct Guard(Arc<AtomicBool>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let stack = Stack::<()>::new();
+        let flag = dropped.clone();
+        stack.get("/stream", move |c: Context<()>, _n: Next<()>| {
+            let flag = flag.clone();
+            async move {
+                let guard = Guard(flag);
+                let stream = futures_util::stream::unfold(Some(guard), |state| async move {
+                    state.map(|guard| (Ok(Bytes::from("chunk")), {
+                        drop(guard);
+                        None
+                    }))
+                });
+                Ok(c.stream(Box::pin(stream), "text/plain"))
+            }
+        });
+        let slot = ActiveSlot::<(), ()>::new(stack.snapshot(), Some(Arc::new(())));
+        let res = slot.dispatch(Request::new("GET", "/stream"), Arc::new(())).await;
+        // Publish a new generation while the body is unread.
+        slot.transact(|_gen| Ok::<_, ReloadError>((text_stack("new"), Some(Arc::new(())))))
+            .unwrap();
+        assert_eq!(slot.version(), 1);
+        assert!(!dropped.load(Ordering::SeqCst));
+        assert_eq!(res.read_text().await.unwrap(), "chunk");
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn address_patch_rules() {
+        let mut snap = ListenerConfig::new("127.0.0.1", 0);
+        // Pre-bind Set updates configured.
+        let next = CoreServer::<(), ()>::validate_address_patch(
+            &snap,
+            &PatchField::Set("localhost".into()),
+            &PatchField::Set(8080),
+        )
+        .unwrap();
+        assert_eq!(next.host, "localhost");
+        assert_eq!(next.configured_port, 8080);
+        snap.bound_port = Some(54321);
+        snap.state = LifecycleState::Listening;
+        // Port 0 keeps bound; equal port/host keep; changes throw.
+        assert!(CoreServer::<(), ()>::validate_address_patch(
+            &snap,
+            &PatchField::Keep,
+            &PatchField::Set(0)
+        )
+        .is_ok());
+        assert!(CoreServer::<(), ()>::validate_address_patch(
+            &snap,
+            &PatchField::Set("127.0.0.1".into()),
+            &PatchField::Set(54321)
+        )
+        .is_ok());
+        assert!(CoreServer::<(), ()>::validate_address_patch(
+            &snap,
+            &PatchField::Keep,
+            &PatchField::Set(3000)
+        )
+        .is_err());
+        assert!(CoreServer::<(), ()>::validate_address_patch(
+            &snap,
+            &PatchField::Clear,
+            &PatchField::Keep
+        )
+        .is_err());
+    }
+}

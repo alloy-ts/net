@@ -1,47 +1,50 @@
 // Declarative serve overlay: one options object compiles into a
-// Stack, and a Server hosts it. Stack routes, server listens — the
-// overlay is only a shorter way to say both. No separate definition
-// layer: routes close over whatever schema/data wiring the caller
-// already has.
+// Stack generation, and a Server hosts it through the core
+// ActiveSlot. Stack routes, server listens — the overlay is only a
+// shorter way to say both. No separate definition layer: routes
+// close over whatever schema/data wiring the caller already has.
 //
-// Handler shape: the argument is the web Request, augmented with
-// `params` and the Context surface (`req`, `env`, `text`, `json`,
-// `html`, `status`, `header`, `set`, `get`, `notFound`,
-// `res`), so both `(request) => new Response(...)` and
-// `(c) => c.text(...)` handlers work. The full Context is also the
-// third argument. `request.text()` / `request.json()` with no
-// argument read the body; with an argument they build a response,
-// matching Context.
+// Handler shape is Context-first: `(c, next) => c.text(...)`, with
+// `c.req` unmodified and `c.signal` the framework-owned
+// cancellation signal. The raw `(request) => Response` shape exists
+// only at the serverless fetch adapter boundary.
 //
-// Deferred, explicitly: websocket upgrade (needs a duplex channel
-// in the core, not an options field), idleTimeout and tls (listener
-// configuration the native listener does not expose yet). Passing
-// any of them throws instead of being silently ignored.
+// Reload is a generation transaction: merge patch against the
+// retained options snapshot (imperative registrations included),
+// compile, publish through the native slot. In-flight requests keep
+// their generation; the listener never rebinds. Direct-stack
+// servers have no overlay base and reload throws.
+//
+// Deferred, explicitly: websocket upgrade, idleTimeout, tls, unix.
+// Passing any of them throws instead of being silently ignored.
 import { net } from "../dist/index.js";
 
+// Captured before main.ts replaces `net.Server` with the overlay
+// class below: the native listener is the superclass.
+const NativeServer = net.Server;
+
 type Stack = InstanceType<typeof net.Stack>;
-type Context = Parameters<Parameters<Stack["get"]>[1]>[0];
+export type ServeContext = Parameters<Parameters<Stack["get"]>[1]>[0] & {
+  signal: AbortSignal;
+};
+type Context = ServeContext;
 type Middleware = Parameters<Stack["use"]>[0];
 
-/** The augmented request handed to overlay handlers. */
-export type ServeRequest = Request &
-  Omit<Context, "text" | "json"> & {
-    params: Record<string, string>;
-    text: Context["text"] & Request["text"];
-    json: Context["json"] & Request["json"];
-  };
-
+/** Context-first overlay handler. */
 export type ServeHandler = (
-  request: ServeRequest,
+  c: Context,
   next: () => Promise<void>,
-  context: Context,
 ) => Response | void | Promise<Response | void>;
 
 export type ServeErrorHandler = (
   error: unknown,
-  request: ServeRequest,
-  context: Context,
+  c: Context,
 ) => Response | void | Promise<Response | void>;
+
+/** Reload patch: `undefined` keeps, `null` clears, value sets. */
+export type ServeReloadOptions = {
+  [K in keyof ServeOptions]?: ServeOptions[K] | null;
+};
 
 export type RouteValue =
   | ServeHandler
@@ -64,51 +67,58 @@ export interface ServeOptions {
   timeoutMs?: number;
 }
 
-function augment(c: Context): ServeRequest {
-  const request = c.req.raw as ServeRequest;
-  const rawText = request.text.bind(request);
-  const rawJson = request.json.bind(request);
-  Object.assign(request, {
-    params: c.req.param(),
-    req: c.req,
-    env: c.env,
-    executionCtx: c.executionCtx,
-    finalized: c.finalized,
-    param: (name?: string) => (name === undefined ? c.req.param() : c.req.param(name)),
-    query: (name?: string) => (name === undefined ? c.req.query() : c.req.query(name)),
-    html: (...args: Parameters<Context["html"]>) => c.html(...args),
-    status: (code: number) => c.status(code),
-    header: (...args: Parameters<Context["header"]>) => c.header(...args),
-    set: (key: string, value: unknown) => c.set(key, value),
-    get: (key: string) => c.get(key),
-    notFound: () => c.notFound(),
-    res: () => c.res(),
-    text: (...args: unknown[]) =>
-      args.length === 0 ? rawText() : c.text(...(args as Parameters<Context["text"]>)),
-    json: (...args: unknown[]) =>
-      args.length === 0 ? rawJson() : c.json(...(args as Parameters<Context["json"]>)),
-  });
-  return request;
-}
-
-function adapt(handler: ServeHandler) {
-  return (c: Context, next: () => Promise<void>) => handler(augment(c), next, c);
-}
-
 function adaptValue(value: ServeHandler | Response): ServeHandler {
   if (value instanceof Response) {
-    // Static response: clone per request, the original stays unused.
+    // Static Response is buffered-only, and a web Response body is
+    // a stream whose origin cannot be inspected: only null-body
+    // responses are replayable by construction. Body-bearing
+    // static routes use a factory: `() => new Response(...)`.
+    if (value.body !== null) {
+      throw new TypeError(
+        "static route Response with a body is not replayable; use a factory handler",
+      );
+    }
     return () => value.clone();
   }
   return value;
 }
 
+const SERVE_OPTION_KEYS = new Set([
+  "port",
+  "host",
+  "hostname",
+  "routes",
+  "fetch",
+  "middleware",
+  "error",
+  "timeoutMs",
+]);
+
 function checkUnsupported(options: ServeOptions): void {
-  for (const key of ["websocket", "idleTimeout", "tls", "unix"] as const) {
-    if ((options as Record<string, unknown>)[key] !== undefined) {
-      throw new TypeError(
-        `serve option "${key}" is not supported yet (deferred, see docs/server.md)`,
-      );
+  for (const key of Object.keys(options)) {
+    if (["websocket", "idleTimeout", "tls", "unix"].includes(key)) {
+      if ((options as Record<string, unknown>)[key] !== undefined) {
+        throw new TypeError(
+          `serve option "${key}" is not supported yet (deferred, see docs/server.md)`,
+        );
+      }
+    } else if (!SERVE_OPTION_KEYS.has(key)) {
+      throw new TypeError(`unknown serve option "${key}"`);
+    }
+  }
+  const host = options.host ?? undefined;
+  const hostname = options.hostname ?? undefined;
+  if (host !== undefined && hostname !== undefined && host !== hostname) {
+    throw new TypeError("serve options host and hostname conflict");
+  }
+  if (options.timeoutMs !== undefined && options.timeoutMs !== null) {
+    if (!Number.isFinite(options.timeoutMs) || options.timeoutMs < 0) {
+      throw new RangeError("serve option timeoutMs must be a finite number >= 0");
+    }
+  }
+  if (options.port !== undefined && options.port !== null) {
+    if (!Number.isInteger(options.port) || options.port < 0 || options.port > 65535) {
+      throw new RangeError("serve option port must be an integer from 0 to 65535");
     }
   }
 }
@@ -119,122 +129,346 @@ export function compileServeOptions(options: ServeOptions): Stack {
   const stack = new net.Stack(
     options.timeoutMs === undefined ? undefined : { timeoutMs: options.timeoutMs },
   );
+  // Composition, outermost first: timeout (stack budget) -> error
+  // boundary -> middleware -> router -> fetch fallback. Method-map
+  // routes register per method so core (path, method) matching
+  // produces 405 + Allow and HEAD fallback.
   for (const middleware of options.middleware ?? []) {
     stack.use("/*", middleware as never);
   }
   for (const [path, value] of Object.entries(options.routes ?? {})) {
     if (typeof value === "function" || value instanceof Response) {
-      stack.all(path, adapt(adaptValue(value)) as never);
+      stack.all(path, adaptValue(value) as never);
     } else {
       for (const [method, handler] of Object.entries(value)) {
-        if (handler !== undefined) {
-          stack.on(method.toUpperCase(), path, adapt(adaptValue(handler)) as never);
+        if (handler === undefined) continue;
+        const verb = method.toUpperCase();
+        const fn = adaptValue(handler) as never;
+        const lower = verb.toLowerCase() as keyof Stack;
+        if (typeof stack[lower] === "function") {
+          (stack[lower] as (path: string, handler: never) => void).call(stack, path, fn);
+        } else {
+          stack.on(verb as never, path as never, fn);
         }
       }
     }
   }
   if (options.fetch) {
-    stack.notFound(adapt(options.fetch) as never);
+    stack.notFound(options.fetch as never);
   }
   if (options.error) {
     const error = options.error;
     stack.onError((async (err: unknown, c: Context) => {
-      const response = await error(err, augment(c), c);
+      const response = await error(err, c);
       return response ?? new Response("Internal Server Error", { status: 500 });
     }) as never);
   }
   return stack;
 }
 
-/**
- * The server: listener hosting a stack, with the overlay surface
- * (`listen`, `reload`, `url`, `address`, `close`). A real subclass
- * of the native Server, so `instanceof Server` holds.
- *
- * Reload swaps the compiled stack behind a delegating outer stack;
- * the listener itself never rebinds.
- */
-export class OverlayServer extends net.Server {
-  #outer: Stack;
-  #current: Stack;
-  #options: ServeOptions | undefined;
-  #ready: Promise<number> | undefined;
+type ImperativeKind = "route" | "middleware" | "notFound" | "error";
+interface Imperative {
+  kind: ImperativeKind;
+  apply: (stack: Stack) => void;
+}
 
-  constructor(current: Stack, options?: ServeOptions) {
-    const outer = new net.Stack();
-    super(outer, {
-      port: options?.port,
-      host: options?.host ?? options?.hostname,
+type Lifecycle = "idle" | "binding" | "listening" | "stopping";
+
+/**
+ * The server: listener hosting a stack generation, itself carrying
+ * the application surface. Construct, register, then
+ * `await server.start()` — manual and blocking, resolves only on
+ * stop. `listen()` binds without blocking; `ready` is a fresh
+ * promise per bind attempt resolving the bound port.
+ */
+export class Server extends NativeServer {
+  #current: Stack;
+  #options: ServeOptions;
+  #direct: boolean;
+  #imperative: Imperative[] = [];
+  #state: Lifecycle = "idle";
+  #starting: Promise<number> | undefined;
+  #stopping: Promise<void> | undefined;
+  #stopped: { promise: Promise<void>; resolve: () => void } | undefined;
+  #ready: Promise<number>;
+  #readyResolve!: (port: number) => void;
+  #readyReject!: (error: unknown) => void;
+  #readySettled = false;
+
+  constructor(
+    stackOrHandlerOrOptions?: Stack | ServeHandler | ServeOptions,
+    options: ServeOptions = {},
+  ) {
+    const isStack = stackOrHandlerOrOptions instanceof net.Stack;
+    const isHandler = typeof stackOrHandlerOrOptions === "function";
+    if (
+      !isStack &&
+      !isHandler &&
+      stackOrHandlerOrOptions !== undefined &&
+      (typeof stackOrHandlerOrOptions !== "object" ||
+        stackOrHandlerOrOptions === null ||
+        Array.isArray(stackOrHandlerOrOptions))
+    ) {
+      throw new TypeError("Server argument must be a Stack, handler, or options object");
+    }
+    if (!isStack && !isHandler && stackOrHandlerOrOptions !== undefined) {
+      options = { ...stackOrHandlerOrOptions, ...options };
+    }
+    checkUnsupported(options);
+    const current = isStack
+      ? (stackOrHandlerOrOptions as Stack)
+      : isHandler
+        ? compileServeOptions({ ...options, fetch: stackOrHandlerOrOptions as ServeHandler })
+        : compileServeOptions(options);
+    super(current, {
+      port: options.port,
+      host: options.host ?? options.hostname,
     });
-    this.#outer = outer;
     this.#current = current;
-    this.#options = options;
-    outer.all("/*", (c) =>
-      this.#current.request(c.req.raw, undefined, c.env, c.executionCtx),
-    );
+    this.#direct = isStack;
+    this.#options = isHandler
+      ? { ...options, fetch: stackOrHandlerOrOptions as ServeHandler }
+      : options;
+    this.#ready = Promise.resolve(0);
+    this.#newReady();
   }
 
-  /** The stack currently being served (swapped by `reload`). */
+  #newReady(): void {
+    this.#readySettled = false;
+    this.#ready = new Promise<number>((resolve, reject) => {
+      this.#readyResolve = resolve;
+      this.#readyReject = reject;
+    });
+    // Awaiters still see rejection; this prevents unhandled
+    // rejection when nobody grabbed `ready` (serve() failure).
+    this.#ready.catch(() => undefined);
+  }
+
+  /** Current stack snapshot builder; identity changes on reload. */
   get stack(): Stack {
     return this.#current;
   }
 
+  override get version(): bigint {
+    return Object.getOwnPropertyDescriptor(NativeServer.prototype, "version")?.get?.call(this) as bigint;
+  }
+
+  #record(kind: ImperativeKind, apply: (stack: Stack) => void): this {
+    this.#imperative.push({ kind, apply });
+    apply(this.#current);
+    return this;
+  }
+
+  get(...args: Parameters<Stack["get"]>): this {
+    return this.#record("route", (stack) => stack.get(...args));
+  }
+  post(...args: Parameters<Stack["post"]>): this {
+    return this.#record("route", (stack) => stack.post(...args));
+  }
+  put(...args: Parameters<Stack["put"]>): this {
+    return this.#record("route", (stack) => stack.put(...args));
+  }
+  delete(...args: Parameters<Stack["delete"]>): this {
+    return this.#record("route", (stack) => stack.delete(...args));
+  }
+  patch(...args: Parameters<Stack["patch"]>): this {
+    return this.#record("route", (stack) => stack.patch(...args));
+  }
+  head(...args: Parameters<Stack["head"]>): this {
+    return this.#record("route", (stack) => stack.head(...args));
+  }
+  options(...args: Parameters<Stack["options"]>): this {
+    return this.#record("route", (stack) => stack.options(...args));
+  }
+  query(...args: Parameters<Stack["query"]>): this {
+    return this.#record("route", (stack) => stack.query(...args));
+  }
+  all(...args: Parameters<Stack["all"]>): this {
+    return this.#record("route", (stack) => stack.all(...args));
+  }
+  on(...args: Parameters<Stack["on"]>): this {
+    return this.#record("route", (stack) => stack.on(...args));
+  }
+  use(...args: Parameters<Stack["use"]>): this {
+    return this.#record("middleware", (stack) => stack.use(...args));
+  }
+  route(path: string, sub: Stack): this {
+    return this.#record("route", (stack) => stack.route(path, sub));
+  }
+
+  /** Prefixed Stack view, not a Server: no listener is manufactured.
+   * Registrations on the view are imperative entries of this server
+   * and survive reload on Keep. */
+  basePath(path: string): Stack {
+    const view = this.#current.basePath(path);
+    const kinds: Record<string, ImperativeKind> = {
+      get: "route", post: "route", put: "route", delete: "route",
+      patch: "route", head: "route", options: "route", query: "route",
+      all: "route", on: "route", route: "route",
+      use: "middleware", notFound: "notFound", onError: "error",
+    };
+    for (const [method, kind] of Object.entries(kinds)) {
+      const original = (view as unknown as Record<string, Function>)[method]!.bind(view);
+      (view as unknown as Record<string, Function>)[method] = (...args: unknown[]) => {
+        this.#imperative.push({
+          kind,
+          apply: (stack) =>
+            (stack.basePath(path) as unknown as Record<string, Function>)[method]!(...args),
+        });
+        return original(...args);
+      };
+    }
+    return view;
+  }
+
+  notFound(...args: Parameters<Stack["notFound"]>): this {
+    return this.#record("notFound", (stack) => stack.notFound(...args));
+  }
+  onError(...args: Parameters<Stack["onError"]>): this {
+    return this.#record("error", (stack) => stack.onError(...args));
+  }
+
+  /** In-process dispatch, no socket. Serverless entry shape. */
+  fetch(request: Request, env?: unknown, ctx?: unknown): Promise<Response> {
+    return this.#current.fetch(request, env, ctx) as Promise<Response>;
+  }
+
+  /** In-process dispatch by path or request, no socket. */
+  request(...args: Parameters<Stack["request"]>): Promise<Response> {
+    return this.#current.request(...args) as Promise<Response>;
+  }
+
   get url(): string {
-    return `http://${this.host}:${this.port}/`;
+    const host =
+      this.host.includes(":") && !this.host.startsWith("[") ? `[${this.host}]` : this.host;
+    return `http://${host}:${this.port}/`;
   }
 
   address(): { port: number; host: string } {
     return { port: this.port, host: this.host };
   }
 
-  /** Resolves with the bound port once listening. */
+  /** Fresh promise per bind attempt; resolves the bound port. */
   get ready(): Promise<number> {
-    return this.#ready ?? Promise.resolve(this.port);
-  }
-
-  override start(): Promise<number> {
-    if (this.#ready === undefined) {
-      this.#ready = super.start();
-      // Awaiters still see the rejection via `ready`; this only
-      // prevents an unhandled rejection before anyone awaits it.
-      this.#ready.catch(() => undefined);
-    }
     return this.#ready;
   }
 
+  #begin(): Promise<number> {
+    if (this.#starting !== undefined) return this.#starting;
+    if (this.#readySettled) this.#newReady();
+    this.#state = "binding";
+    const starting = super.start() as unknown as Promise<number>;
+    this.#starting = starting;
+    starting.then(
+      (port) => {
+        if (this.#starting === starting) this.#starting = undefined;
+        if (this.#state === "binding") this.#state = "listening";
+        this.#readySettled = true;
+        this.#readyResolve(port);
+      },
+      (error) => {
+        if (this.#starting === starting) this.#starting = undefined;
+        if (this.#state === "binding") this.#state = "idle";
+        this.#readySettled = true;
+        this.#readyReject(error);
+      },
+    );
+    return starting;
+  }
+
   /**
-   * Bind and listen. Resolves with the bound port; an optional
-   * callback is invoked once listening.
+   * Start serving, manually and blocking: binds, then resolves
+   * only when stopped, or rejects if binding fails. A second
+   * concurrent start rejects; start after listen adopts the
+   * listener and blocks; start during stopping waits, then binds
+   * a fresh listener generation.
+   */
+  override async start(): Promise<void> {
+    if (this.#stopped !== undefined) {
+      throw new Error("server already started");
+    }
+    if (this.#state === "stopping" && this.#stopping) {
+      await this.#stopping;
+      return this.start();
+    }
+    let resolve!: () => void;
+    const promise = new Promise<void>((res) => {
+      resolve = res;
+    });
+    this.#stopped = { promise, resolve };
+    try {
+      if (this.#state === "idle" || this.#state === "binding") await this.#begin();
+    } catch (error) {
+      this.#stopped = undefined;
+      throw error;
+    }
+    await promise;
+  }
+
+  /** Stop listening; drains in-flight, resolves blocking start.
+   * Idempotent; stop before start is a no-op; stop during binding
+   * waits for the bind to settle, then stops. */
+  override stop(): Promise<void> {
+    if (this.#stopping) return this.#stopping;
+    if (this.#state === "idle" && this.#stopped === undefined) {
+      return Promise.resolve();
+    }
+    this.#state = "stopping";
+    const stopping = (async () => {
+      if (this.#starting) {
+        try {
+          await this.#starting;
+        } catch {
+          // Bind failed; nothing to stop.
+        }
+      }
+      await super.stop();
+      this.#state = "idle";
+      const stopped = this.#stopped;
+      this.#stopped = undefined;
+      this.#stopping = undefined;
+      stopped?.resolve();
+    })();
+    this.#stopping = stopping;
+    return stopping;
+  }
+
+  /**
+   * Bind without blocking; resolves the bound port. During binding
+   * it adopts the in-flight bind; while listening it rejects.
    */
   async listen(
     port?: number | { port?: number; host?: string; hostname?: string },
     host?: string | (() => void),
     callback?: () => void,
   ): Promise<number> {
-    if (this.listening) throw new Error("server already listening");
+    if (this.#state === "stopping" && this.#stopping) {
+      await this.#stopping;
+      return this.listen(port, host, callback);
+    }
     const options =
       typeof port === "object" && port !== null ? port : { port, host: undefined };
     const listenHost =
       options.host ?? options.hostname ?? (typeof host === "string" ? host : undefined);
     const done = typeof host === "function" ? host : callback;
-    if (
-      (options.port !== undefined && options.port !== this.port) ||
-      (listenHost !== undefined && listenHost !== this.host)
-    ) {
-      // Listener address lives in the outer stack's shared inner
-      // state; constructing a native Server over it before start
-      // reconfigures the address this server will bind.
-      new net.Server(this.#outer, {
-        port: options.port ?? this.port,
-        host: listenHost ?? this.host,
-      });
+    if (this.#state === "listening") throw new Error("server already listening");
+    if (this.#state === "binding") {
+      const bound = await this.#begin();
+      done?.();
+      return bound;
     }
-    const bound = await this.start();
+    if (options.port !== undefined || listenHost !== undefined) {
+      (this as unknown as { configure(p?: number, h?: string): void }).configure(
+        options.port,
+        listenHost,
+      );
+    }
+    const bound = await this.#begin();
     done?.();
     return bound;
   }
 
-  /** Alias for `stop()`. */
+  /** Exact alias for `stop()`. */
   close(callback?: () => void): Promise<void> {
     const stopped = this.stop();
     if (callback) void stopped.then(callback);
@@ -242,54 +476,89 @@ export class OverlayServer extends net.Server {
   }
 
   /**
-   * Replace routes/fetch/middleware/error without rebinding the
-   * listener. Port and host cannot change here.
+   * Generation transaction: merge patch against the retained
+   * snapshot, compile, publish through the native slot. Keep
+   * preserves declarative and imperative entries; Set/Clear
+   * replaces/clears the whole field, imperative entries included.
+   * Bad patch leaves the old generation serving. Resolves after
+   * publish, not drain. Direct-stack servers throw: no overlay
+   * base to merge against. Reload during bind/stop transition
+   * throws instead of racing the binding.
    */
-  reload(options: ServeOptions): this {
-    checkUnsupported(options);
-    if (
-      (options.port !== undefined && options.port !== this.port) ||
-      ((options.host ?? options.hostname) !== undefined &&
-        (options.host ?? options.hostname) !== this.host)
-    ) {
-      throw new TypeError("reload cannot change port or host; stop and serve again");
+  reload(patch: ServeReloadOptions): this {
+    if (this.#direct) {
+      throw new Error(
+        "reload needs an overlay config base; direct-stack server has none",
+      );
     }
-    this.#options = { ...this.#options, ...options };
-    this.#current = compileServeOptions(this.#options);
+    if (this.#state === "binding" || this.#state === "stopping") {
+      throw new Error("reload during bind/stop transition");
+    }
+    checkUnsupported(patch as ServeOptions);
+    const host = patch.host ?? patch.hostname;
+    const bound = this.#state === "listening";
+    if (bound) {
+      if (
+        (patch.port !== undefined &&
+          patch.port !== null &&
+          patch.port !== 0 &&
+          patch.port !== this.port) ||
+        (host !== undefined && host !== null && host !== this.host)
+      ) {
+        throw new TypeError("reload cannot change bound port or host");
+      }
+    }
+    if (patch.port === null || patch.host === null || patch.hostname === null) {
+      throw new TypeError("reload cannot clear port or host");
+    }
+    const merged: ServeOptions = { ...this.#options };
+    for (const [key, value] of Object.entries(patch)) {
+      if (value === undefined) continue;
+      if (value === null) {
+        delete (merged as Record<string, unknown>)[key];
+      } else {
+        (merged as Record<string, unknown>)[key] = value;
+      }
+    }
+    // Imperative entries of a Set/Clear field are replaced with it.
+    const drop = new Set<ImperativeKind>();
+    if (patch.routes !== undefined) drop.add("route");
+    if (patch.middleware !== undefined) drop.add("middleware");
+    if (patch.fetch !== undefined) drop.add("notFound");
+    if (patch.error !== undefined) drop.add("error");
+    const imperative = this.#imperative.filter((entry) => !drop.has(entry.kind));
+    // Compile + replay before publish: failure leaves old serving.
+    const compiled = compileServeOptions(merged);
+    for (const entry of imperative) entry.apply(compiled);
+    (this as unknown as { replaceStack(stack: Stack): number }).replaceStack(compiled);
+    if (!bound && (patch.port !== undefined || host !== undefined)) {
+      (this as unknown as { configure(p?: number, h?: string): void }).configure(
+        patch.port ?? undefined,
+        host ?? undefined,
+      );
+    }
+    this.#options = merged;
+    this.#imperative = imperative;
+    this.#current = compiled;
     return this;
-  }
-
-  /** In-process dispatch into the current stack, no socket. */
-  fetch(request: Request): Promise<Response> {
-    return this.#current.request(request) as Promise<Response>;
   }
 }
 
 /**
- * Serve declarative options: compile routes into a stack, host it
- * on a server, and start listening immediately. Binding is async
- * underneath, so `await server.ready` for the bound port when
- * `port: 0` (or before the first request).
+ * Serve declarative options: compile and start listening
+ * immediately — `start()` called for you, without blocking.
+ * `ready` is the authoritative bind-failure channel; no unhandled
+ * rejection. Serverless entrypoints use `new Server(...)`.
  */
-export function serve(options: ServeOptions = {}): OverlayServer {
+export function serve(options: ServeOptions = {}): Server {
   checkUnsupported(options);
-  const server = new OverlayServer(compileServeOptions(options), options);
-  void server.start();
+  const server = new Server(options);
+  void server.start().catch(() => undefined);
   return server;
 }
 
-/**
- * Create a server hosting a stack or a single handler, not yet
- * listening. Call `await server.listen(port, host)`.
- */
-export function createServer(
-  stackOrHandler: Stack | ServeHandler,
-  options: ServeOptions = {},
-): OverlayServer {
-  checkUnsupported(options);
-  const stack =
-    stackOrHandler instanceof net.Stack
-      ? stackOrHandler
-      : compileServeOptions({ ...options, fetch: stackOrHandler });
-  return new OverlayServer(stack, options);
-}
+// `stack.serve(options)` returns the overlay Server (direct-stack
+// origin: reload throws, registration publishes generations).
+net.Stack.prototype.serve = function serve(this: Stack, options?: ServeOptions) {
+  return new Server(this, options);
+} as unknown as typeof net.Stack.prototype.serve;

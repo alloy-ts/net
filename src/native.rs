@@ -21,14 +21,18 @@ use axum::response::Response as AxumResponse;
 use axum::routing::any;
 use futures_util::StreamExt;
 
+use crate::active_slot::{CoreServer, LifecycleState, ReloadError, guard_response};
 use crate::body::{Body, BoxByteStream, StreamError};
-use crate::net::{Request, Stack};
+use crate::context::Context;
+use crate::middleware::Middleware;
+use crate::net::{Handler, Next, Request, Stack};
+use crate::overlay::{ServeOptions, ServePatch};
 
 /// The largest request body the adapter accepts.
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 struct App<E> {
-    stack: Stack<E>,
+    core: Arc<CoreServer<E, ServeOptions<E>>>,
     env: Arc<E>,
 }
 
@@ -37,43 +41,223 @@ pub fn router<E: Send + Sync + 'static>(stack: Stack<E>, env: E) -> Router {
     Router::new()
         .fallback(any(dispatch::<E>))
         .with_state(Arc::new(App {
-            stack,
+            core: Arc::new(CoreServer::new(stack.snapshot(), None, "127.0.0.1", 0)),
             env: Arc::new(env),
         }))
 }
 
 /// The server: listener hosting a stack. Stack routes, server listens.
+/// Listener state lives here, never on the stack: two servers from
+/// one stack bind and reload independently. The supplied stack is
+/// snapshotted, never mutated.
 pub struct Server<E> {
-    stack: Stack<E>,
-    env: E,
-    host: String,
-    port: u16,
+    core: Arc<CoreServer<E, ServeOptions<E>>>,
+    env: Arc<E>,
 }
 
 impl<E: Send + Sync + 'static> Server<E> {
     pub fn new(stack: Stack<E>, env: E, host: impl Into<String>, port: u16) -> Self {
         Self {
-            stack,
-            env,
-            host: host.into(),
-            port,
+            core: Arc::new(CoreServer::new(stack.snapshot(), None, host, port)),
+            env: Arc::new(env),
         }
     }
 
+    pub fn from_options(options: ServeOptions<E>, env: E) -> Self {
+        let (host, port) = {
+            let (host, port) = options.host_port();
+            (host.to_owned(), port)
+        };
+        let stack = options.compile_ref();
+        Self {
+            core: Arc::new(CoreServer::new(
+                stack,
+                Some(Arc::new(options)),
+                host,
+                port,
+            )),
+            env: Arc::new(env),
+        }
+    }
+
+    pub fn version(&self) -> u64 {
+        self.core.slot.version()
+    }
+
+    /// Current immutable stack snapshot; identity changes on reload.
+    pub fn stack(&self) -> Stack<E> {
+        self.core.slot.current_stack()
+    }
+
+    pub fn port(&self) -> u16 {
+        self.core.listener_snapshot().port()
+    }
+
+    pub fn host(&self) -> String {
+        self.core.listener_snapshot().host
+    }
+
+    /// Imperative registration as a generation transaction: recorded
+    /// in the config snapshot (overlay) or layered over a snapshot
+    /// copy (direct stack, supplied stack unmutated).
+    pub fn register_route(
+        &self,
+        method: &str,
+        path: impl Into<String>,
+        handler: impl Handler<E> + 'static,
+    ) -> Result<u64, ReloadError> {
+        let path = path.into();
+        let handler: Arc<dyn Handler<E>> = Arc::new(handler);
+        let method = method.to_ascii_uppercase();
+        self.core.slot.transact(|generation| {
+            match &generation.config {
+                Some(config) => {
+                    let mut next = config.as_ref().clone();
+                    next.imperative_route(method.clone(), path.clone(), handler.clone());
+                    Ok((next.compile_ref(), Some(Arc::new(next))))
+                }
+                None => {
+                    let builder = generation.stack.snapshot();
+                    builder
+                        .try_add(&method, &path, handler.clone())
+                        .map_err(|error| ReloadError::Invalid(error.to_string()))?;
+                    Ok((builder.snapshot(), None))
+                }
+            }
+        })
+    }
+
+    pub fn get(
+        &self,
+        path: impl Into<String>,
+        handler: impl Handler<E> + 'static,
+    ) -> Result<u64, ReloadError> {
+        self.register_route("GET", path, handler)
+    }
+
+    pub fn post(
+        &self,
+        path: impl Into<String>,
+        handler: impl Handler<E> + 'static,
+    ) -> Result<u64, ReloadError> {
+        self.register_route("POST", path, handler)
+    }
+
+    pub fn use_middleware(&self, middleware: Middleware<E>) -> Result<u64, ReloadError> {
+        self.core.slot.transact(|generation| match &generation.config {
+            Some(config) => {
+                let mut next = config.as_ref().clone();
+                next.register_middleware(middleware.clone());
+                Ok((next.compile_ref(), Some(Arc::new(next))))
+            }
+            None => {
+                let builder = generation.stack.snapshot();
+                builder.layer("/*", middleware.clone());
+                Ok((builder.snapshot(), None))
+            }
+        })
+    }
+
+    /// Reload transaction: validate address, merge against latest
+    /// committed snapshot, compile, publish. Failure leaves the old
+    /// generation serving; success returns the new version without
+    /// waiting for drain. Direct-stack servers throw NoOverlayBase.
+    pub fn reload(&self, patch: ServePatch<E>) -> Result<u64, ReloadError> {
+        let host = patch.host.clone();
+        let port = patch.port.clone();
+        self.core.reload(&host, &port, |generation| {
+            let config = generation
+                .config
+                .as_ref()
+                .ok_or(ReloadError::NoOverlayBase)?;
+            let next = config.merged(patch.clone());
+            Ok((next.compile_ref(), Some(Arc::new(next))))
+        })
+    }
+
+    /// In-process dispatch against the current generation.
+    pub async fn fetch(&self, req: Request) -> crate::net::Response {
+        self.core.slot.dispatch(req, self.env.clone()).await
+    }
+
     /// Bind and serve until the process is stopped.
-    pub async fn start(self) -> std::io::Result<()> {
+    pub async fn start(&self) -> std::io::Result<()> {
         self.start_with_shutdown(std::future::pending()).await
     }
 
     /// Bind and serve until `shutdown` resolves, then drain.
     pub async fn start_with_shutdown(
-        self,
+        &self,
         shutdown: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> std::io::Result<()> {
-        let listener = tokio::net::TcpListener::bind((self.host.as_str(), self.port)).await?;
-        axum::serve(listener, router(self.stack, self.env))
+        let snapshot = self.core.listener_snapshot();
+        {
+            let mut guard = self
+                .core
+                .lifecycle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.state != LifecycleState::Idle {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "server already started",
+                ));
+            }
+            guard.state = LifecycleState::Binding;
+        }
+        let listener =
+            match tokio::net::TcpListener::bind((snapshot.host.as_str(), snapshot.configured_port))
+                .await
+            {
+                Ok(listener) => listener,
+                Err(error) => {
+                    let mut guard = self
+                        .core
+                        .lifecycle
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.state = LifecycleState::Idle;
+                    guard.bound_port = None;
+                    return Err(error);
+                }
+            };
+        {
+            let mut guard = self
+                .core
+                .lifecycle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.bound_port = listener.local_addr().ok().map(|addr| addr.port());
+            guard.state = LifecycleState::Listening;
+        }
+        let core = self.core.clone();
+        let shutdown = async move {
+            shutdown.await;
+            let mut guard = core
+                .lifecycle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.state == LifecycleState::Listening {
+                guard.state = LifecycleState::Stopping;
+            }
+        };
+        let app = Router::new()
+            .fallback(any(dispatch::<E>))
+            .with_state(Arc::new(App {
+                core: self.core.clone(),
+                env: self.env.clone(),
+            }));
+        let result = axum::serve(listener, app)
             .with_graceful_shutdown(shutdown)
-            .await
+            .await;
+        let mut guard = self
+            .core
+            .lifecycle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.state = LifecycleState::Idle;
+        guard.bound_port = None;
+        result
     }
 }
 
@@ -139,15 +323,16 @@ async fn dispatch<E: Send + Sync + 'static>(
     net_request.body = Body::stream(crate::body::limited(chunks, MAX_BODY_BYTES));
 
     let head = net_request.method.eq_ignore_ascii_case("HEAD");
-    // Handler timeout is opt-in on the core server; the timer lives
-    // here in the adapter, never in the platform-free core.
-    let deadline = app
-        .stack
+    // One generation lease for the whole request, held through the
+    // response body by guard_response below.
+    let lease = app.core.slot.load();
+    let stack = lease.generation().stack.clone();
+    let deadline = stack
         .timeout_duration()
         .map(|timeout| tokio::time::Instant::now() + timeout);
     let response = match deadline {
         Some(deadline) => {
-            app.stack
+            stack
                 .dispatch_with_timer(
                     net_request,
                     app.env.clone(),
@@ -155,8 +340,9 @@ async fn dispatch<E: Send + Sync + 'static>(
                 )
                 .await
         }
-        None => app.stack.dispatch(net_request, app.env.clone()).await,
+        None => stack.dispatch(net_request, app.env.clone()).await,
     };
+    let response = guard_response(response, lease);
     let status = StatusCode::from_u16(response.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut builder = AxumResponse::builder().status(status);
     let mut declared_length = None;
@@ -249,4 +435,69 @@ fn error(status: StatusCode) -> AxumResponse {
         .status(status)
         .body(AxumBody::empty())
         .expect("valid error response")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::active_slot::PatchField;
+    use crate::overlay::Route;
+
+    fn text(body: &'static str) -> impl Handler<()> {
+        move |c: Context<()>, _n: Next<()>| async move { Ok(c.text(body, 200)) }
+    }
+
+    #[tokio::test]
+    async fn same_stack_two_servers_and_reload_preserves_imperative() {
+        let stack = Stack::<()>::new();
+        stack.get("/ping", text("pong"));
+        let a = Server::new(stack.clone(), (), "127.0.0.1", 0);
+        let b = Server::new(stack.clone(), (), "127.0.0.1", 0);
+        a.get("/only-a", text("a")).unwrap();
+        assert_eq!(a.fetch(Request::new("GET", "/only-a")).await.text(), "a");
+        assert_eq!(b.fetch(Request::new("GET", "/only-a")).await.status, 404);
+        // Supplied stack unmutated; direct reload has no overlay base.
+        assert_eq!(
+            stack.dispatch(Request::new("GET", "/only-a"), Arc::new(())).await.status,
+            404
+        );
+        assert!(matches!(
+            a.reload(ServePatch::default()),
+            Err(ReloadError::NoOverlayBase)
+        ));
+
+        let server = Server::from_options(
+            ServeOptions::<()>::new()
+                .port(0)
+                .route("/ping", text("pong")),
+            (),
+        );
+        server.get("/imperative", text("kept")).unwrap();
+        let version = server
+            .reload(ServePatch {
+                timeout: PatchField::Set(std::time::Duration::from_secs(5)),
+                ..ServePatch::default()
+            })
+            .unwrap();
+        assert!(version > 1);
+        assert_eq!(
+            server.fetch(Request::new("GET", "/imperative")).await.text(),
+            "kept"
+        );
+        // Set routes replaces whole field, imperative routes included.
+        server
+            .reload(ServePatch {
+                routes: PatchField::Set(vec![(
+                    "/ping".to_owned(),
+                    Route::Handler(Arc::new(text("pong-2"))),
+                )]),
+                ..ServePatch::default()
+            })
+            .unwrap();
+        assert_eq!(server.fetch(Request::new("GET", "/ping")).await.text(), "pong-2");
+        assert_eq!(
+            server.fetch(Request::new("GET", "/imperative")).await.status,
+            404
+        );
+    }
 }

@@ -70,7 +70,7 @@ describe("handler timeout", () => {
     const server = stack.serve({ port: 0 });
     stack.get("/hang", hang);
     stack.get("/fast", (c) => c.text("ok"));
-    const port = await server.start();
+    const port = await server.listen();
     try {
       const timedOut = await fetch(`http://127.0.0.1:${port}/hang`);
       expect(timedOut.status).toBe(504);

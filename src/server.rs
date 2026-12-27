@@ -34,6 +34,7 @@ use serde_json::Value;
 use tokio::sync::{Mutex, oneshot};
 
 use super::router;
+use crate::active_slot::{ActiveSlot, guard_response};
 use crate::body::{BoxByteStream, StreamError};
 use crate::js_ref::JsRef;
 use crate::net::{self, Context as NetContext, HandlerFuture, LockRecover, Next as NetNext};
@@ -85,6 +86,8 @@ struct JsState {
     res_headers: Vec<(String, String)>,
     res_body: net::Body,
     execution: Option<JsRef>,
+    /// Framework-owned AbortController for c.signal.
+    signal_controller: Option<JsRef>,
     /// The raw request for a streamed body, shared by every handler in
     /// the dispatch: a stream can only be read once, so the second
     /// handler must see the same request, not a fresh empty one.
@@ -137,6 +140,7 @@ struct Invocation {
     ctx: NetContext<JsEnv>,
     next: Option<NetNext<JsEnv>>,
     called_next: Arc<AtomicBool>,
+    next_settled: Arc<AtomicBool>,
     kind: InvocationKind,
 }
 
@@ -191,6 +195,7 @@ impl JsHandler {
             InvocationKind::Error(message) => InvocationKind::Error(message.clone()),
         };
         let called_next = Arc::new(AtomicBool::new(false));
+        let next_settled = Arc::new(AtomicBool::new(false));
         let id = self.pending.next_id.fetch_add(1, Ordering::Relaxed);
         self.pending.invocations.lock_recover().insert(
             id,
@@ -198,6 +203,7 @@ impl JsHandler {
                 ctx: ctx.clone(),
                 next,
                 called_next: called_next.clone(),
+                next_settled: next_settled.clone(),
                 kind,
             },
         );
@@ -221,6 +227,14 @@ impl JsHandler {
             },
             None => call.await,
         };
+        if called_next.load(Ordering::SeqCst) && !next_settled.load(Ordering::SeqCst) {
+            // Detached next(): downstream still running while the
+            // handler returned. Prohibited — generation lifetime and
+            // body ownership would be undefined.
+            return Err(net::Error::new(
+                "next() must be awaited; detached next() is not supported",
+            ));
+        }
         let state = ctx.env.state.clone();
         match outcome {
             Ok((kind, status, headers, body, stream_id)) => {
@@ -323,16 +337,17 @@ struct Inner {
     configured_port: AtomicU16,
     bound_port: AtomicU16,
     listening: AtomicBool,
+    /// Builder stack registration mutates; dispatch reads slot.
     net: net::Stack<JsEnv>,
+    slot: Arc<ActiveSlot<JsEnv, ()>>,
     not_found_js: StdMutex<Option<Arc<JsHandler>>>,
     pending: Arc<PendingRegistry>,
     get_path: StdMutex<Option<UserFn>>,
     legacy_remote: StdMutex<Option<Arc<RemoteFn>>>,
     running: Mutex<Option<Running>>,
     timer: StdMutex<Option<JsRef>>,
-    /// Handler timeout budget from `timeoutMs` (alias `timeout`), in
-    /// milliseconds. `None` (default) disables it.
-    timeout: Option<Duration>,
+    /// Handler timeout budget from `timeoutMs` (alias `timeout`).
+    timeout: StdMutex<Option<Duration>>,
 }
 
 struct LegacyTable {
@@ -663,8 +678,9 @@ impl Stack {
         let inner = Arc::new(Inner {
             host: StdMutex::new(host),
             configured_port: AtomicU16::new(port),
-            bound_port: AtomicU16::new(port),
+            bound_port: AtomicU16::new(0),
             listening: AtomicBool::new(false),
+            slot: Arc::new(ActiveSlot::new(net_server.snapshot(), None)),
             net: net_server.clone(),
             not_found_js: StdMutex::new(None),
             pending: Arc::new(PendingRegistry::default()),
@@ -672,7 +688,7 @@ impl Stack {
             legacy_remote: StdMutex::new(None),
             running: Mutex::new(None),
             timer: StdMutex::new(None),
-            timeout,
+            timeout: StdMutex::new(timeout),
         });
         *inner.legacy_remote.lock_recover() =
             legacy_remote(&env, &inner, legacy_routes, legacy_fetch)?;
@@ -833,9 +849,10 @@ impl Stack {
                     &route_method.to_ascii_uppercase(),
                     route_path,
                     &handler,
+                    false,
                 )?;
                 if let Some(extra) = &extra {
-                    self.add_route(&env, &route_method.to_ascii_uppercase(), route_path, extra)?;
+                    self.add_route(&env, &route_method.to_ascii_uppercase(), route_path, extra, false)?;
                 }
             }
         }
@@ -857,14 +874,14 @@ impl Stack {
             Either::A(path) => {
                 *self.view.path.lock_recover() = path.clone();
                 if let Some(handler) = second {
-                    self.add_route(&env, "ALL", &path, &handler)?;
+                    self.add_route(&env, "ALL", &path, &handler, true)?;
                 }
             }
             Either::B(handler) => {
                 *self.view.path.lock_recover() = "*".to_owned();
-                self.add_route(&env, "ALL", "*", &handler)?;
+                self.add_route(&env, "ALL", "*", &handler, true)?;
                 if let Some(extra) = second {
-                    self.add_route(&env, "ALL", "*", &extra)?;
+                    self.add_route(&env, "ALL", "*", &extra, true)?;
                 }
             }
         }
@@ -877,6 +894,7 @@ impl Stack {
             .net
             .try_route(&path, &app.view.net)
             .map_err(|error| Error::from_reason(error.to_string()))?;
+        publish_generation(&self.view.inner);
         Ok(self.clone_view())
     }
 
@@ -902,6 +920,7 @@ impl Stack {
             .inner
             .net
             .set_not_found(Arc::new(JsNotFoundHandler(handler)));
+        publish_generation(&self.view.inner);
         Ok(self.clone_view())
     }
 
@@ -915,6 +934,7 @@ impl Stack {
             .inner
             .net
             .set_on_error(Arc::new(JsErrorHandler(handler)));
+        publish_generation(&self.view.inner);
         Ok(self.clone_view())
     }
 
@@ -929,7 +949,7 @@ impl Stack {
             })?;
         let handler = make_handler(&env, function_to_unknown(&env, mounted)?, &self.view.inner)?;
         let pattern = merge_path(&path, "*");
-        self.add_handler("ALL", &pattern, handler)?;
+        self.add_handler("ALL", &pattern, handler, false)?;
         Ok(self.clone_view())
     }
 
@@ -977,65 +997,34 @@ impl Stack {
         bindings: Option<Unknown>,
         execution: Option<Unknown>,
     ) -> Result<Unknown<'static>> {
-        let prepared = read_request(&env, &request)?;
+        let mut prepared = read_request(&env, &request)?;
         let env_value = match bindings {
             Some(value) => js_to_json(&env, &value).unwrap_or(Value::Null),
             None => Value::Null,
         };
-        let mut execution = execution
+        let execution = execution
             .map(|value| create_js_ref(&env, &value))
             .transpose()?;
-        if prepared.method.eq_ignore_ascii_case("GET")
-            || prepared.method.eq_ignore_ascii_case("HEAD")
-            || prepared.body.is_empty()
+        if !prepared.method.eq_ignore_ascii_case("GET")
+            && !prepared.method.eq_ignore_ascii_case("HEAD")
         {
+            // Adopt the request body stream as-is: never buffered as
+            // a whole before dispatch. The 16 MiB cap fails the
+            // stream past the limit while the handler reads.
             let request_object: Object =
                 unsafe { Object::from_napi_value(env.raw(), request.raw())? };
-            if !prepared.method.eq_ignore_ascii_case("GET")
-                && !prepared.method.eq_ignore_ascii_case("HEAD")
-                && let Ok(array_buffer) =
-                    request_object.get_named_property::<Function<(), Unknown>>("arrayBuffer")
-                && let Ok(bytes_promise) = array_buffer.apply(request_object, ())
-                && let Ok(bytes_object) =
-                    unsafe { Object::from_napi_value(env.raw(), bytes_promise.raw()) }
+            if let Ok(body) = request_object.get_named_property::<Unknown>("body")
+                && !is_nullish(&body)
+                && is_readable_stream(&env, &body)?
             {
-                let server = self.clone_view();
-                let env_value = env_value.clone();
-                let execution = StdMutex::new(execution.take());
-                let then: Function<(), Unknown<'static>> =
-                    env.create_function_from_closure("body", move |ctx| {
-                        let mut prepared = prepared.clone();
-                        if let Ok(value) = ctx.first_arg::<Unknown>()
-                            && let Ok(bytes) = copy_bytes(ctx.env, value)
-                        {
-                            if bytes.len() as u64 > MAX_BODY_BYTES {
-                                if let Some(reference) = execution.lock_recover().take() {
-                                    let _ = reference.unref(ctx.env);
-                                }
-                                return web_response(
-                                    ctx.env,
-                                    413,
-                                    vec![(
-                                        "content-type".to_owned(),
-                                        "text/plain; charset=UTF-8".to_owned(),
-                                    )],
-                                    b"Payload Too Large".to_vec(),
-                                );
-                            }
-                            prepared.body = net::Body::from(bytes);
-                        }
-                        let execution = execution.lock_recover().take();
-                        dispatch_prepared(
-                            ctx.env,
-                            &server,
-                            prepared,
-                            Some(env_value.clone()),
-                            execution,
-                        )
-                    })?;
-                let then_fn: Function<Function<(), Unknown<'static>>, Unknown> =
-                    bytes_object.get_named_property("then")?;
-                return Ok(own(then_fn.apply(bytes_object, then)?));
+                let adopted = adopt_js_stream(&env, &body)?;
+                prepared.body = match adopted {
+                    net::Body::Stream(stream) => net::Body::stream(crate::body::limited(
+                        stream.take().unwrap_or_else(crate::body::empty_stream),
+                        MAX_BODY_BYTES as usize,
+                    )),
+                    other => other,
+                };
             }
         }
         dispatch_prepared(&env, self, prepared, Some(env_value), execution)
@@ -1111,7 +1100,10 @@ impl Server {
         self.view.inner.listening.load(Ordering::SeqCst)
     }
 
-    #[napi]
+    // Declared Promise<void>: the exported Server's start() blocks
+    // until stopped. The native promise resolves with the bound
+    // port, which the overlay glue uses for `ready`/`listen()`.
+    #[napi(ts_return_type = "Promise<void>")]
     pub fn start<'env>(&self, env: &'env Env) -> Result<PromiseRaw<'env, u16>> {
         if self
             .view
@@ -1137,7 +1129,45 @@ impl Server {
         )
     }
 
+    /// Publish another stack's snapshot as the new generation
+    /// (reload). Listener never rebinds; in-flight requests keep
+    /// their generation lease.
     #[napi]
+    pub fn replace_stack(&self, stack: ClassInstance<Stack>) -> u64 {
+        *self.view.inner.not_found_js.lock_recover() =
+            stack.view.inner.not_found_js.lock_recover().clone();
+        *self.view.inner.timeout.lock_recover() =
+            *stack.view.inner.timeout.lock_recover();
+        let builder = stack.view.inner.net.clone();
+        self.view
+            .inner
+            .slot
+            .transact(|_generation| {
+                Ok::<_, crate::active_slot::ReloadError>((builder.snapshot(), None))
+            })
+            .unwrap_or(0)
+    }
+
+    #[napi(getter)]
+    pub fn version(&self) -> u64 {
+        self.view.inner.slot.version()
+    }
+
+    /// Configure listener address before bind (listen/reload pre-bind).
+    #[napi]
+    pub fn configure(&self, port: Option<u16>, host: Option<String>) {
+        if self.view.inner.listening.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Some(port) = port {
+            self.view.inner.configured_port.store(port, Ordering::SeqCst);
+        }
+        if let Some(host) = host {
+            *self.view.inner.host.lock_recover() = host;
+        }
+    }
+
+    #[napi(ts_return_type = "Promise<void>")]
     pub fn stop<'env>(&self, env: &'env Env) -> Result<PromiseRaw<'env, ()>> {
         clear_timer(env, &self.view.inner);
         let inner = self.view.inner.clone();
@@ -1150,22 +1180,37 @@ impl Server {
 
 impl Server {
     fn from_stack(stack: &Stack, options: Option<Object>) -> Result<Self> {
+        // Listener state is per-server, never shared through the
+        // stack: clone the inner, share only slot/builder/pending.
+        let source = &stack.view.inner;
+        let mut port = source.configured_port.load(Ordering::SeqCst);
+        let mut host = source.host.lock_recover().clone();
         if let Some(options) = options {
             if let Ok(value) = options.get_named_property::<u16>("port") {
-                stack
-                    .view
-                    .inner
-                    .configured_port
-                    .store(value, Ordering::SeqCst);
-                stack.view.inner.bound_port.store(value, Ordering::SeqCst);
+                port = value;
             }
             if let Ok(value) = options.get_named_property::<String>("host") {
-                *stack.view.inner.host.lock_recover() = value;
+                host = value;
             }
         }
+        let inner = Arc::new(Inner {
+            host: StdMutex::new(host),
+            configured_port: AtomicU16::new(port),
+            bound_port: AtomicU16::new(0),
+            listening: AtomicBool::new(false),
+            net: source.net.clone(),
+            slot: source.slot.clone(),
+            not_found_js: StdMutex::new(source.not_found_js.lock_recover().clone()),
+            pending: source.pending.clone(),
+            get_path: StdMutex::new(None),
+            legacy_remote: StdMutex::new(source.legacy_remote.lock_recover().clone()),
+            running: Mutex::new(None),
+            timer: StdMutex::new(None),
+            timeout: StdMutex::new(*source.timeout.lock_recover()),
+        });
         Ok(Self {
             view: View {
-                inner: stack.view.inner.clone(),
+                inner,
                 net: stack.view.net.clone(),
                 path: StdMutex::new(stack.view.path.lock_recover().clone()),
             },
@@ -1176,6 +1221,13 @@ impl Server {
     pub async fn start_with_router(&self, extra: Router) -> Result<u16> {
         axum_start(self.view.inner.clone(), extra).await
     }
+}
+
+fn publish_generation(inner: &Arc<Inner>) {
+    let builder = inner.net.clone();
+    let _ = inner.slot.transact(|_generation| {
+        Ok::<_, crate::active_slot::ReloadError>((builder.snapshot(), None))
+    });
 }
 
 impl Stack {
@@ -1222,31 +1274,67 @@ impl Stack {
         }
         let path = self.view.path.lock_recover().clone();
         for handler in handlers {
-            self.add_route(env, method, &path, &handler)?;
+            self.add_route(env, method, &path, &handler, false)?;
         }
         Ok(self.clone_view())
     }
 
-    fn add_route(&self, env: &Env, method: &str, path: &str, handler: &Unknown) -> Result<()> {
+    fn add_route(
+        &self,
+        env: &Env,
+        method: &str,
+        path: &str,
+        handler: &Unknown,
+        is_middleware: bool,
+    ) -> Result<()> {
         // Built-in middleware values register directly as core
         // handlers; JS functions go through the handler bridge.
         if Middleware::instance_of(env, handler).unwrap_or(false) {
             let middleware =
                 unsafe { ClassInstance::<Middleware>::from_napi_value(env.raw(), handler.raw())? };
-            return self
-                .view
-                .net
-                .try_add(method, path, Arc::new(middleware.inner.clone()))
-                .map_err(|error| Error::from_reason(error.to_string()));
+            let handler: Arc<dyn net::Handler<JsEnv>> = Arc::new(middleware.inner.clone());
+            if is_middleware {
+                self.view
+                    .net
+                    .try_add_middleware(path, handler)
+                    .map_err(|error| Error::from_reason(error.to_string()))?;
+            } else {
+                self.view
+                    .net
+                    .try_add(method, path, handler)
+                    .map_err(|error| Error::from_reason(error.to_string()))?;
+            }
+            publish_generation(&self.view.inner);
+            return Ok(());
         }
-        self.add_handler(method, path, make_handler(env, *handler, &self.view.inner)?)
+        self.add_handler(
+            method,
+            path,
+            make_handler(env, *handler, &self.view.inner)?,
+            is_middleware,
+        )
     }
 
-    fn add_handler(&self, method: &str, path: &str, handler: Arc<JsHandler>) -> Result<()> {
-        self.view
-            .net
-            .try_add(method, path, handler)
-            .map_err(|error| Error::from_reason(error.to_string()))
+    fn add_handler(
+        &self,
+        method: &str,
+        path: &str,
+        handler: Arc<JsHandler>,
+        middleware: bool,
+    ) -> Result<()> {
+        if middleware {
+            self.view
+                .net
+                .try_add_middleware(path, handler)
+                .map_err(|error| Error::from_reason(error.to_string()))?;
+        } else {
+            self.view
+                .net
+                .try_add(method, path, handler)
+                .map_err(|error| Error::from_reason(error.to_string()))?;
+        }
+        publish_generation(&self.view.inner);
+        Ok(())
     }
 }
 
@@ -1444,6 +1532,7 @@ fn invoke_handler(
                     invocation.ctx.clone(),
                     next,
                     invocation.called_next.clone(),
+                    invocation.next_settled.clone(),
                 )?,
                 None => undefined(ctx.env)?,
             };
@@ -1458,6 +1547,7 @@ fn make_next(
     ctx: NetContext<JsEnv>,
     next: NetNext<JsEnv>,
     called_next: Arc<AtomicBool>,
+    next_settled: Arc<AtomicBool>,
 ) -> Result<Unknown<'static>> {
     let slot = StdMutex::new(Some((ctx, next)));
     let next_fn: Function<(), Unknown<'static>> =
@@ -1469,8 +1559,10 @@ fn make_next(
                 return Err(Error::from_reason("next() called multiple times"));
             };
             let state = net_ctx.env.state.clone();
+            let settled = next_settled.clone();
             let promise = ctx.env.spawn_future(async move {
                 let response = net_next.run(net_ctx).await;
+                settled.store(true, Ordering::SeqCst);
                 let mut state = state.lock_recover();
                 state.finalized = true;
                 state.res_status = response.status;
@@ -1481,6 +1573,57 @@ fn make_next(
             Ok(own(promise.to_unknown()))
         })?;
     Ok(own(next_fn.to_unknown()))
+}
+
+/// Framework-owned cancellation signal for `c.signal`: one
+/// AbortController per dispatch, aborted by the deadline timer.
+/// The caller's `c.req.raw.signal` is never touched.
+fn signal_object(env: &Env, ctx: &NetContext<JsEnv>) -> Result<Unknown<'static>> {
+    let state = ctx.env.state.clone();
+    {
+        let guard = state.lock_recover();
+        if let Some(reference) = &guard.signal_controller
+            && let Ok(controller) = reference.get(env)
+        {
+            let object: Object = unsafe { Object::from_napi_value(env.raw(), controller.raw())? };
+            return Ok(own(object.get_named_property::<Unknown>("signal")?));
+        }
+    }
+    let ctor: Function<(), Unknown> = env.get_global()?.get_named_property("AbortController")?;
+    let controller = ctor.new_instance(())?;
+    let controller_object: Object =
+        unsafe { Object::from_napi_value(env.raw(), controller.raw())? };
+    let signal: Unknown = controller_object.get_named_property("signal")?;
+    if let Some(deadline) = ctx.env.deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let abort: Function<(), Unknown> = controller_object.get_named_property("abort")?;
+        let controller_ref = create_js_ref(env, &controller)?;
+        let timer_fn: Function<(), ()> = env.create_function_from_closure("signal", move |ctx| {
+            if let Ok(controller) = controller_ref.get(ctx.env) {
+                let object: Object =
+                    unsafe { Object::from_napi_value(ctx.env.raw(), controller.raw())? };
+                if let Ok(abort) = object.get_named_property::<Function<(), Unknown>>("abort") {
+                    let _ = abort.apply(object, ());
+                }
+            }
+            Ok(())
+        })?;
+        let set_timeout: Function<CallArgs<(Function<(), ()>, u32)>, Unknown> =
+            env.get_global()?.get_named_property("setTimeout")?;
+        let timer = set_timeout.call(CallArgs((
+            timer_fn,
+            remaining.as_millis().min(u32::MAX as u128) as u32,
+        )))?;
+        // Do not keep the process alive for a deadline timer.
+        if let Ok(timer_object) = unsafe { Object::from_napi_value(env.raw(), timer.raw()) }
+            && let Ok(unref) = timer_object.get_named_property::<Function<(), Unknown>>("unref")
+        {
+            let _ = unref.apply(timer_object, ());
+        }
+        let _ = abort;
+    }
+    state.lock_recover().signal_controller = Some(create_js_ref(env, &controller)?);
+    Ok(own(signal))
 }
 
 fn build_context(env: &Env, ctx: &NetContext<JsEnv>) -> Result<Object<'static>> {
@@ -1526,6 +1669,7 @@ fn build_context(env: &Env, ctx: &NetContext<JsEnv>) -> Result<Object<'static>> 
         Some(execution) => object.set_named_property("executionCtx", execution)?,
         None => object.set_named_property("executionCtx", undefined(env)?)?,
     }
+    object.set_named_property("signal", signal_object(env, ctx)?)?;
     object.set_named_property("finalized", state.lock_recover().finalized)?;
     attach_context_methods(env, &mut object, ctx)?;
     Ok(object)
@@ -2298,10 +2442,13 @@ async fn dispatch_inner(
     execution: Option<JsRef>,
 ) -> Result<Wire> {
     let head = prepared.method.eq_ignore_ascii_case("HEAD");
-    let deadline = inner
-        .timeout
+    let lease = inner.slot.load();
+    let generation_stack = lease.generation().stack.clone();
+    let deadline = generation_stack
+        .timeout_duration()
+        .or(*inner.timeout.lock_recover())
         .map(|timeout| tokio::time::Instant::now() + timeout);
-    if !inner.net.has_match(&prepared.method, &prepared.path)
+    if !generation_stack.has_match(&prepared.method, &prepared.path)
         && let Some(wire) = call_legacy(&inner, &prepared, deadline).await?
     {
         return Ok(wire);
@@ -2322,7 +2469,8 @@ async fn dispatch_inner(
     request.path = prepared.path;
     request.headers = prepared.headers;
     request.body = prepared.body.clone();
-    let response = inner.net.dispatch(request, env).await;
+    let response = generation_stack.dispatch(request, env).await;
+    let response = guard_response(response, lease);
     let execution = state.lock_recover().execution.take();
     Ok(Wire {
         status: response.status,
@@ -2978,6 +3126,7 @@ async fn axum_stop(inner: Arc<Inner>) -> Result<()> {
         }
     }
     inner.listening.store(false, Ordering::SeqCst);
+    inner.bound_port.store(0, Ordering::SeqCst);
     Ok(())
 }
 

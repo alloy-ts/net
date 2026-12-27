@@ -24,6 +24,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::active_slot::PatchField;
 use crate::context::Context;
 use crate::middleware::{HandlerFn, Middleware};
 use crate::net::{Error, Handler, Next, Response, Stack};
@@ -43,6 +44,86 @@ pub enum Route<E> {
     Methods(Vec<(String, HandlerFn<E>)>),
 }
 
+impl<E> Clone for Route<E> {
+    fn clone(&self) -> Self {
+        match self {
+            Route::Handler(handler) => Route::Handler(handler.clone()),
+            Route::Response {
+                status,
+                headers,
+                body,
+            } => Route::Response {
+                status: *status,
+                headers: headers.clone(),
+                body: body.clone(),
+            },
+            Route::Methods(methods) => Route::Methods(methods.clone()),
+        }
+    }
+}
+
+/// Imperative registration recorded in the unified config snapshot,
+/// so reload preserves it on Keep. A Set/Clear patch on the matching
+/// field replaces/clears the whole field, imperative entries included.
+pub enum Imperative<E> {
+    Route {
+        method: String,
+        path: String,
+        handler: HandlerFn<E>,
+    },
+    Middleware(Middleware<E>),
+    NotFound(HandlerFn<E>),
+    Error(Arc<dyn Fn(Error, Context<E>) -> crate::net::Result<Response> + Send + Sync>),
+}
+
+impl<E> Clone for Imperative<E> {
+    fn clone(&self) -> Self {
+        match self {
+            Imperative::Route {
+                method,
+                path,
+                handler,
+            } => Imperative::Route {
+                method: method.clone(),
+                path: path.clone(),
+                handler: handler.clone(),
+            },
+            Imperative::Middleware(middleware) => {
+                Imperative::Middleware(middleware.clone())
+            }
+            Imperative::NotFound(handler) => Imperative::NotFound(handler.clone()),
+            Imperative::Error(handler) => Imperative::Error(handler.clone()),
+        }
+    }
+}
+
+/// Reload patch over [`ServeOptions`]: Keep / Clear / Set per field.
+#[derive(Default)]
+pub struct ServePatch<E> {
+    pub host: PatchField<String>,
+    pub port: PatchField<u16>,
+    pub routes: PatchField<Vec<(String, Route<E>)>>,
+    pub middleware: PatchField<Vec<Middleware<E>>>,
+    pub fetch: PatchField<HandlerFn<E>>,
+    pub error:
+        PatchField<Arc<dyn Fn(Error, Context<E>) -> crate::net::Result<Response> + Send + Sync>>,
+    pub timeout: PatchField<Duration>,
+}
+
+impl<E> Clone for ServePatch<E> {
+    fn clone(&self) -> Self {
+        Self {
+            host: self.host.clone(),
+            port: self.port.clone(),
+            routes: self.routes.clone(),
+            middleware: self.middleware.clone(),
+            fetch: self.fetch.clone(),
+            error: self.error.clone(),
+            timeout: self.timeout.clone(),
+        }
+    }
+}
+
 /// Declarative options that compile into a [`Stack`].
 ///
 /// Registration order is preserved: middleware first (outermost),
@@ -56,6 +137,22 @@ pub struct ServeOptions<E> {
     fetch: Option<HandlerFn<E>>,
     error: Option<Arc<dyn Fn(Error, Context<E>) -> crate::net::Result<Response> + Send + Sync>>,
     timeout: Option<Duration>,
+    imperative: Vec<Imperative<E>>,
+}
+
+impl<E> Clone for ServeOptions<E> {
+    fn clone(&self) -> Self {
+        Self {
+            host: self.host.clone(),
+            port: self.port.clone(),
+            routes: self.routes.clone(),
+            middleware: self.middleware.clone(),
+            fetch: self.fetch.clone(),
+            error: self.error.clone(),
+            timeout: self.timeout.clone(),
+            imperative: self.imperative.clone(),
+        }
+    }
 }
 
 impl<E> Default for ServeOptions<E> {
@@ -74,6 +171,7 @@ impl<E> ServeOptions<E> {
             fetch: None,
             error: None,
             timeout: None,
+            imperative: Vec::new(),
         }
     }
 
@@ -159,6 +257,118 @@ impl<E> ServeOptions<E> {
         self
     }
 
+    /// Record an imperative route registration in the snapshot.
+    pub fn register_route(
+        &mut self,
+        method: &str,
+        path: impl Into<String>,
+        handler: impl Handler<E> + 'static,
+    ) {
+        self.imperative.push(Imperative::Route {
+            method: method.to_ascii_uppercase(),
+            path: path.into(),
+            handler: Arc::new(handler),
+        });
+    }
+
+    pub(crate) fn imperative_route(
+        &mut self,
+        method: String,
+        path: String,
+        handler: HandlerFn<E>,
+    ) {
+        self.imperative.push(Imperative::Route {
+            method,
+            path,
+            handler,
+        });
+    }
+
+    pub fn register_middleware(&mut self, middleware: Middleware<E>) {
+        self.imperative.push(Imperative::Middleware(middleware));
+    }
+
+    pub fn register_not_found(&mut self, handler: impl Handler<E> + 'static) {
+        self.imperative
+            .push(Imperative::NotFound(Arc::new(handler)));
+    }
+
+    pub fn register_error<F>(&mut self, handler: F)
+    where
+        F: Fn(Error, Context<E>) -> crate::net::Result<Response> + Send + Sync + 'static,
+    {
+        self.imperative.push(Imperative::Error(Arc::new(handler)));
+    }
+
+    /// Merge a reload patch against this snapshot. Keep preserves
+    /// declarative and imperative entries; Set/Clear replaces/clears
+    /// the whole field, imperative entries of that field included.
+    pub fn merged(&self, patch: ServePatch<E>) -> Self {
+        let mut next = self.clone();
+        if let PatchField::Set(host) = &patch.host {
+            next.host = host.clone();
+        }
+        if let PatchField::Set(port) = patch.port {
+            if port != 0 {
+                next.port = port;
+            }
+        }
+        match patch.routes {
+            PatchField::Keep => {}
+            PatchField::Clear => {
+                next.routes.clear();
+                next.imperative
+                    .retain(|entry| !matches!(entry, Imperative::Route { .. }));
+            }
+            PatchField::Set(routes) => {
+                next.routes = routes;
+                next.imperative
+                    .retain(|entry| !matches!(entry, Imperative::Route { .. }));
+            }
+        }
+        match patch.middleware {
+            PatchField::Keep => {}
+            PatchField::Clear => {
+                next.middleware.clear();
+                next.imperative
+                    .retain(|entry| !matches!(entry, Imperative::Middleware(_)));
+            }
+            PatchField::Set(middleware) => {
+                next.middleware = middleware;
+                next.imperative
+                    .retain(|entry| !matches!(entry, Imperative::Middleware(_)));
+            }
+        }
+        match patch.fetch {
+            PatchField::Keep => {}
+            PatchField::Clear => {
+                next.fetch = None;
+                next.imperative
+                    .retain(|entry| !matches!(entry, Imperative::NotFound(_)));
+            }
+            PatchField::Set(fetch) => {
+                next.fetch = Some(fetch);
+                next.imperative
+                    .retain(|entry| !matches!(entry, Imperative::NotFound(_)));
+            }
+        }
+        match patch.error {
+            PatchField::Keep => {}
+            PatchField::Clear => {
+                next.error = None;
+                next.imperative
+                    .retain(|entry| !matches!(entry, Imperative::Error(_)));
+            }
+            PatchField::Set(error) => {
+                next.error = Some(error);
+                next.imperative
+                    .retain(|entry| !matches!(entry, Imperative::Error(_)));
+            }
+        }
+        next.timeout = patch.timeout.resolve_opt(next.timeout);
+        next
+    }
+
     /// Compile the options into a stack. Host and port are listener
     /// concerns and are not part of the stack; use
     /// [`ServeOptions::into_server`] natively, or read them back with
@@ -167,18 +377,32 @@ impl<E> ServeOptions<E> {
     where
         E: Send + Sync + 'static,
     {
+        self.compile_ref()
+    }
+
+    /// Compile from a retained snapshot; result is an immutable
+    /// generation snapshot.
+    pub fn compile_ref(&self) -> Stack<E>
+    where
+        E: Send + Sync + 'static,
+    {
         let stack = Stack::new();
         if let Some(timeout) = self.timeout {
             stack.timeout(Some(timeout));
         }
-        for layer in self.middleware {
-            stack.layer("/*", layer);
+        for layer in &self.middleware {
+            stack.layer("/*", layer.clone());
         }
-        for (path, route) in self.routes {
+        for entry in &self.imperative {
+            if let Imperative::Middleware(layer) = entry {
+                stack.layer("/*", layer.clone());
+            }
+        }
+        for (path, route) in &self.routes {
             match route {
                 Route::Handler(handler) => {
                     stack
-                        .try_add("ALL", &path, handler)
+                        .try_add("ALL", path, handler.clone())
                         .unwrap_or_else(|error| panic!("{error}"));
                 }
                 Route::Response {
@@ -186,7 +410,8 @@ impl<E> ServeOptions<E> {
                     headers,
                     body,
                 } => {
-                    stack.all(&path, move |_c: Context<E>, _next: Next<E>| {
+                    let (status, headers, body) = (*status, headers.clone(), body.clone());
+                    stack.all(path, move |_c: Context<E>, _next: Next<E>| {
                         let mut response = Response::new(status, body.clone());
                         response.headers = headers.clone();
                         async move { Ok(response) }
@@ -195,16 +420,36 @@ impl<E> ServeOptions<E> {
                 Route::Methods(methods) => {
                     for (method, handler) in methods {
                         stack
-                            .try_add(&method, &path, handler)
+                            .try_add(method, path, handler.clone())
                             .unwrap_or_else(|error| panic!("{error}"));
                     }
                 }
             }
         }
-        if let Some(fetch) = self.fetch {
+        for entry in &self.imperative {
+            if let Imperative::Route {
+                method,
+                path,
+                handler,
+            } = entry
+            {
+                stack
+                    .try_add(method, path, handler.clone())
+                    .unwrap_or_else(|error| panic!("{error}"));
+            }
+        }
+        let imperative_not_found = self.imperative.iter().rev().find_map(|entry| match entry {
+            Imperative::NotFound(handler) => Some(handler.clone()),
+            _ => None,
+        });
+        if let Some(fetch) = imperative_not_found.or_else(|| self.fetch.clone()) {
             stack.set_not_found(fetch);
         }
-        if let Some(error) = self.error {
+        let imperative_error = self.imperative.iter().rev().find_map(|entry| match entry {
+            Imperative::Error(handler) => Some(handler.clone()),
+            _ => None,
+        });
+        if let Some(error) = imperative_error.or_else(|| self.error.clone()) {
             stack.on_error(move |err: Error, c: Context<E>| {
                 let error = error.clone();
                 async move {
@@ -213,7 +458,7 @@ impl<E> ServeOptions<E> {
                 }
             });
         }
-        stack
+        stack.snapshot()
     }
 
     /// The configured listener address.
@@ -228,9 +473,7 @@ impl<E> ServeOptions<E> {
     where
         E: Send + Sync + 'static,
     {
-        let host = self.host.clone();
-        let port = self.port;
-        crate::native::Server::new(self.compile(), env, host, port)
+        crate::native::Server::from_options(self, env)
     }
 }
 

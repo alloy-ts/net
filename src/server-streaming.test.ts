@@ -56,7 +56,7 @@ describe("streamed bodies", () => {
     const stack = new Stack();
     const server = stack.serve({ port: 0 });
     stack.get("/stream", (c) => c.body(pieces(4, "xy")));
-    const port = await server.start();
+    const port = await server.listen();
     try {
       const client = connect(port, "127.0.0.1");
       const chunks: Buffer[] = [];
@@ -83,7 +83,7 @@ describe("streamed bodies", () => {
     const stack = new Stack();
     const server = stack.serve({ port: 0 });
     stack.post("/echo", async (c) => c.text(await c.req.text()));
-    const port = await server.start();
+    const port = await server.listen();
     try {
       const response = await fetch(`http://127.0.0.1:${port}/echo`, {
         method: "POST",

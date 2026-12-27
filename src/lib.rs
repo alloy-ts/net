@@ -6,6 +6,7 @@
 //! core honest: `cargo check --target wasm32-unknown-unknown` proves
 //! `net` + `router` carry no platform dependencies.
 
+pub mod active_slot;
 pub mod body;
 pub mod client;
 pub mod context;

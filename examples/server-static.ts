@@ -72,8 +72,10 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     host: process.env["HOST"],
     port,
   });
-  const boundPort = await server.start();
-  console.log(`Serving static files at http://${server.host}:${boundPort}`);
+  void server.ready.then((boundPort) =>
+    console.log(`Serving static files at http://${server.host}:${boundPort}`),
+  );
   process.once("SIGINT", () => void server.stop());
   process.once("SIGTERM", () => void server.stop());
+  await server.start(); // blocks until stopped
 }

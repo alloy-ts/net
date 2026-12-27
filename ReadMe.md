@@ -88,27 +88,33 @@ The API mirrors Hono: `use`/`get`/`post`/`put`/`patch`/`delete`/
 `all`/`on`, `route`, `basePath`, `mount`, `notFound`, `onError`,
 `request()` for in-process tests, `fetch()` as a Fetch handler, and
 `app.serve({port, host})` returns a `Server` listener;
-`await server.start()` binds it. `new Client({baseUrl, middleware})`
+`await server.start()` is manual and blocking — it binds, then
+resolves only when the server is stopped, so it is the main loop
+(`server.ready` gives the bound port, `server.listen()` binds
+without blocking). A `Server` also carries the application
+surface itself: `new Server()`, register `get`/`use`/`route`/…
+directly on it, `export default server` for serverless
+(`server.fetch(request, env, ctx)`), then `await server.start()`. `new Client({baseUrl, middleware})`
 is the caller half: a stack whose innermost handler is fetch. `c.req.raw` is a real Web `Request`; the exported
 `Request`/`Response`/`File`/`Blob` are subclasses of the global
 built-ins, defined in Rust. All native exports also live under the
 `net` namespace (`net.Stack`, `net.cors`, …).
 
-The same stack declaratively, with `serve` / `createServer`:
+The same stack declaratively, with `serve` / `new Server(...)`:
 
 ```ts
-import { serve, createServer } from "@alloy-ts/net";
+import { serve, Server } from "@alloy-ts/net";
 
 const server = serve({
   port: 3000,
   middleware: [/* layers, first is outermost */],
   routes: {
     "/ping": (c) => c.text("pong"),
-    "/users/:id": (request) => new Response(request.params.id),
-    "/status": new Response("OK"),
+    "/users/:id": (c) => new Response(c.req.param("id")),
+    "/status": () => new Response("OK"),
     "/posts": { GET: listPosts, POST: createPost },
   },
-  fetch: (request) => new Response("not found", { status: 404 }),
+  fetch: (c) => c.text("not found", 404),
   error: (error) => new Response("handled", { status: 500 }),
 });
 await server.ready;          // bound port; binding is async
@@ -116,13 +122,14 @@ server.reload({ routes });   // swap routes, listener stays bound
 await server.stop();
 
 // Or host an existing stack / single handler, listen when ready:
-const other = createServer(app);
+const other = new Server(app);
 await other.listen(3000, "127.0.0.1");
 ```
 
-Routes compile into a stack internally; handlers receive the web
-`Request` augmented with `params` and the Context surface, so both
-`(request) => new Response(...)` and `(c) => c.text(...)` work.
+Routes compile into a stack internally; handlers are
+Context-first, `(c) => c.text(...)`, with `c.req` unmodified.
+`serve(options)` starts listening immediately (`start()` called
+for you, without blocking the caller).
 There is no separate definition layer: routes close over whatever
 schema/data wiring the caller already has.
 
