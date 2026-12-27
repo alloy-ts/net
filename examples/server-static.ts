@@ -3,7 +3,7 @@ import { realpath, stat } from "node:fs/promises";
 import { realpathSync } from "node:fs";
 import { extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { File, Response, Server } from "../src/main.ts";
+import { File, Response, Server, Stack } from "../src/main.ts";
 
 const contentTypes: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -22,10 +22,7 @@ export function createStaticServer(
   options: { host?: string; port?: number } = {},
 ): Server {
   const root = realpathSync(directory instanceof URL ? fileURLToPath(directory) : directory);
-  const server = new Server({
-    host: options.host ?? "127.0.0.1",
-    port: options.port ?? 8080,
-  });
+  const stack = new Stack();
   async function servePath(pathname: string): Promise<Response> {
     let decoded: string;
     try {
@@ -57,9 +54,12 @@ export function createStaticServer(
     }
     return servePath(new URL(c.req.url).pathname);
   };
-  server.all("/", handle);
-  server.all("/*", handle);
-  return server;
+  stack.all("/", handle);
+  stack.all("/*", handle);
+  return stack.serve({
+    host: options.host ?? "127.0.0.1",
+    port: options.port ?? 8080,
+  });
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

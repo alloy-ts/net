@@ -1,7 +1,7 @@
 import { describe, expect, test } from "vite-plus/test";
 import { connect } from "node:net";
 import { once } from "node:events";
-import { Server, streamSSE } from "./main.ts";
+import { Stack, streamSSE } from "./main.ts";
 
 /** A body that arrives in pieces. */
 function pieces(count: number, text: string): ReadableStream<Uint8Array> {
@@ -33,9 +33,9 @@ async function readAll(stream: ReadableStream<Uint8Array>): Promise<string> {
 
 describe("streamed bodies", () => {
   test("c.body(stream) gives a response whose body is a ReadableStream", async () => {
-    const server = new Server();
-    server.get("/stream", (c) => c.body(pieces(3, "chunk")));
-    const response = await server.request("/stream");
+    const stack = new Stack();
+    stack.get("/stream", (c) => c.body(pieces(3, "chunk")));
+    const response = await stack.request("/stream");
     expect(response.status).toBe(200);
     expect(response.body).toBeInstanceOf(ReadableStream);
     expect(await readAll(response.body as ReadableStream<Uint8Array>)).toBe(
@@ -44,17 +44,18 @@ describe("streamed bodies", () => {
   });
 
   test("a Response with a ReadableStream body is adopted, not buffered", async () => {
-    const server = new Server();
-    server.get("/stream", () => new Response(pieces(2, "abc")));
-    const response = await server.request("/stream");
+    const stack = new Stack();
+    stack.get("/stream", () => new Response(pieces(2, "abc")));
+    const response = await stack.request("/stream");
     expect(response.status).toBe(200);
     expect(response.body).toBeInstanceOf(ReadableStream);
     expect(await readAll(response.body as ReadableStream<Uint8Array>)).toBe("abcabc");
   });
 
   test("the listener writes a streamed body as chunks", async () => {
-    const server = new Server({ port: 0 });
-    server.get("/stream", (c) => c.body(pieces(4, "xy")));
+    const stack = new Stack();
+    const server = stack.serve({ port: 0 });
+    stack.get("/stream", (c) => c.body(pieces(4, "xy")));
     const port = await server.start();
     try {
       const client = connect(port, "127.0.0.1");
@@ -79,8 +80,9 @@ describe("streamed bodies", () => {
   });
 
   test("a streamed request body reaches the handler", async () => {
-    const server = new Server({ port: 0 });
-    server.post("/echo", async (c) => c.text(await c.req.text()));
+    const stack = new Stack();
+    const server = stack.serve({ port: 0 });
+    stack.post("/echo", async (c) => c.text(await c.req.text()));
     const port = await server.start();
     try {
       const response = await fetch(`http://127.0.0.1:${port}/echo`, {
@@ -96,15 +98,15 @@ describe("streamed bodies", () => {
   });
 
   test("streamSSE frames events the way the core does", async () => {
-    const server = new Server();
-    server.get("/sse", (c) =>
+    const stack = new Stack();
+    stack.get("/sse", (c) =>
       streamSSE(c, async (stream) => {
         stream.writeSSE({ data: "one", event: "tick", id: "1", retry: 1000 });
         stream.writeSSE({ data: "two" });
         stream.heartbeat();
       }),
     );
-    const response = await server.request("/sse");
+    const response = await stack.request("/sse");
     expect(response.status).toBe(200);
     expect(response.headers.get("content-type")).toContain("text/event-stream");
     const body = await readAll(response.body as ReadableStream<Uint8Array>);

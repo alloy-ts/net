@@ -1,5 +1,5 @@
 # streaming — verified
-Drive: `new Server()`, `app.get("/stream", c => c.body(readableStream))`;
+Drive: `new Stack()`, `app.get("/stream", c => c.body(readableStream))`;
 `await app.request("/stream")` and read `response.body`; the same route
 over the real listener; `streamSSE(c, async s => s.writeSSE({...}))`.
 Observe: `response.body` is a `ReadableStream`; reading it yields the

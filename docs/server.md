@@ -1,6 +1,11 @@
-# Servers and adapters
+# Stack, server, client
 
-One core, three adapters. The core (`net::Server`) owns routing,
+Application defines, stack routes, server listens, client calls.
+The stack is the composed handler; a server hosts it on a listener;
+a client is the same stack shape with transport (fetch) innermost
+instead of a route table.
+
+One core, three adapters. The core (`net::Stack`) owns routing,
 middleware, `Context`, dispatch, and the handler-timeout budget.
 Each adapter only converts between its platform's request/response
 types and the core's buffered types, and supplies a timer when a
@@ -9,7 +14,7 @@ timeout is configured.
 | Adapter | Entry point | Transport |
 | --- | --- | --- |
 | Native Rust | `alloy_net::native::serve(app, env, host, port)` | Axum listener |
-| Node (N-API) | `new Server(options)`, `await app.start()` | Axum listener, JS handlers |
+| Node (N-API) | `new Stack(options)`, `await app.serve({port}).start()` | Axum listener, JS handlers |
 | Cloudflare Worker | `alloy_net::worker::dispatch(&app, req, env)` | `#[event(fetch)]`, wasm32 |
 
 ## Core API
@@ -64,13 +69,15 @@ node --import @oxc-node/core/register examples/server.ts
 node --import @oxc-node/core/register examples/server-static.ts
 ```
 
-Constructor options include `strict`, `port`, `host`, `router`
+Stack constructor options include `strict`, `router`
 (`RegExpRouter`/`TrieRouter`/`SmartRouter`), `getPath`, and
-`timeoutMs`. `await app.start()` starts the Axum listener;
+`timeoutMs`. `app.serve({port, host})` (or `new Server(app, {port, host})`)
+returns the listener; `await server.start()` binds it, `server.stop()`,
+`server.listening`, `server.port`, `server.host` are its surface;
 `app.request()` and `app.fetch()` dispatch in-process without one.
 
 All native exports live under the `net` namespace
-(`import { Server, net } from "@alloy-ts/net"`); top-level names
+(`import { Stack, net } from "@alloy-ts/net"`); top-level names
 are re-exported for convenience. The exported
 `Request`/`Response`/`File`/`Blob`/`Headers`/`fetch` are Web
 facades defined in Rust as subclasses of the global built-ins, so
@@ -109,7 +116,7 @@ and per-request state is cleaned up.
 - Rust: `app.timeout(Some(Duration::from_secs(5)))` — the core
   races dispatch against a timer future supplied by the adapter
   (tokio natively, `setTimeout` in a Worker).
-- JavaScript: `new Server({ timeoutMs: 5000 })` (alias `timeout`,
+- JavaScript: `new Stack({ timeoutMs: 5000 })` (alias `timeout`,
   milliseconds; non-positive disables).
 
 ## Bodies
@@ -149,6 +156,6 @@ Build with `cargo build --features mcp` to enable the optional
 `tower-mcp` integration. `McpServer::new(mcp_router).into_router()`
 mounts streamable HTTP at `/mcp` and WebSocket at `/mcp/ws` as an
 ordinary `axum::Router`. A Rust host can pass it to
-`Server::start_with_router(...)` or call
-`Server::start_with_mcp(...)`. The JavaScript `Server.start()`
+`Stack::start_with_router(...)` or call
+`Stack::start_with_mcp(...)`. The JavaScript `Stack.start()`
 call does not install MCP routes.

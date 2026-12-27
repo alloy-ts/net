@@ -32,9 +32,9 @@ describe("Web Response API conformance", () => {
     expect(notFound.statusText).toBe("");
     expect(notFound.ok).toBe(false);
 
-    const serverError = new Response(null, { status: 500, statusText: "Internal Server Error" });
+    const serverError = new Response(null, { status: 500, statusText: "Internal Stack Error" });
     expect(serverError.status).toBe(500);
-    expect(serverError.statusText).toBe("Internal Server Error");
+    expect(serverError.statusText).toBe("Internal Stack Error");
     expect(serverError.ok).toBe(false);
   });
 

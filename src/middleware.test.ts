@@ -1,15 +1,15 @@
 import { describe, expect, test } from "vite-plus/test";
-import { Server, net } from "./main.ts";
+import { Stack, net } from "./main.ts";
 
 describe("built-in middleware (net namespace)", () => {
   test("cors preflight and actual, secure headers, request id", async () => {
-    const server = new Server();
-    server.use("/*", net.cors({ origin: "https://example.com", maxAge: 600 }));
-    server.use("/*", net.secureHeaders());
-    server.use("/*", net.requestId());
-    server.get("/hello", (c) => c.text("hello"));
+    const stack = new Stack();
+    stack.use("/*", net.cors({ origin: "https://example.com", maxAge: 600 }));
+    stack.use("/*", net.secureHeaders());
+    stack.use("/*", net.requestId());
+    stack.get("/hello", (c) => c.text("hello"));
 
-    const preflight = await server.request("/hello", {
+    const preflight = await stack.request("/hello", {
       method: "OPTIONS",
       headers: {
         origin: "https://example.com",
@@ -22,7 +22,7 @@ describe("built-in middleware (net namespace)", () => {
     );
     expect(preflight.headers.get("access-control-max-age")).toBe("600");
 
-    const actual = await server.request("/hello", {
+    const actual = await stack.request("/hello", {
       headers: { origin: "https://example.com" },
     });
     expect(actual.status).toBe(200);
@@ -35,36 +35,36 @@ describe("built-in middleware (net namespace)", () => {
   });
 
   test("etag 304 and bearer auth", async () => {
-    const server = new Server();
-    server.use("/*", net.bearerAuth("token-123"));
-    server.use("/*", net.etag());
-    server.get("/hello", (c) => c.text("hello"));
+    const stack = new Stack();
+    stack.use("/*", net.bearerAuth("token-123"));
+    stack.use("/*", net.etag());
+    stack.get("/hello", (c) => c.text("hello"));
 
-    const denied = await server.request("/hello");
+    const denied = await stack.request("/hello");
     expect(denied.status).toBe(401);
 
     const auth = { authorization: "Bearer token-123" };
-    const first = await server.request("/hello", { headers: auth });
+    const first = await stack.request("/hello", { headers: auth });
     expect(first.status).toBe(200);
     const tag = first.headers.get("etag");
     expect(tag).toBeTruthy();
 
-    const second = await server.request("/hello", {
+    const second = await stack.request("/hello", {
       headers: { ...auth, "if-none-match": tag! },
     });
     expect(second.status).toBe(304);
   });
 
   test("body limit returns 413", async () => {
-    const server = new Server();
-    server.use("/*", net.bodyLimit(4));
-    server.post("/hello", (c) => c.text("posted", 201));
-    const big = await server.request("/hello", {
+    const stack = new Stack();
+    stack.use("/*", net.bodyLimit(4));
+    stack.post("/hello", (c) => c.text("posted", 201));
+    const big = await stack.request("/hello", {
       method: "POST",
       body: "12345",
     });
     expect(big.status).toBe(413);
-    const small = await server.request("/hello", {
+    const small = await stack.request("/hello", {
       method: "POST",
       body: "1234",
     });
@@ -73,15 +73,15 @@ describe("built-in middleware (net namespace)", () => {
 
   test("logger sink receives entry and exit lines", async () => {
     const lines: string[] = [];
-    const server = new Server();
-    server.use(
+    const stack = new Stack();
+    stack.use(
       "/*",
       net.logger((line: string) => {
         lines.push(line);
       }),
     );
-    server.get("/hello", (c) => c.text("hello"));
-    const response = await server.request("/hello");
+    stack.get("/hello", (c) => c.text("hello"));
+    const response = await stack.request("/hello");
     expect(response.status).toBe(200);
     // Logger sink is a threadsafe call: allow it to flush.
     await new Promise((resolve) => setTimeout(resolve, 20));

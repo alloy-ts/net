@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vite-plus/test";
-import { Blob, File, Headers, Request, Response, Server, fetch, net } from "./main.ts";
+import { Blob, File, Headers, Request, Response, Stack, fetch, net } from "./main.ts";
 
 // The Web facades are Rust-defined subclasses of the global built-ins
 // (src/web.rs: get_global + Reflect.construct + Object.setPrototypeOf).
@@ -42,8 +42,9 @@ describe("Rust-defined Web subclasses", () => {
     const nativeFile = new net.File("./package.json");
     expect(await new Response(nativeFile).text()).toContain('"name": "@alloy-ts/net"');
 
-    const server = new Server({ port: 0 });
-    server.post("/echo", async (c) => c.text(await c.req.text()));
+    const stack = new Stack();
+    const server = stack.serve({ port: 0 });
+    stack.post("/echo", async (c) => c.text(await c.req.text()));
     const port = await server.start();
     try {
       const nativeRequest = new net.Request(`http://127.0.0.1:${port}/echo`, {

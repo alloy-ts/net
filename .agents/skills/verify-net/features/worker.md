@@ -1,5 +1,5 @@
 # worker — unverified: no miniflare runtime drive
-examples/worker exists (wrangler.toml); Server<worker::Env> compiles and
+examples/worker exists (wrangler.toml); Stack<worker::Env> compiles and
 wasm check proven 2026-12-17 and again at 4959a1b (the core still
 compiles for wasm32), but no live Worker runtime drive yet.
 Drive route when available: wrangler/miniflare dev, fetch routes, compare

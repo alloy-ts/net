@@ -1,5 +1,5 @@
 # listener — verified
-Drive: `new Server({port:0,host:"127.0.0.1"})`, get /ping, `await start()`,
+Drive: `stack.serve({port:0,host:"127.0.0.1"})` (Server listener), get /ping on stack, `await server.start()`,
 fetch http://127.0.0.1:<port>/ping, `await stop()`.
 Observe: port > 0, "pong", listening true→false.
 Gotcha: process does not exit after stop (see SKILL.md Findings); handler

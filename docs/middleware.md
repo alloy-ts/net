@@ -76,9 +76,9 @@ code runs under Node, native Rust, and Workers.
 JavaScript factories return middleware values usable directly:
 
 ```ts
-import { Server, net } from "@alloy-ts/net";
+import { Stack, net } from "@alloy-ts/net";
 
-const app = new Server();
+const app = new Stack();
 app.use("/*", net.cors({ origin: "https://example.com", maxAge: 600 }));
 app.use("/*", net.secureHeaders());
 app.use("/*", net.requestId());
@@ -93,10 +93,10 @@ because `c.req.raw` is a Web `Request`. With BetterAuth in a
 Node app:
 
 ```ts
-import { Server } from "@alloy-ts/net";
+import { Stack } from "@alloy-ts/net";
 import { auth } from "./auth"; // your BetterAuth instance
 
-const app = new Server({ port: 3000 });
+const app = new Stack();
 app.on(["GET", "POST"], "/api/auth/*", (c) => auth.handler(c.req.raw));
 
 app.use("/api/*", async (c, next) => {
@@ -106,7 +106,7 @@ app.use("/api/*", async (c, next) => {
   await next();
 });
 app.get("/api/me", (c) => c.json({ email: c.get("user").email }));
-await app.start();
+await app.serve({ port: 3000 }).start();
 ```
 
 This pattern is verified locally end to end: sign-up, session

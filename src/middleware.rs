@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex};
 
 pub use crate::endo::Endo;
 use crate::net::{
-    Context, Handler, HandlerFuture, LockRecover, Next, Response, Result, Server, valid_header,
+    Context, Handler, HandlerFuture, LockRecover, Next, Response, Result, Stack, valid_header,
 };
 
 /// A handler as a value: the thing middleware transforms.
@@ -73,7 +73,7 @@ impl<E: Send + Sync + 'static> Handler<E> for Middleware<E> {
     }
 }
 
-impl<E: Send + Sync + 'static> Server<E> {
+impl<E: Send + Sync + 'static> Stack<E> {
     /// Register a middleware value at `path`. Equivalent to
     /// `use_(path, middleware)`; first registered is outermost.
     pub fn layer(&self, path: &str, middleware: Middleware<E>) -> Self {
@@ -699,20 +699,20 @@ mod tests {
             .map(|(_, value)| value.as_str())
     }
 
-    fn layered(middleware: Middleware<()>) -> Server {
-        let app = Server::new();
+    fn layered(middleware: Middleware<()>) -> Stack {
+        let app = Stack::new();
         app.layer("/*", middleware);
         routes(&app);
         app
     }
 
-    fn text_app() -> Server {
-        let app = Server::new();
+    fn text_app() -> Stack {
+        let app = Stack::new();
         routes(&app);
         app
     }
 
-    fn routes(app: &Server) {
+    fn routes(app: &Stack) {
         app.get("/hello", |c: Context<()>, _next: Next<()>| async move {
             Ok(c.text("hello", 200))
         });
@@ -721,7 +721,7 @@ mod tests {
         });
     }
 
-    async fn dispatch(app: &Server, request: Request) -> Response {
+    async fn dispatch(app: &Stack, request: Request) -> Response {
         app.dispatch(request, Arc::new(())).await
     }
 
@@ -784,7 +784,7 @@ mod tests {
     #[tokio::test]
     async fn layer_registration_order_is_outermost_first() {
         let log = Arc::new(Mutex::new(Vec::new()));
-        let app = Server::new();
+        let app = Stack::new();
         app.layer("/*", tracer("first", log.clone()));
         app.use_("/*", tracer("second", log.clone())); // use_ accepts Middleware too
         routes(&app);

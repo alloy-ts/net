@@ -1,16 +1,16 @@
 import { describe, expect, test } from "vite-plus/test";
 import { createServer } from "node:http";
 import { once } from "node:events";
-import { RegExpRouter, Server } from "./main.ts";
+import { RegExpRouter, Stack } from "./main.ts";
 import * as native from "../dist/index.js";
 import { fetch } from "./main.ts";
 
-describe("Server platform surface", () => {
+describe("Stack platform surface", () => {
   test("RegExpRouter can be selected for a native server", async () => {
-    const server = new Server({ router: new RegExpRouter() });
-    server.get("/from-package", (c) => c.text("packaged"));
-    expect(await (await server.request("/from-package")).text()).toBe("packaged");
-    expect(server).toBeInstanceOf(Server);
+    const stack = new Stack({ router: new RegExpRouter() });
+    stack.get("/from-package", (c) => c.text("packaged"));
+    expect(await (await stack.request("/from-package")).text()).toBe("packaged");
+    expect(stack).toBeInstanceOf(Stack);
   });
 
   test("fire() installs a Node fetch listener and warns that it is deprecated", async () => {
@@ -20,9 +20,9 @@ describe("Server platform surface", () => {
       warnings.push(args[0]);
     };
     try {
-      const server = new Server();
-      server.get("/", (c) => c.text("fired"));
-      server.fire();
+      const stack = new Stack();
+      stack.get("/", (c) => c.text("fired"));
+      stack.fire();
       expect(warnings.map(String).join(" ")).toMatch(/deprecated/);
       let pending: Promise<Response> | undefined;
       const dispatched = (
@@ -48,22 +48,23 @@ describe("Server platform surface", () => {
   });
 
   test("request() and the listener route custom methods", async () => {
-    const server = new Server({ port: 0 });
-    server.query("/search", (c) => c.text("QUERY"));
-    server.on("PURGE", "/cache", (c) => c.text("PURGE"));
-    server.on("HEAD", "/both", (c) => {
+    const stack = new Stack();
+    const server = stack.serve({ port: 0 });
+    stack.query("/search", (c) => c.text("QUERY"));
+    stack.on("PURGE", "/cache", (c) => c.text("PURGE"));
+    stack.on("HEAD", "/both", (c) => {
       c.header("x-who", "head");
       return c.text("head-body");
     });
-    server.get("/both", (c) => {
+    stack.get("/both", (c) => {
       c.header("x-who", "get");
       return c.text("get-body");
     });
-    server.get("/get-only", (c) => c.text("visible"));
-    server.on("FOO", "/custom", (c) => c.text(`FOO ${c.req.query("q")}`));
-    expect(await (await server.request("/search", { method: "QUERY" })).text()).toBe("QUERY");
-    expect(await (await server.request("/cache", { method: "PURGE" })).text()).toBe("PURGE");
-    expect(await (await server.request("/custom?q=1", { method: "FOO" })).text()).toBe("FOO 1");
+    stack.get("/get-only", (c) => c.text("visible"));
+    stack.on("FOO", "/custom", (c) => c.text(`FOO ${c.req.query("q")}`));
+    expect(await (await stack.request("/search", { method: "QUERY" })).text()).toBe("QUERY");
+    expect(await (await stack.request("/cache", { method: "PURGE" })).text()).toBe("PURGE");
+    expect(await (await stack.request("/custom?q=1", { method: "FOO" })).text()).toBe("FOO 1");
     const port = await server.start();
     try {
       const base = `http://127.0.0.1:${port}`;

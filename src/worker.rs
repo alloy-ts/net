@@ -25,19 +25,19 @@ use bytes::Bytes;
 use futures_util::{StreamExt, TryStreamExt};
 
 use crate::body::{Body, StreamError};
-use crate::net::{self, Server};
+use crate::net::{self, Stack};
 
 /// The largest request body the adapter accepts.
 pub const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
-/// Dispatch one Worker fetch event through a core [`Server`].
+/// Dispatch one Worker fetch event through a core [`Stack`].
 ///
 /// Honors the server's handler timeout, racing dispatch against a
 /// `setTimeout`-backed [`worker::Delay`]. The timeout covers the
 /// dispatch; a streamed body is written after it, so the body is not
 /// covered by the handler budget.
 pub async fn dispatch<E>(
-    app: &Server<E>,
+    app: &Stack<E>,
     req: worker::Request,
     env: E,
 ) -> worker::Result<worker::Response>

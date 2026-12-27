@@ -8,9 +8,9 @@ description: Feature map for @alloy-ts/net — how to drive each user-facing fea
 Driven live 2026-12-18 at `4959a1b` (branch feat/streaming-bodies; main
 = 3188cf0). Launch: `node --import @oxc-node/core/register <script.ts>`
 from repo root, importing `src/main.ts`; in-process via
-`app.request(path, init?, env?)`, real socket via `new Server({port:0,
-host:"127.0.0.1"})`, `await app.start()` returns port, `await
-app.stop()`. Doctor: `EXAMPLE_SMOKE=1 node --import
+`app.request(path, init?, env?)`, real socket via `stack.serve({port:0,
+host:"127.0.0.1"})`, `await server.start()` returns port, `await
+server.stop()`. Doctor: `EXAMPLE_SMOKE=1 node --import
 @oxc-node/core/register examples/server.ts` exits 0.
 
 ## Features
@@ -18,6 +18,7 @@ app.stop()`. Doctor: `EXAMPLE_SMOKE=1 node --import
 - [routing](features/routing.md) — verified
 - [context](features/context.md) — verified
 - [middleware](features/middleware.md) — verified
+- [client](features/client.md) — verified (stack over transport)
 - [listener](features/listener.md) — verified (teardown finding below)
 - [static](features/static.md) — verified via example server
 - [web-primitives](features/web-primitives.md) — verified (File gotcha)

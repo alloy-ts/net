@@ -7,14 +7,15 @@ import { net } from "../dist/index.js";
 export { net, __napiBindingTarget } from "../dist/index.js";
 export { streamSSE } from "./streaming.ts";
 export type { SSEEventInit, SSEStream, SSECContext } from "./streaming.ts";
-export const {
-  Server,
-  RegExpRouter,
-  TrieRouter,
-  SmartRouter,
-  AbortFlag,
-} = net;
+// Application defines, stack routes, server listens, client calls.
+// Server is the listener hosting a stack — not an alias.
+export const Stack = net.Stack;
+export const Server = net.Server;
+export const { RegExpRouter, TrieRouter, SmartRouter, AbortFlag } = net;
+export type Stack = net.Stack;
 export type Server = net.Server;
+export { Client } from "./client.ts";
+export type { ClientOptions } from "./client.ts";
 export type RegExpRouter = net.RegExpRouter;
 export type TrieRouter = net.TrieRouter;
 export type SmartRouter = net.SmartRouter;

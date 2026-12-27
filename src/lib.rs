@@ -1,4 +1,4 @@
-//! alloy-ts/net: platform-free [`net::Server`] core with adapters.
+//! alloy-ts/net: platform-free [`net::Stack`] core with adapters.
 //!
 //! Native/Node builds get the NAPI surface, Axum adapter and Web
 //! subclasses; wasm32 builds get the Cloudflare Worker adapter
@@ -7,6 +7,8 @@
 //! `net` + `router` carry no platform dependencies.
 
 pub mod body;
+pub mod client;
+pub mod context;
 pub mod endo;
 pub mod middleware;
 pub mod net;
@@ -42,6 +44,7 @@ pub mod socket;
 pub mod web;
 
 pub use body::{Body, ByteStream, StreamError};
+pub use context::Context;
 pub use endo::Endo;
 
 #[cfg(not(target_arch = "wasm32"))]

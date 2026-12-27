@@ -3,13 +3,12 @@
 //! This module owns routing, middleware composition, Context and dispatch.
 //! It depends on nothing platform-specific: no Axum, Tokio, NAPI or
 //! workers-rs. Adapters convert their native request into [`Request`], call
-//! [`Server::dispatch`], and convert the [`Response`] back.
+//! [`Stack::dispatch`], and convert the [`Response`] back.
 //!
 //! Handlers are Rust closures. The NAPI adapter wraps JS handlers as
 //! [`Handler`] implementations; a Worker adapter supplies its bindings as
 //! the environment type `E`.
 
-use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -20,7 +19,8 @@ use std::time::Duration;
 use bytes::Bytes;
 
 pub use crate::body::Body;
-use crate::body::BoxByteStream;
+pub use crate::context::Context;
+use crate::context::Pending;
 use crate::router::{
     Matched, RegExpRouter, Router as RouteMap, SmartRouter, TrieRouter, UnsupportedPath,
 };
@@ -342,7 +342,7 @@ pub(crate) fn valid_header(name: &str, value: &str) -> bool {
             .all(|b| b == b'\t' || (0x20..=0x7e).contains(&b) || b >= 0x80)
 }
 
-fn set_header(headers: &mut Vec<(String, String)>, name: &str, value: &str, append: bool) {
+pub(crate) fn set_header(headers: &mut Vec<(String, String)>, name: &str, value: &str, append: bool) {
     if !valid_header(name, value) {
         return;
     }
@@ -363,115 +363,6 @@ fn set_header(headers: &mut Vec<(String, String)>, name: &str, value: &str, appe
         headers.retain(|(key, _)| !key.eq_ignore_ascii_case(name));
     }
     headers.push((name.to_owned(), value.to_owned()));
-}
-
-#[derive(Default)]
-struct Pending {
-    status: Option<u16>,
-    headers: Vec<(String, String)>,
-}
-
-/// Per-request context: the Hono `c` object.
-pub struct Context<E> {
-    pub req: Request,
-    pub env: Arc<E>,
-    vars: Arc<Mutex<HashMap<TypeId, Box<dyn Any + Send + Sync>>>>,
-    pending: Arc<Mutex<Pending>>,
-}
-
-impl<E> Clone for Context<E> {
-    /// Cheap enough for middleware: request body is copied, variables,
-    /// env and pending response state are shared. Clone before
-    /// `next.run(c)` to set headers after the chain returns.
-    fn clone(&self) -> Self {
-        self.snapshot()
-    }
-}
-
-impl<E> Context<E> {
-    fn new(req: Request, env: Arc<E>, pending: Arc<Mutex<Pending>>) -> Self {
-        Self {
-            req,
-            env,
-            vars: Arc::new(Mutex::new(HashMap::new())),
-            pending,
-        }
-    }
-
-    /// Snapshot for error handlers; variables and pending headers are shared.
-    fn snapshot(&self) -> Self {
-        Self {
-            req: self.req.clone(),
-            env: self.env.clone(),
-            vars: self.vars.clone(),
-            pending: self.pending.clone(),
-        }
-    }
-
-    /// Typed per-request variables, the Rust form of `c.set` / `c.get`.
-    pub fn set<T: Send + Sync + 'static>(&self, value: T) {
-        self.vars
-            .lock_recover()
-            .insert(TypeId::of::<T>(), Box::new(value));
-    }
-
-    pub fn get<T: Clone + Send + Sync + 'static>(&self) -> Option<T> {
-        self.vars
-            .lock_recover()
-            .get(&TypeId::of::<T>())
-            .and_then(|value| value.downcast_ref::<T>())
-            .cloned()
-    }
-
-    /// Status applied to the final response unless a handler sets its own.
-    pub fn status(&self, status: u16) {
-        self.pending.lock_recover().status = Some(status);
-    }
-
-    /// Header applied to the final response, including after `next()`.
-    pub fn header(&self, name: &str, value: &str) {
-        set_header(&mut self.pending.lock_recover().headers, name, value, false);
-    }
-
-    pub fn text(&self, body: impl Into<String>, status: u16) -> Response {
-        Response::new(status, body.into().into_bytes())
-            .header("content-type", "text/plain; charset=UTF-8")
-    }
-
-    pub fn json(&self, value: &serde_json::Value, status: u16) -> Response {
-        Response::new(status, value.to_string().into_bytes())
-            .header("content-type", "application/json")
-    }
-
-    pub fn html(&self, body: impl Into<String>, status: u16) -> Response {
-        Response::new(status, body.into().into_bytes())
-            .header("content-type", "text/html; charset=UTF-8")
-    }
-
-    pub fn redirect(&self, location: &str, status: u16) -> Response {
-        Response::new(status, Vec::new()).header("location", location)
-    }
-
-    pub fn not_found(&self) -> Response {
-        self.text("404 Not Found", 404)
-    }
-
-    /// A response whose body is produced by a stream.
-    ///
-    /// The stream is written as it produces chunks: the body is never
-    /// held in memory as a whole.
-    pub fn stream(&self, stream: BoxByteStream, content_type: &str) -> Response {
-        Response::new(200, Body::stream(stream)).header("content-type", content_type)
-    }
-
-    /// A Server-Sent Events response.
-    ///
-    /// The events are framed by [`crate::sse`]; the body is streamed to
-    /// the client as they are produced.
-    pub fn sse(&self, stream: crate::sse::SseStream) -> Response {
-        self.stream(stream.boxed(), "text/event-stream")
-            .header("cache-control", "no-cache")
-    }
 }
 
 /// The rest of the middleware chain.
@@ -620,7 +511,7 @@ async fn run_error<E: Send + Sync + 'static>(
     let handler = slot_error.or_else(|| chain.on_error.clone());
     match handler {
         Some(handler) => handler.call(error, ctx).await,
-        None => Response::new(500, b"Internal Server Error".to_vec())
+        None => Response::new(500, b"Internal Stack Error".to_vec())
             .header("content-type", "text/plain; charset=UTF-8"),
     }
 }
@@ -645,7 +536,7 @@ impl<E> Clone for Record<E> {
     }
 }
 
-/// Which registration-order router a [`Server`] matches with.
+/// Which registration-order router a [`Stack`] matches with.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RouterKind {
     #[default]
@@ -700,18 +591,21 @@ struct Inner<E> {
     timeout: Mutex<Option<Duration>>,
 }
 
-/// A Hono-style application. Registration order is dispatch order.
+/// The stack: composed handler + routing + middleware layers.
+/// Application defines, stack routes, server (adapter/listener) listens.
+/// Registration order is dispatch order.
 ///
 /// Cloning is cheap and shares the route table: a clone is a registration
-/// view (see [`Server::base_path`]), matching the JS `Server` semantics.
+/// view (see [`Stack::base_path`]), matching the JS `Stack` semantics.
 /// Registration takes `&self` and may happen while dispatching; dispatch
 /// snapshots the matched chain before running it.
-pub struct Server<E = ()> {
+pub struct Stack<E = ()> {
     inner: Arc<Inner<E>>,
     base_path: String,
 }
 
-impl<E> Clone for Server<E> {
+
+impl<E> Clone for Stack<E> {
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),
@@ -720,13 +614,13 @@ impl<E> Clone for Server<E> {
     }
 }
 
-impl<E> Default for Server<E> {
+impl<E> Default for Stack<E> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<E> Server<E> {
+impl<E> Stack<E> {
     pub fn new() -> Self {
         Self::with_router(RouterKind::Smart)
     }
@@ -761,7 +655,7 @@ impl<E> Server<E> {
     /// views. `None` (the default) disables it: like Hono, there is no
     /// built-in limit, so long handlers keep working until a server
     /// opts in. The core owns no timer; adapters enforce the budget
-    /// (see [`Server::dispatch_with_timer`]).
+    /// (see [`Stack::dispatch_with_timer`]).
     pub fn timeout(&self, timeout: Option<Duration>) -> Self {
         *self.inner.timeout.lock_recover() = timeout;
         self.clone()
@@ -852,7 +746,7 @@ impl<E> Server<E> {
     /// are now (later registrations on the sub-app do not appear). The
     /// sub-app's `on_error` becomes the error boundary for its routes;
     /// its `not_found` is not carried over.
-    pub fn route(&self, prefix: &str, sub: &Server<E>) -> Self {
+    pub fn route(&self, prefix: &str, sub: &Stack<E>) -> Self {
         self.try_route(prefix, sub)
             .unwrap_or_else(|error| panic!("{error}"));
         self.clone()
@@ -861,7 +755,7 @@ impl<E> Server<E> {
     pub fn try_route(
         &self,
         prefix: &str,
-        sub: &Server<E>,
+        sub: &Stack<E>,
     ) -> std::result::Result<(), UnsupportedPath> {
         let target = self.base_path(prefix);
         let sub_error = sub.inner.on_error.lock_recover().clone();
@@ -951,7 +845,7 @@ impl<E> Server<E> {
         }
     }
 
-    /// Alias for [`Server::dispatch`], the WinterCG fetch shape.
+    /// Alias for [`Stack::dispatch`], the WinterCG fetch shape.
     pub async fn fetch(&self, req: Request, env: Arc<E>) -> Response
     where
         E: Send + Sync + 'static,
@@ -1085,8 +979,8 @@ mod tests {
         token: String,
     }
 
-    fn app() -> Server<Env> {
-        let app = Server::new();
+    fn app() -> Stack<Env> {
+        let app = Stack::new();
         app.use_("/*", |c: Context<Env>, next: Next<Env>| async move {
             let after = c.clone();
             let response = next.run(c).await;
@@ -1123,7 +1017,7 @@ mod tests {
             let body = c.req.json()?;
             Ok(c.json(&json!({ "created": body["title"] }), 201))
         });
-        let books = Server::new();
+        let books = Stack::new();
         books.get("/:id", |c: Context<Env>, _next: Next<Env>| async move {
             Ok(c.text(format!("book {}", c.req.param("id").unwrap_or("")), 200))
         });
@@ -1236,7 +1130,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_handler_can_return_a_streamed_body() {
-        let app = Server::<Env>::new();
+        let app = Stack::<Env>::new();
         app.get("/stream", |c: Context<Env>, _next: Next<Env>| async move {
             let chunks = futures_util::stream::iter(vec![
                 Ok::<bytes::Bytes, String>("one".into()),
@@ -1258,7 +1152,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_streamed_request_body_is_read_through_read_text() {
-        let app = Server::<Env>::new();
+        let app = Stack::<Env>::new();
         app.post("/echo", |c: Context<Env>, _next: Next<Env>| async move {
             let body = c.req.read_text().await?;
             Ok(c.text(body, 200))
@@ -1290,7 +1184,7 @@ mod tests {
 
     #[tokio::test]
     async fn handler_timeout_returns_504_and_fast_handlers_are_unaffected() {
-        let app = Server::<Env>::new();
+        let app = Stack::<Env>::new();
         assert_eq!(app.timeout_duration(), None);
         app.timeout(Some(Duration::from_millis(20)));
         assert_eq!(app.timeout_duration(), Some(Duration::from_millis(20)));
@@ -1326,7 +1220,7 @@ mod tests {
         assert_eq!(res.text(), "ok");
 
         // A timeout error raised by a handler bypasses on_error.
-        let app = Server::<Env>::new();
+        let app = Stack::<Env>::new();
         app.get("/slow", |_c: Context<Env>, _next: Next<Env>| async move {
             Err(Error::timeout())
         });

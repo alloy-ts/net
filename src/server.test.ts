@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vite-plus/test";
-import { Server, Response, File } from "./main.ts";
+import { Stack, Response, File } from "./main.ts";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { spawn } from "node:child_process";
@@ -8,13 +8,12 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 
-describe("Rocket Server", () => {
+describe("Rocket Stack", () => {
   test("static, dynamic, async method, wildcard, redirect, file and fallback routes over HTTP", async () => {
     const dir = await mkdtemp(join(tmpdir(), "alloy-server-"));
     const icon = join(dir, "favicon.ico");
     await writeFile(icon, new Uint8Array([0, 255, 1]));
-    const server = new Server({
-      port: 0,
+    const stack = new Stack({
       routes: {
         "/api/status": new Response("healthy", { status: 201, headers: { "x-test": "static" } }),
         "/users/:id": (req) => new Response(`Hello User ${req.params["id"]}!`),
@@ -32,6 +31,7 @@ describe("Rocket Server", () => {
       },
       fetch: (req) => new Response(new URL(req.url).pathname, { status: 404 }),
     });
+    const server = stack.serve({ port: 0 });
     try {
       const port = await server.start();
       expect(port).toBeGreaterThan(0);
@@ -68,13 +68,13 @@ describe("Rocket Server", () => {
       await rm(dir, { recursive: true, force: true });
     }
     expect(server.listening).toBe(false);
-    await server.serve();
+    await server.start();
     await server.stop();
   });
   test("bind failure rejects and stop releases the port", async () => {
-    const first = new Server({ port: 0 });
+    const first = new Stack().serve({ port: 0 });
     await first.start();
-    const second = new Server({ port: first.port });
+    const second = new Stack().serve({ port: first.port });
     try {
       await expect(second.start()).rejects.toThrow();
     } finally {
@@ -88,8 +88,8 @@ describe("Rocket Server", () => {
 
 test("the packaged Rocket server keeps a standalone Node process alive", async () => {
   const entry = fileURLToPath(new URL("../dist/index.mjs", import.meta.url));
-  const script = `import { Server, Response } from ${JSON.stringify(entry)};
-    const server = new Server({ port: 0, routes: { "/": new Response("alive") } });
+  const script = `import { Stack, Response } from ${JSON.stringify(entry)};
+    const server = new Stack({ routes: { "/": new Response("alive") } }).serve({ port: 0 });
     console.log(await server.start());`;
   const child = spawn(process.execPath, ["--input-type=module", "-e", script], {
     stdio: ["ignore", "pipe", "pipe"],

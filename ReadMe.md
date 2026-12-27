@@ -1,6 +1,8 @@
 # @alloy-ts/net
 
-A Hono-style HTTP server implemented in Rust. One platform-free core
+Application defines, stack routes, server listens, client calls.
+A Hono-style stack implemented in Rust; the server is the listener
+hosting it, the client is the same stack over a fetch transport. One platform-free core
 runs in three places: as a native Rust server, inside Node through
 N-API, and as a Cloudflare Worker compiled to WebAssembly.
 
@@ -15,11 +17,11 @@ the outside depend inward on the core; the core never imports them.
         ┌─────────────────────────────────────────────┐
         │  Adapters (transport + timers)              │
         │                                             │
-        │   NAPI JS Server   Axum native   Worker     │
+        │   NAPI JS Stack   Axum native   Worker     │
         │        │               │          (wasm32)  │
         │        └───────┬───────┴──────────┘         │
         │                ▼                            │
-        │  Core: net::Server                          │
+        │  Core: net::Stack                          │
         │  routing · middleware onion · Context       │
         │  dispatch · handler timeout                 │
         └─────────────────────────────────────────────┘
@@ -29,7 +31,7 @@ the outside depend inward on the core; the core never imports them.
   routing, middleware, `Context`, dispatch, and the handler-timeout
   budget. No platform dependencies — it compiles for
   `wasm32-unknown-unknown`, which is the proof.
-- **Adapters** supply transport and timers: the NAPI `Server` class
+- **Adapters** supply transport and timers: the NAPI `Stack` class
   for Node, an Axum listener for native Rust, and a
   `#[event(fetch)]` entry for Cloudflare Workers.
 - JavaScript/TypeScript source lives downstream with whoever uses
@@ -42,14 +44,14 @@ See [Servers and adapters](docs/server.md) and
 
 ```rust
 use alloy_net::middleware::{cors, logger, secure_headers, CorsOptions, SecureHeadersOptions};
-use alloy_net::net::{Context, Next, Server};
+use alloy_net::net::{Context, Next, Stack};
 
 #[derive(Default)]
 struct Env;
 
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
-    let app = Server::new();
+    let app = Stack::new();
     let stack = logger(|line| eprintln!("{line}"))
         .then(cors(CorsOptions::default()))
         .then(secure_headers(SecureHeadersOptions::default()));
@@ -71,25 +73,26 @@ cargo run --example static_server   # static files, [dir] arg, PORT env
 ## Quick start: JavaScript
 
 ```ts
-import { Server, net } from "@alloy-ts/net";
+import { Stack, net } from "@alloy-ts/net";
 
-const app = new Server({ port: 3000, timeoutMs: 5000 });
+const app = new Stack({ timeoutMs: 5000 });
 app.use("/*", net.cors({ origin: "https://example.com" }));
 app.use("/*", net.secureHeaders());
 app.get("/ping", (c) => c.text("pong"));
 app.get("/posts/:id", (c) => c.text(c.req.param("id")));
 app.post("/posts", async (c) => c.json({ created: (await c.req.json()).title }, 201));
-await app.start();
+await app.serve({ port: 3000 }).start();
 ```
 
 The API mirrors Hono: `use`/`get`/`post`/`put`/`patch`/`delete`/
 `all`/`on`, `route`, `basePath`, `mount`, `notFound`, `onError`,
 `request()` for in-process tests, `fetch()` as a Fetch handler, and
-`start()` for the native listener (port/host in constructor
-options). `c.req.raw` is a real Web `Request`; the exported
+`app.serve({port, host})` returns a `Server` listener;
+`await server.start()` binds it. `new Client({baseUrl, middleware})`
+is the caller half: a stack whose innermost handler is fetch. `c.req.raw` is a real Web `Request`; the exported
 `Request`/`Response`/`File`/`Blob` are subclasses of the global
 built-ins, defined in Rust. All native exports also live under the
-`net` namespace (`net.Server`, `net.cors`, …).
+`net` namespace (`net.Stack`, `net.cors`, …).
 
 Build the native package first, then run the example:
 
@@ -128,7 +131,7 @@ Opt-in, off by default. A handler that exceeds the budget gets a
 `504 Gateway Timeout` and its late result is discarded:
 
 - Rust: `app.timeout(Some(Duration::from_secs(5)))`
-- JavaScript: `new Server({ timeoutMs: 5000 })`
+- JavaScript: `new Stack({ timeoutMs: 5000 })`
 
 ## Bodies and streaming
 

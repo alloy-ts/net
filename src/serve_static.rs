@@ -127,7 +127,7 @@ pub fn serve_static<E: Send + Sync + 'static>(root: impl Into<PathBuf>) -> Middl
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::net::{Next, Request, Server};
+    use crate::net::{Next, Request, Stack};
     use std::sync::Arc;
 
     #[tokio::test]
@@ -140,7 +140,7 @@ mod tests {
         std::fs::write(dir.join("index.html"), "<h1>hi</h1>").unwrap();
         std::fs::write(dir.join("data.json"), "{}").unwrap();
 
-        let app = Server::new();
+        let app = Stack::new();
         app.layer("/*", serve_static(dir.clone()));
         app.get("/*", |c: Context<()>, _next: Next<()>| async move {
             Ok(c.text("missing", 404))

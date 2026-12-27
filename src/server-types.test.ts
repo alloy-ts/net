@@ -1,10 +1,10 @@
 /**
  * Compile-time assertions against the *generated* declarations.
  *
- * `Server` is re-exported straight from the NAPI loader (`../dist/index.js`
+ * `Stack` is re-exported straight from the NAPI loader (`../dist/index.js`
  * via `main.ts`). Its handler signatures, the inline `Context` shape and the
  * `fetch`/`request` return types all come from `#[napi(ts_args_type / ...)]`
- * overrides in `src/server.rs` — Rust is the only declaration source, and no
+ * overrides in `src/stack.rs` — Rust is the only declaration source, and no
  * type is declared in TypeScript here.
  *
  * `vp check` only lints/formats and `tsconfig.json` excludes `*.test.ts`, so
@@ -18,13 +18,13 @@
  */
 import { expect, test } from "vite-plus/test";
 import * as native from "../dist/index.js";
-import { Response, Server } from "./main.ts";
+import { Response, Server, Stack, net } from "./main.ts";
 
 function generatedDeclarationAssertions(): void {
-  const server = new Server();
+  const stack = new Stack();
 
   // Chained registration with a typed context and `next`.
-  server
+  stack
     .get("/users/:id", async (c, next) => {
       const id: string | undefined = c.req.param("id");
       void id;
@@ -34,7 +34,7 @@ function generatedDeclarationAssertions(): void {
     .post("/users", (c) => c.text("created"));
 
   // The inline Context exposes typed members, not `unknown`/`any`.
-  server.get("/ctx", (c) => {
+  stack.get("/ctx", (c) => {
     const all: Record<string, string> = c.req.param();
     const page: string | undefined = c.req.query("page");
     const method: string = c.req.method;
@@ -49,19 +49,19 @@ function generatedDeclarationAssertions(): void {
   });
 
   // `use` accepts both a path and a bare middleware; `on` takes method lists.
-  server.use("/auth/*", async (_c, next) => {
+  stack.use("/auth/*", async (_c, next) => {
     await next();
   });
-  server.use(async (_c, next) => {
+  stack.use(async (_c, next) => {
     await next();
   });
-  server.on("PURGE", "/cache", (c) => c.text("PURGE"));
-  server.notFound((c) => c.text("missing", 404));
-  server.onError((err, c) => c.text(String(err)));
+  stack.on("PURGE", "/cache", (c) => c.text("PURGE"));
+  stack.notFound((c) => c.text("missing", 404));
+  stack.onError((err, c) => c.text(String(err)));
 
   // Generated `ts_return_type`: fetch/request resolve to a web Response.
-  const fromRequest: Promise<globalThis.Response> = server.request("/typed/7");
-  const fromFetch: Promise<globalThis.Response> = server.fetch(
+  const fromRequest: Promise<globalThis.Response> = stack.request("/typed/7");
+  const fromFetch: Promise<globalThis.Response> = stack.fetch(
     new Request("http://localhost/typed/7"),
   );
   void fromRequest;
@@ -77,9 +77,9 @@ function generatedDeclarationAssertions(): void {
   // -------------------------------------------------------------------------
 
   // @ts-expect-error a path must be a string
-  server.get(123);
+  stack.get(123);
 
-  server.get("/nope", (c) => {
+  stack.get("/nope", (c) => {
     // @ts-expect-error param() takes a string key, not a number
     c.req.param(42);
     return c.text("ok");
@@ -91,16 +91,25 @@ function generatedDeclarationAssertions(): void {
 // next line). `Parameters<...>["length"]` is `2 | 3` for
 // `path, handler, extra?`; a variadic `...middleware` would widen it to
 // `number` and this assignment would fail to compile.
-type RouteArgs = Parameters<Server["get"]>;
+type RouteArgs = Parameters<Stack["get"]>;
 type RouteArity = RouteArgs["length"];
 const routeArity: 2 | 3 = null as unknown as RouteArity;
 void routeArity;
 
 void generatedDeclarationAssertions;
 
-test("Server is the native constructor, not a wrapper", () => {
-  expect(Server).toBe(native.net.Server);
-  expect(new Server()).toBeInstanceOf(native.net.Server);
+test("Stack is the native constructor, not a wrapper", () => {
+  expect(Stack).toBe(native.net.Stack);
+  expect(new Stack()).toBeInstanceOf(native.net.Stack);
+});
+
+test("Server is the listener hosting a stack, not an alias", () => {
+  expect(Server).not.toBe(Stack);
+  expect(net.Server).toBe(Server);
+  const server = new Server(new Stack(), { port: 0 });
+  expect(server).toBeInstanceOf(Server);
+  expect(server.listening).toBe(false);
+  expect(new Stack().serve({ port: 0 })).toBeInstanceOf(Server);
 });
 
 test("the public Response facade is still constructible", () => {

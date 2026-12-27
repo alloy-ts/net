@@ -1,4 +1,4 @@
-//! NAPI `Server` class: a registration shim over [`crate::net::Server`].
+//! NAPI `Stack` class: a registration shim over [`crate::net::Stack`].
 //!
 //! Routing, middleware composition and dispatch semantics live in the
 //! platform-free core, shared with Rust-native handlers and the future
@@ -290,7 +290,7 @@ impl net::ErrorHandler<JsEnv> for JsErrorHandler {
             {
                 Ok(response) => response,
                 Err(error) if error.is_timeout() => net::Response::gateway_timeout(),
-                Err(_) => net::Response::new(500, b"Internal Server Error".to_vec())
+                Err(_) => net::Response::new(500, b"Internal Stack Error".to_vec())
                     .header("content-type", "text/plain; charset=UTF-8"),
             }
         })
@@ -319,11 +319,11 @@ fn state_response(state: &JsState) -> net::Response {
 }
 
 struct Inner {
-    host: String,
-    configured_port: u16,
+    host: StdMutex<String>,
+    configured_port: AtomicU16,
     bound_port: AtomicU16,
     listening: AtomicBool,
-    net: net::Server<JsEnv>,
+    net: net::Stack<JsEnv>,
     not_found_js: StdMutex<Option<Arc<JsHandler>>>,
     pending: Arc<PendingRegistry>,
     get_path: StdMutex<Option<UserFn>>,
@@ -348,7 +348,7 @@ struct Running {
 struct View {
     inner: Arc<Inner>,
     /// Registration view into the shared core route table.
-    net: net::Server<JsEnv>,
+    net: net::Stack<JsEnv>,
     path: StdMutex<String>,
 }
 
@@ -395,6 +395,14 @@ pub fn sse_frame(options: Option<SseFrameOptions>) -> Buffer {
     Buffer::from(event.encode())
 }
 
+#[napi(namespace = "net")]
+pub struct Stack {
+    view: View,
+}
+
+/// The server: listener hosting a stack. Stack routes, server listens.
+/// One listener state per stack for now (shared Inner); a stack may be
+/// wrapped by successive servers, not simultaneous listeners.
 #[napi(namespace = "net")]
 pub struct Server {
     view: View,
@@ -582,15 +590,15 @@ pub fn logger_middleware(sink: Option<Function<String, ()>>) -> Result<Middlewar
 }
 
 #[napi(namespace = "net")]
-impl Server {
+impl Stack {
     #[napi(
         constructor,
-        ts_args_type = "options?: { strict?: boolean; port?: number; host?: string; router?: unknown; getPath?: (req: any) => string; routes?: Record<string, unknown>; fetch?: unknown; timeoutMs?: number; timeout?: number }"
+        ts_args_type = "options?: { strict?: boolean; router?: unknown; getPath?: (req: any) => string; routes?: Record<string, unknown>; fetch?: unknown; timeoutMs?: number; timeout?: number }"
     )]
     pub fn new(env: Env, options: Option<Object>) -> Result<Self> {
         let mut strict = true;
-        let mut port = 3000u16;
-        let mut host = "127.0.0.1".to_owned();
+        let port = 3000u16;
+        let host = "127.0.0.1".to_owned();
         let mut router_kind = net::RouterKind::Smart;
         let mut get_path = None;
         let mut timeout = None;
@@ -599,12 +607,6 @@ impl Server {
         if let Some(options) = options {
             if let Ok(value) = options.get_named_property::<bool>("strict") {
                 strict = value;
-            }
-            if let Ok(value) = options.get_named_property::<u16>("port") {
-                port = value;
-            }
-            if let Ok(value) = options.get_named_property::<String>("host") {
-                host = value;
             }
             if let Ok(value) = options.get_named_property::<Unknown>("router")
                 && is_defined(&value)
@@ -655,12 +657,12 @@ impl Server {
                 legacy_fetch = Some(store_fn(&env, value)?);
             }
         }
-        let net_server = net::Server::with_router(router_kind);
+        let net_server = net::Stack::with_router(router_kind);
         net_server.strict(strict);
         net_server.timeout(timeout);
         let inner = Arc::new(Inner {
-            host,
-            configured_port: port,
+            host: StdMutex::new(host),
+            configured_port: AtomicU16::new(port),
             bound_port: AtomicU16::new(port),
             listening: AtomicBool::new(false),
             net: net_server.clone(),
@@ -683,29 +685,9 @@ impl Server {
         })
     }
 
-    #[napi(getter)]
-    pub fn host(&self) -> String {
-        self.view.inner.host.clone()
-    }
-
-    #[napi(getter)]
-    pub fn port(&self) -> u16 {
-        let bound = self.view.inner.bound_port.load(Ordering::SeqCst);
-        if bound == 0 {
-            self.view.inner.configured_port
-        } else {
-            bound
-        }
-    }
-
-    #[napi(getter)]
-    pub fn listening(&self) -> bool {
-        self.view.inner.listening.load(Ordering::SeqCst)
-    }
-
     #[napi(
         ts_args_type = "path: string, handler: (c: { req: { param(name: string): string | undefined; param(): Record<string, string>; query(name: string): string | undefined; query(): Record<string, string>; header(name: string): string | undefined; header(): Record<string, string>; method: string; url: string; path: string; raw: globalThis.Request; text(): Promise<string>; json(): Promise<unknown>; arrayBuffer(): Promise<ArrayBuffer>; blob(): Promise<Blob>; formData(): Promise<FormData> }; env: Record<string, unknown>; executionCtx: unknown; finalized: boolean; text(body: string, status?: number): globalThis.Response; json(value: unknown, status?: number): globalThis.Response; html(body: string, status?: number): globalThis.Response; body(data: string | ReadableStream, status?: number, headers?: Record<string, string>): globalThis.Response; redirect(url: string, status?: number): globalThis.Response; status(code: number): typeof c; header(name: string, value: string, options?: { append?: boolean }): typeof c; set(key: string, value: unknown): void; get(key: string): unknown; notFound(): globalThis.Response; res(): globalThis.Response }, next: () => Promise<void>) => globalThis.Response | Promise<globalThis.Response> | void | Promise<void>, extra?: typeof handler",
-        ts_return_type = "Server"
+        ts_return_type = "Stack"
     )]
     pub fn get(
         &self,
@@ -719,7 +701,7 @@ impl Server {
 
     #[napi(
         ts_args_type = "path: string, handler: (c: { req: { param(name: string): string | undefined; param(): Record<string, string>; query(name: string): string | undefined; query(): Record<string, string>; header(name: string): string | undefined; header(): Record<string, string>; method: string; url: string; path: string; raw: globalThis.Request; text(): Promise<string>; json(): Promise<unknown>; arrayBuffer(): Promise<ArrayBuffer>; blob(): Promise<Blob>; formData(): Promise<FormData> }; env: Record<string, unknown>; executionCtx: unknown; finalized: boolean; text(body: string, status?: number): globalThis.Response; json(value: unknown, status?: number): globalThis.Response; html(body: string, status?: number): globalThis.Response; body(data: string | ReadableStream, status?: number, headers?: Record<string, string>): globalThis.Response; redirect(url: string, status?: number): globalThis.Response; status(code: number): typeof c; header(name: string, value: string, options?: { append?: boolean }): typeof c; set(key: string, value: unknown): void; get(key: string): unknown; notFound(): globalThis.Response; res(): globalThis.Response }, next: () => Promise<void>) => globalThis.Response | Promise<globalThis.Response> | void | Promise<void>, extra?: typeof handler",
-        ts_return_type = "Server"
+        ts_return_type = "Stack"
     )]
     pub fn post(
         &self,
@@ -733,7 +715,7 @@ impl Server {
 
     #[napi(
         ts_args_type = "path: string, handler: (c: { req: { param(name: string): string | undefined; param(): Record<string, string>; query(name: string): string | undefined; query(): Record<string, string>; header(name: string): string | undefined; header(): Record<string, string>; method: string; url: string; path: string; raw: globalThis.Request; text(): Promise<string>; json(): Promise<unknown>; arrayBuffer(): Promise<ArrayBuffer>; blob(): Promise<Blob>; formData(): Promise<FormData> }; env: Record<string, unknown>; executionCtx: unknown; finalized: boolean; text(body: string, status?: number): globalThis.Response; json(value: unknown, status?: number): globalThis.Response; html(body: string, status?: number): globalThis.Response; body(data: string | ReadableStream, status?: number, headers?: Record<string, string>): globalThis.Response; redirect(url: string, status?: number): globalThis.Response; status(code: number): typeof c; header(name: string, value: string, options?: { append?: boolean }): typeof c; set(key: string, value: unknown): void; get(key: string): unknown; notFound(): globalThis.Response; res(): globalThis.Response }, next: () => Promise<void>) => globalThis.Response | Promise<globalThis.Response> | void | Promise<void>, extra?: typeof handler",
-        ts_return_type = "Server"
+        ts_return_type = "Stack"
     )]
     pub fn put(
         &self,
@@ -747,7 +729,7 @@ impl Server {
 
     #[napi(
         ts_args_type = "path: string, handler: (c: { req: { param(name: string): string | undefined; param(): Record<string, string>; query(name: string): string | undefined; query(): Record<string, string>; header(name: string): string | undefined; header(): Record<string, string>; method: string; url: string; path: string; raw: globalThis.Request; text(): Promise<string>; json(): Promise<unknown>; arrayBuffer(): Promise<ArrayBuffer>; blob(): Promise<Blob>; formData(): Promise<FormData> }; env: Record<string, unknown>; executionCtx: unknown; finalized: boolean; text(body: string, status?: number): globalThis.Response; json(value: unknown, status?: number): globalThis.Response; html(body: string, status?: number): globalThis.Response; body(data: string | ReadableStream, status?: number, headers?: Record<string, string>): globalThis.Response; redirect(url: string, status?: number): globalThis.Response; status(code: number): typeof c; header(name: string, value: string, options?: { append?: boolean }): typeof c; set(key: string, value: unknown): void; get(key: string): unknown; notFound(): globalThis.Response; res(): globalThis.Response }, next: () => Promise<void>) => globalThis.Response | Promise<globalThis.Response> | void | Promise<void>, extra?: typeof handler",
-        ts_return_type = "Server"
+        ts_return_type = "Stack"
     )]
     pub fn delete(
         &self,
@@ -761,7 +743,7 @@ impl Server {
 
     #[napi(
         ts_args_type = "path: string, handler: (c: { req: { param(name: string): string | undefined; param(): Record<string, string>; query(name: string): string | undefined; query(): Record<string, string>; header(name: string): string | undefined; header(): Record<string, string>; method: string; url: string; path: string; raw: globalThis.Request; text(): Promise<string>; json(): Promise<unknown>; arrayBuffer(): Promise<ArrayBuffer>; blob(): Promise<Blob>; formData(): Promise<FormData> }; env: Record<string, unknown>; executionCtx: unknown; finalized: boolean; text(body: string, status?: number): globalThis.Response; json(value: unknown, status?: number): globalThis.Response; html(body: string, status?: number): globalThis.Response; body(data: string | ReadableStream, status?: number, headers?: Record<string, string>): globalThis.Response; redirect(url: string, status?: number): globalThis.Response; status(code: number): typeof c; header(name: string, value: string, options?: { append?: boolean }): typeof c; set(key: string, value: unknown): void; get(key: string): unknown; notFound(): globalThis.Response; res(): globalThis.Response }, next: () => Promise<void>) => globalThis.Response | Promise<globalThis.Response> | void | Promise<void>, extra?: typeof handler",
-        ts_return_type = "Server"
+        ts_return_type = "Stack"
     )]
     pub fn query(
         &self,
@@ -775,7 +757,7 @@ impl Server {
 
     #[napi(
         ts_args_type = "path: string, handler: (c: { req: { param(name: string): string | undefined; param(): Record<string, string>; query(name: string): string | undefined; query(): Record<string, string>; header(name: string): string | undefined; header(): Record<string, string>; method: string; url: string; path: string; raw: globalThis.Request; text(): Promise<string>; json(): Promise<unknown>; arrayBuffer(): Promise<ArrayBuffer>; blob(): Promise<Blob>; formData(): Promise<FormData> }; env: Record<string, unknown>; executionCtx: unknown; finalized: boolean; text(body: string, status?: number): globalThis.Response; json(value: unknown, status?: number): globalThis.Response; html(body: string, status?: number): globalThis.Response; body(data: string | ReadableStream, status?: number, headers?: Record<string, string>): globalThis.Response; redirect(url: string, status?: number): globalThis.Response; status(code: number): typeof c; header(name: string, value: string, options?: { append?: boolean }): typeof c; set(key: string, value: unknown): void; get(key: string): unknown; notFound(): globalThis.Response; res(): globalThis.Response }, next: () => Promise<void>) => globalThis.Response | Promise<globalThis.Response> | void | Promise<void>, extra?: typeof handler",
-        ts_return_type = "Server"
+        ts_return_type = "Stack"
     )]
     pub fn patch(
         &self,
@@ -789,7 +771,7 @@ impl Server {
 
     #[napi(
         ts_args_type = "path: string, handler: (c: { req: { param(name: string): string | undefined; param(): Record<string, string>; query(name: string): string | undefined; query(): Record<string, string>; header(name: string): string | undefined; header(): Record<string, string>; method: string; url: string; path: string; raw: globalThis.Request; text(): Promise<string>; json(): Promise<unknown>; arrayBuffer(): Promise<ArrayBuffer>; blob(): Promise<Blob>; formData(): Promise<FormData> }; env: Record<string, unknown>; executionCtx: unknown; finalized: boolean; text(body: string, status?: number): globalThis.Response; json(value: unknown, status?: number): globalThis.Response; html(body: string, status?: number): globalThis.Response; body(data: string | ReadableStream, status?: number, headers?: Record<string, string>): globalThis.Response; redirect(url: string, status?: number): globalThis.Response; status(code: number): typeof c; header(name: string, value: string, options?: { append?: boolean }): typeof c; set(key: string, value: unknown): void; get(key: string): unknown; notFound(): globalThis.Response; res(): globalThis.Response }, next: () => Promise<void>) => globalThis.Response | Promise<globalThis.Response> | void | Promise<void>, extra?: typeof handler",
-        ts_return_type = "Server"
+        ts_return_type = "Stack"
     )]
     pub fn options(
         &self,
@@ -803,7 +785,7 @@ impl Server {
 
     #[napi(
         ts_args_type = "path: string, handler: (c: { req: { param(name: string): string | undefined; param(): Record<string, string>; query(name: string): string | undefined; query(): Record<string, string>; header(name: string): string | undefined; header(): Record<string, string>; method: string; url: string; path: string; raw: globalThis.Request; text(): Promise<string>; json(): Promise<unknown>; arrayBuffer(): Promise<ArrayBuffer>; blob(): Promise<Blob>; formData(): Promise<FormData> }; env: Record<string, unknown>; executionCtx: unknown; finalized: boolean; text(body: string, status?: number): globalThis.Response; json(value: unknown, status?: number): globalThis.Response; html(body: string, status?: number): globalThis.Response; body(data: string | ReadableStream, status?: number, headers?: Record<string, string>): globalThis.Response; redirect(url: string, status?: number): globalThis.Response; status(code: number): typeof c; header(name: string, value: string, options?: { append?: boolean }): typeof c; set(key: string, value: unknown): void; get(key: string): unknown; notFound(): globalThis.Response; res(): globalThis.Response }, next: () => Promise<void>) => globalThis.Response | Promise<globalThis.Response> | void | Promise<void>, extra?: typeof handler",
-        ts_return_type = "Server"
+        ts_return_type = "Stack"
     )]
     pub fn head(
         &self,
@@ -817,7 +799,7 @@ impl Server {
 
     #[napi(
         ts_args_type = "path: string, handler: (c: { req: { param(name: string): string | undefined; param(): Record<string, string>; query(name: string): string | undefined; query(): Record<string, string>; header(name: string): string | undefined; header(): Record<string, string>; method: string; url: string; path: string; raw: globalThis.Request; text(): Promise<string>; json(): Promise<unknown>; arrayBuffer(): Promise<ArrayBuffer>; blob(): Promise<Blob>; formData(): Promise<FormData> }; env: Record<string, unknown>; executionCtx: unknown; finalized: boolean; text(body: string, status?: number): globalThis.Response; json(value: unknown, status?: number): globalThis.Response; html(body: string, status?: number): globalThis.Response; body(data: string | ReadableStream, status?: number, headers?: Record<string, string>): globalThis.Response; redirect(url: string, status?: number): globalThis.Response; status(code: number): typeof c; header(name: string, value: string, options?: { append?: boolean }): typeof c; set(key: string, value: unknown): void; get(key: string): unknown; notFound(): globalThis.Response; res(): globalThis.Response }, next: () => Promise<void>) => globalThis.Response | Promise<globalThis.Response> | void | Promise<void>, extra?: typeof handler",
-        ts_return_type = "Server"
+        ts_return_type = "Stack"
     )]
     pub fn all(
         &self,
@@ -831,7 +813,7 @@ impl Server {
 
     #[napi(
         ts_args_type = "method: string | string[], path: string | string[], handler: (c: { req: { param(name: string): string | undefined; param(): Record<string, string>; query(name: string): string | undefined; query(): Record<string, string>; header(name: string): string | undefined; header(): Record<string, string>; method: string; url: string; path: string; raw: globalThis.Request; text(): Promise<string>; json(): Promise<unknown>; arrayBuffer(): Promise<ArrayBuffer>; blob(): Promise<Blob>; formData(): Promise<FormData> }; env: Record<string, unknown>; executionCtx: unknown; finalized: boolean; text(body: string, status?: number): globalThis.Response; json(value: unknown, status?: number): globalThis.Response; html(body: string, status?: number): globalThis.Response; body(data: string | ReadableStream, status?: number, headers?: Record<string, string>): globalThis.Response; redirect(url: string, status?: number): globalThis.Response; status(code: number): typeof c; header(name: string, value: string, options?: { append?: boolean }): typeof c; set(key: string, value: unknown): void; get(key: string): unknown; notFound(): globalThis.Response; res(): globalThis.Response }, next: () => Promise<void>) => globalThis.Response | Promise<globalThis.Response> | void | Promise<void>, extra?: typeof handler",
-        ts_return_type = "Server"
+        ts_return_type = "Stack"
     )]
     pub fn on(
         &self,
@@ -863,7 +845,7 @@ impl Server {
     #[napi(
         js_name = "use",
         ts_args_type = "...args: [path: string, middleware: (c: { req: { param(name: string): string | undefined; param(): Record<string, string>; query(name: string): string | undefined; query(): Record<string, string>; header(name: string): string | undefined; header(): Record<string, string>; method: string; url: string; path: string; raw: globalThis.Request; text(): Promise<string>; json(): Promise<unknown>; arrayBuffer(): Promise<ArrayBuffer>; blob(): Promise<Blob>; formData(): Promise<FormData> }; env: Record<string, unknown>; executionCtx: unknown; finalized: boolean; text(body: string, status?: number): globalThis.Response; json(value: unknown, status?: number): globalThis.Response; html(body: string, status?: number): globalThis.Response; body(data: string | ReadableStream, status?: number, headers?: Record<string, string>): globalThis.Response; redirect(url: string, status?: number): globalThis.Response; status(code: number): typeof c; header(name: string, value: string, options?: { append?: boolean }): typeof c; set(key: string, value: unknown): void; get(key: string): unknown; notFound(): globalThis.Response; res(): globalThis.Response }, next: () => Promise<void>) => globalThis.Response | Promise<globalThis.Response> | void | Promise<void>] | [middleware: (c: { req: { param(name: string): string | undefined; param(): Record<string, string>; query(name: string): string | undefined; query(): Record<string, string>; header(name: string): string | undefined; header(): Record<string, string>; method: string; url: string; path: string; raw: globalThis.Request; text(): Promise<string>; json(): Promise<unknown>; arrayBuffer(): Promise<ArrayBuffer>; blob(): Promise<Blob>; formData(): Promise<FormData> }; env: Record<string, unknown>; executionCtx: unknown; finalized: boolean; text(body: string, status?: number): globalThis.Response; json(value: unknown, status?: number): globalThis.Response; html(body: string, status?: number): globalThis.Response; body(data: string | ReadableStream, status?: number, headers?: Record<string, string>): globalThis.Response; redirect(url: string, status?: number): globalThis.Response; status(code: number): typeof c; header(name: string, value: string, options?: { append?: boolean }): typeof c; set(key: string, value: unknown): void; get(key: string): unknown; notFound(): globalThis.Response; res(): globalThis.Response }, next: () => Promise<void>) => globalThis.Response | Promise<globalThis.Response> | void | Promise<void>, extra?: (c: { req: { param(name: string): string | undefined; param(): Record<string, string>; query(name: string): string | undefined; query(): Record<string, string>; header(name: string): string | undefined; header(): Record<string, string>; method: string; url: string; path: string; raw: globalThis.Request; text(): Promise<string>; json(): Promise<unknown>; arrayBuffer(): Promise<ArrayBuffer>; blob(): Promise<Blob>; formData(): Promise<FormData> }; env: Record<string, unknown>; executionCtx: unknown; finalized: boolean; text(body: string, status?: number): globalThis.Response; json(value: unknown, status?: number): globalThis.Response; html(body: string, status?: number): globalThis.Response; body(data: string | ReadableStream, status?: number, headers?: Record<string, string>): globalThis.Response; redirect(url: string, status?: number): globalThis.Response; status(code: number): typeof c; header(name: string, value: string, options?: { append?: boolean }): typeof c; set(key: string, value: unknown): void; get(key: string): unknown; notFound(): globalThis.Response; res(): globalThis.Response }, next: () => Promise<void>) => globalThis.Response | Promise<globalThis.Response> | void | Promise<void>]",
-        ts_return_type = "Server"
+        ts_return_type = "Stack"
     )]
     pub fn use_(
         &self,
@@ -890,7 +872,7 @@ impl Server {
     }
 
     #[napi]
-    pub fn route(&self, path: String, app: ClassInstance<Server>) -> Result<Self> {
+    pub fn route(&self, path: String, app: ClassInstance<Stack>) -> Result<Self> {
         self.view
             .net
             .try_route(&path, &app.view.net)
@@ -911,7 +893,7 @@ impl Server {
 
     #[napi(
         ts_args_type = "handler: (c: { req: { param(name: string): string | undefined; param(): Record<string, string>; query(name: string): string | undefined; query(): Record<string, string>; header(name: string): string | undefined; header(): Record<string, string>; method: string; url: string; path: string; raw: globalThis.Request; text(): Promise<string>; json(): Promise<unknown>; arrayBuffer(): Promise<ArrayBuffer>; blob(): Promise<Blob>; formData(): Promise<FormData> }; env: Record<string, unknown>; executionCtx: unknown; finalized: boolean; text(body: string, status?: number): globalThis.Response; json(value: unknown, status?: number): globalThis.Response; html(body: string, status?: number): globalThis.Response; body(data: string | ReadableStream, status?: number, headers?: Record<string, string>): globalThis.Response; redirect(url: string, status?: number): globalThis.Response; status(code: number): typeof c; header(name: string, value: string, options?: { append?: boolean }): typeof c; set(key: string, value: unknown): void; get(key: string): unknown; notFound(): globalThis.Response; res(): globalThis.Response }) => globalThis.Response | Promise<globalThis.Response>",
-        ts_return_type = "Server"
+        ts_return_type = "Stack"
     )]
     pub fn not_found(&self, env: Env, handler: Unknown) -> Result<Self> {
         let handler = make_handler(&env, handler, &self.view.inner)?;
@@ -925,7 +907,7 @@ impl Server {
 
     #[napi(
         ts_args_type = "handler: (error: unknown, c: { req: { param(name: string): string | undefined; param(): Record<string, string>; query(name: string): string | undefined; query(): Record<string, string>; header(name: string): string | undefined; header(): Record<string, string>; method: string; url: string; path: string; raw: globalThis.Request; text(): Promise<string>; json(): Promise<unknown>; arrayBuffer(): Promise<ArrayBuffer>; blob(): Promise<Blob>; formData(): Promise<FormData> }; env: Record<string, unknown>; executionCtx: unknown; finalized: boolean; text(body: string, status?: number): globalThis.Response; json(value: unknown, status?: number): globalThis.Response; html(body: string, status?: number): globalThis.Response; body(data: string | ReadableStream, status?: number, headers?: Record<string, string>): globalThis.Response; redirect(url: string, status?: number): globalThis.Response; status(code: number): typeof c; header(name: string, value: string, options?: { append?: boolean }): typeof c; set(key: string, value: unknown): void; get(key: string): unknown; notFound(): globalThis.Response; res(): globalThis.Response }) => globalThis.Response | Promise<globalThis.Response>",
-        ts_return_type = "Server"
+        ts_return_type = "Stack"
     )]
     pub fn on_error(&self, env: Env, handler: Unknown) -> Result<Self> {
         let handler = make_handler(&env, handler, &self.view.inner)?;
@@ -1091,6 +1073,44 @@ impl Server {
         self.fetch(env, request, bindings, execution)
     }
 
+    /// Wrap this stack in a server (listener). Does not start it:
+    /// `await stack.serve({ port: 0 }).start()`.
+    #[napi(ts_args_type = "options?: { port?: number; host?: string }", ts_return_type = "Server")]
+    pub fn serve(&self, options: Option<Object>) -> Result<Server> {
+        Server::from_stack(self, options)
+    }
+}
+
+#[napi(namespace = "net")]
+impl Server {
+    #[napi(
+        constructor,
+        ts_args_type = "stack: Stack, options?: { port?: number; host?: string }"
+    )]
+    pub fn new(stack: ClassInstance<Stack>, options: Option<Object>) -> Result<Self> {
+        Self::from_stack(&stack, options)
+    }
+
+    #[napi(getter)]
+    pub fn host(&self) -> String {
+        self.view.inner.host.lock_recover().clone()
+    }
+
+    #[napi(getter)]
+    pub fn port(&self) -> u16 {
+        let bound = self.view.inner.bound_port.load(Ordering::SeqCst);
+        if bound == 0 {
+            self.view.inner.configured_port.load(Ordering::SeqCst)
+        } else {
+            bound
+        }
+    }
+
+    #[napi(getter)]
+    pub fn listening(&self) -> bool {
+        self.view.inner.listening.load(Ordering::SeqCst)
+    }
+
     #[napi]
     pub fn start<'env>(&self, env: &'env Env) -> Result<PromiseRaw<'env, u16>> {
         if self
@@ -1118,11 +1138,6 @@ impl Server {
     }
 
     #[napi]
-    pub fn serve<'env>(&self, env: &'env Env) -> Result<PromiseRaw<'env, u16>> {
-        self.start(env)
-    }
-
-    #[napi]
     pub fn stop<'env>(&self, env: &'env Env) -> Result<PromiseRaw<'env, ()>> {
         clear_timer(env, &self.view.inner);
         let inner = self.view.inner.clone();
@@ -1134,14 +1149,39 @@ impl Server {
 }
 
 impl Server {
-    /// Router for the local application. Other Axum routers can be merged into it.
-    pub fn into_router(&self) -> Router {
-        axum_router(self.view.inner.clone())
+    fn from_stack(stack: &Stack, options: Option<Object>) -> Result<Self> {
+        if let Some(options) = options {
+            if let Ok(value) = options.get_named_property::<u16>("port") {
+                stack
+                    .view
+                    .inner
+                    .configured_port
+                    .store(value, Ordering::SeqCst);
+                stack.view.inner.bound_port.store(value, Ordering::SeqCst);
+            }
+            if let Ok(value) = options.get_named_property::<String>("host") {
+                *stack.view.inner.host.lock_recover() = value;
+            }
+        }
+        Ok(Self {
+            view: View {
+                inner: stack.view.inner.clone(),
+                net: stack.view.net.clone(),
+                path: StdMutex::new(stack.view.path.lock_recover().clone()),
+            },
+        })
     }
 
     /// Start the local listener with additional Axum routes.
     pub async fn start_with_router(&self, extra: Router) -> Result<u16> {
         axum_start(self.view.inner.clone(), extra).await
+    }
+}
+
+impl Stack {
+    /// Router for the local application. Other Axum routers can be merged into it.
+    pub fn into_router(&self) -> Router {
+        axum_router(self.view.inner.clone())
     }
 
     fn clone_view(&self) -> Self {
@@ -2195,7 +2235,7 @@ fn to_static(value: Unknown) -> Unknown<'static> {
 
 fn dispatch_prepared(
     env: &Env,
-    server: &Server,
+    server: &Stack,
     mut prepared: Prepared,
     env_value: Option<Value>,
     execution: Option<JsRef>,
@@ -2438,7 +2478,7 @@ async fn call_legacy(
         })),
         "stream" => {
             let Some(stream) = streams.take(stream_id) else {
-                return Ok(Some(error_wire("Internal Server Error")));
+                return Ok(Some(error_wire("Internal Stack Error")));
             };
             Ok(Some(Wire {
                 status,
@@ -2450,7 +2490,7 @@ async fn call_legacy(
             }))
         }
         "miss" => Ok(None),
-        _ => Ok(Some(error_wire("Internal Server Error"))),
+        _ => Ok(Some(error_wire("Internal Stack Error"))),
     }
 }
 
@@ -2766,9 +2806,10 @@ async fn axum_start(inner: Arc<Inner>, extra: Router) -> Result<u16> {
     }
     let address = inner
         .host
+        .lock_recover()
         .parse::<std::net::IpAddr>()
         .map_err(|error| Error::from_reason(error.to_string()))?;
-    let listener = tokio::net::TcpListener::bind((address, inner.configured_port))
+    let listener = tokio::net::TcpListener::bind((address, inner.configured_port.load(Ordering::SeqCst)))
         .await
         .map_err(|error| Error::from_reason(error.to_string()))?;
     let bound = listener
@@ -2838,14 +2879,14 @@ async fn axum_dispatch(
             )
         })
         .collect();
-    let fallback_host = if inner.host.contains(':') {
+    let fallback_host = if inner.host.lock_recover().contains(':') {
         format!(
             "[{}]:{}",
-            inner.host,
+            inner.host.lock_recover(),
             inner.bound_port.load(Ordering::SeqCst)
         )
     } else {
-        format!("{}:{}", inner.host, inner.bound_port.load(Ordering::SeqCst))
+        format!("{}:{}", inner.host.lock_recover(), inner.bound_port.load(Ordering::SeqCst))
     };
     let authority = parts
         .headers

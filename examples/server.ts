@@ -11,13 +11,11 @@
  */
 import assert from "node:assert/strict";
 import { pathToFileURL } from "node:url";
-import { RegExpRouter, Server } from "../src/main.ts";
+import { RegExpRouter, Stack } from "../src/main.ts";
 
-export function createApp(port = Number(process.env.PORT ?? 3000)) {
-  const app = new Server({
+export function createApp() {
+  const app = new Stack({
     router: new RegExpRouter(),
-    port,
-    host: "127.0.0.1",
   });
 
   // Global middleware. The header is set after the handler has responded.
@@ -52,7 +50,7 @@ export function createApp(port = Number(process.env.PORT ?? 3000)) {
   });
   app.get("/raw", () => new Response("raw", { status: 200 }));
 
-  const books = new Server();
+  const books = new Stack();
   books.get("/:id", (c) => c.text(`book ${c.req.param("id")}`));
   app.route("/books", books);
 
@@ -72,7 +70,7 @@ export function createApp(port = Number(process.env.PORT ?? 3000)) {
 }
 
 /** Calls the routes above without opening a socket. */
-export async function demonstrate(app: Server): Promise<void> {
+export async function demonstrate(app: Stack): Promise<void> {
   const env = { TOKEN: "secret" };
   const ping = await app.request("/ping");
   console.log("GET /ping", ping.status, await ping.text(), ping.headers.get("x-after"));
@@ -151,6 +149,7 @@ if (invoked) {
   if (process.env.EXAMPLE_SMOKE === "1") {
     process.exit(0);
   }
-  const port = await app.start();
-  console.log(`listening on http://${app.host}:${port}`);
+  const server = app.serve({ port: Number(process.env.PORT ?? 3000), host: "127.0.0.1" });
+  const port = await server.start();
+  console.log(`listening on http://${server.host}:${port}`);
 }

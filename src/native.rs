@@ -1,4 +1,4 @@
-//! Axum adapter for the platform-free [`crate::net::Server`].
+//! Axum adapter for the platform-free [`crate::net::Stack`].
 //!
 //! Conversion only: Axum request -> core request -> dispatch -> Axum
 //! response. All routing and middleware semantics live in the core.
@@ -22,47 +22,81 @@ use axum::routing::any;
 use futures_util::StreamExt;
 
 use crate::body::{Body, BoxByteStream, StreamError};
-use crate::net::{Request, Server};
+use crate::net::{Request, Stack};
 
 /// The largest request body the adapter accepts.
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 struct App<E> {
-    server: Server<E>,
+    stack: Stack<E>,
     env: Arc<E>,
 }
 
-/// An Axum router serving `server` with environment `env`.
-pub fn router<E: Send + Sync + 'static>(server: Server<E>, env: E) -> Router {
+/// An Axum router serving `stack` with environment `env`.
+pub fn router<E: Send + Sync + 'static>(stack: Stack<E>, env: E) -> Router {
     Router::new()
         .fallback(any(dispatch::<E>))
         .with_state(Arc::new(App {
-            server,
+            stack,
             env: Arc::new(env),
         }))
 }
 
-/// Serve `server` on `host:port` until the process is stopped.
+/// The server: listener hosting a stack. Stack routes, server listens.
+pub struct Server<E> {
+    stack: Stack<E>,
+    env: E,
+    host: String,
+    port: u16,
+}
+
+impl<E: Send + Sync + 'static> Server<E> {
+    pub fn new(stack: Stack<E>, env: E, host: impl Into<String>, port: u16) -> Self {
+        Self {
+            stack,
+            env,
+            host: host.into(),
+            port,
+        }
+    }
+
+    /// Bind and serve until the process is stopped.
+    pub async fn start(self) -> std::io::Result<()> {
+        self.start_with_shutdown(std::future::pending()).await
+    }
+
+    /// Bind and serve until `shutdown` resolves, then drain.
+    pub async fn start_with_shutdown(
+        self,
+        shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> std::io::Result<()> {
+        let listener = tokio::net::TcpListener::bind((self.host.as_str(), self.port)).await?;
+        axum::serve(listener, router(self.stack, self.env))
+            .with_graceful_shutdown(shutdown)
+            .await
+    }
+}
+
+/// Serve `stack` on `host:port` until the process is stopped.
 pub async fn serve<E: Send + Sync + 'static>(
-    server: Server<E>,
+    stack: Stack<E>,
     env: E,
     host: &str,
     port: u16,
 ) -> std::io::Result<()> {
-    serve_with_shutdown(server, env, host, port, std::future::pending()).await
+    Server::new(stack, env, host, port).start().await
 }
 
 /// Serve until `shutdown` resolves, then drain in-flight requests.
 pub async fn serve_with_shutdown<E: Send + Sync + 'static>(
-    server: Server<E>,
+    stack: Stack<E>,
     env: E,
     host: &str,
     port: u16,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
-    let listener = tokio::net::TcpListener::bind((host, port)).await?;
-    axum::serve(listener, router(server, env))
-        .with_graceful_shutdown(shutdown)
+    Server::new(stack, env, host, port)
+        .start_with_shutdown(shutdown)
         .await
 }
 
@@ -108,12 +142,12 @@ async fn dispatch<E: Send + Sync + 'static>(
     // Handler timeout is opt-in on the core server; the timer lives
     // here in the adapter, never in the platform-free core.
     let deadline = app
-        .server
+        .stack
         .timeout_duration()
         .map(|timeout| tokio::time::Instant::now() + timeout);
     let response = match deadline {
         Some(deadline) => {
-            app.server
+            app.stack
                 .dispatch_with_timer(
                     net_request,
                     app.env.clone(),
@@ -121,7 +155,7 @@ async fn dispatch<E: Send + Sync + 'static>(
                 )
                 .await
         }
-        None => app.server.dispatch(net_request, app.env.clone()).await,
+        None => app.stack.dispatch(net_request, app.env.clone()).await,
     };
     let status = StatusCode::from_u16(response.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut builder = AxumResponse::builder().status(status);

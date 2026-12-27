@@ -3,12 +3,12 @@
 //! Build/deploy shape is worker-build (see wrangler.toml); locally:
 //! `cargo check --target wasm32-unknown-unknown` in this directory.
 
-use alloy_net::net::{Context, Error, Next, Server};
+use alloy_net::net::{Context, Error, Next, Stack};
 use serde_json::json;
 use worker::{Context as WorkerContext, Env, Request, Response, Result, event};
 
-fn app() -> Server<Env> {
-    let app = Server::new();
+fn app() -> Stack<Env> {
+    let app = Stack::new();
     app.use_("/*", |c: Context<Env>, next: Next<Env>| async move {
         Ok(next.run(c).await.header("x-after", "1"))
     });

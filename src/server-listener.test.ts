@@ -1,7 +1,7 @@
 import { describe, expect, test } from "vite-plus/test";
 import { connect } from "node:net";
 import { once } from "node:events";
-import { Server } from "./main.ts";
+import { Stack } from "./main.ts";
 
 const MAX_BODY = 16 * 1024 * 1024;
 
@@ -45,9 +45,10 @@ async function exchangeHeaders(port: number, payload: string | Buffer): Promise<
 
 describe("Axum listener", () => {
   test("decodes a chunked POST and keeps duplicate headers", async () => {
-    const server = new Server({ port: 0 });
-    server.post("/chunk", async (c) => c.text(await c.req.text()));
-    server.get("/dup", (c) => c.text(c.req.header("x-test") ?? ""));
+    const stack = new Stack();
+    const server = stack.serve({ port: 0 });
+    stack.post("/chunk", async (c) => c.text(await c.req.text()));
+    stack.get("/dup", (c) => c.text(c.req.header("x-test") ?? ""));
     const port = await server.start();
     try {
       const chunked = await exchange(
@@ -66,9 +67,10 @@ describe("Axum listener", () => {
   });
 
   test("rejects a malformed request, a conflicting length, and oversized bodies and headers", async () => {
-    const server = new Server({ port: 0 });
-    server.post("/big", async (c) => c.text(await c.req.text()));
-    server.get("/wide", (c) => c.text("nope"));
+    const stack = new Stack();
+    const server = stack.serve({ port: 0 });
+    stack.post("/big", async (c) => c.text(await c.req.text()));
+    stack.get("/wide", (c) => c.text("nope"));
     const port = await server.start();
     try {
       const malformed = await exchange(port, "NOT A REQUEST\r\n\r\n");
@@ -108,11 +110,12 @@ describe("Axum listener", () => {
   });
 
   test("keeps the connection open, then closes it, and writes HEAD with no body", async () => {
-    const server = new Server({ port: 0 });
-    server.get("/next", (c) => c.text("second"));
-    server.post("/upload", async (c) => c.text(await c.req.text()));
-    server.head("/item", (c) => c.text("hidden"));
-    server.get("/item", (c) => c.text("visible"));
+    const stack = new Stack();
+    const server = stack.serve({ port: 0 });
+    stack.get("/next", (c) => c.text("second"));
+    stack.post("/upload", async (c) => c.text(await c.req.text()));
+    stack.head("/item", (c) => c.text("hidden"));
+    stack.get("/item", (c) => c.text("visible"));
     const port = await server.start();
     try {
       const client = connect(port, "127.0.0.1");
@@ -141,13 +144,14 @@ describe("Axum listener", () => {
   });
 
   test("the listener routes QUERY and PURGE like request()", async () => {
-    const server = new Server({ port: 0 });
-    server.query("/search", (c) => c.text("QUERY"));
-    server.on("PURGE", "/cache", (c) => c.text("PURGE"));
+    const stack = new Stack();
+    const server = stack.serve({ port: 0 });
+    stack.query("/search", (c) => c.text("QUERY"));
+    stack.on("PURGE", "/cache", (c) => c.text("PURGE"));
     const port = await server.start();
     try {
-      expect(await (await server.request("/search", { method: "QUERY" })).text()).toBe("QUERY");
-      expect(await (await server.request("/cache", { method: "PURGE" })).text()).toBe("PURGE");
+      expect(await (await stack.request("/search", { method: "QUERY" })).text()).toBe("QUERY");
+      expect(await (await stack.request("/cache", { method: "PURGE" })).text()).toBe("PURGE");
       const query = await exchange(
         port,
         "QUERY /search HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -168,11 +172,12 @@ describe("Axum listener", () => {
 
 describe("in-process dispatch", () => {
   test("request() routes an absolute URL without using the listener", async () => {
-    const server = new Server({ port: 0 });
-    server.get("/local", (c) => c.text(new URL(c.req.url).pathname));
+    const stack = new Stack();
+    const server = stack.serve({ port: 0 });
+    stack.get("/local", (c) => c.text(new URL(c.req.url).pathname));
     const port = await server.start();
     try {
-      const local = await server.request("http://example.com/local");
+      const local = await stack.request("http://example.com/local");
       expect(await local.text()).toBe("/local");
       expect(server.port).toBe(port);
     } finally {
