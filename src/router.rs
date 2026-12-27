@@ -121,20 +121,26 @@ impl<T: Clone> Router<T> for RegExpRouter<T> {
         if self.routes.len().saturating_add(patterns.len()) > MAX_COMPILED_ROUTES {
             return Err(UnsupportedPath { path: path.to_owned() });
         }
+        let added_pattern_bytes = patterns.iter().try_fold(0usize, |total, pattern| {
+            let compiled = compile(pattern).map_err(|_| UnsupportedPath {
+                path: path.to_owned(),
+            })?;
+            Ok::<usize, UnsupportedPath>(
+                total.saturating_add(compiled.expression.as_str().len()),
+            )
+        })?;
+        if self.compiled_pattern_bytes.saturating_add(added_pattern_bytes)
+            > MAX_TOTAL_COMPILED_PATTERN_BYTES
+        {
+            return Err(UnsupportedPath { path: path.to_owned() });
+        }
         let verb = method.to_ascii_uppercase();
         for pattern in patterns {
             let compiled = compile(&pattern).map_err(|_| UnsupportedPath {
                 path: path.to_owned(),
             })?;
-            let compiled_bytes = compiled.expression.as_str().len();
-            if self.compiled_pattern_bytes.saturating_add(compiled_bytes)
-                > MAX_TOTAL_COMPILED_PATTERN_BYTES
-            {
-                return Err(UnsupportedPath { path: path.to_owned() });
-            }
             let validator = self.validators.entry(verb.clone()).or_default();
             validator.insert(&pattern)?;
-            self.compiled_pattern_bytes += compiled_bytes;
             self.routes.push(Compiled {
                 method: verb.clone(),
                 expression: compiled.expression,
@@ -145,6 +151,7 @@ impl<T: Clone> Router<T> for RegExpRouter<T> {
             });
             self.index += 1;
         }
+        self.compiled_pattern_bytes += added_pattern_bytes;
         Ok(())
     }
 
