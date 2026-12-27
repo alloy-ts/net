@@ -46,7 +46,7 @@ impl JsValuesTupleIntoVec for Args {
 
 type FnRef = FunctionRef<Args, Js>;
 
-fn own(value: Unknown) -> Js {
+fn own<'env>(value: Unknown<'env>) -> Js {
     // Same env, same handle scope as the caller; the 'static is a lie the
     // rest of this module contains by never storing these across calls
     // without a napi_ref (see JsRef / FnRef).
