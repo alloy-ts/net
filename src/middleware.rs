@@ -204,7 +204,9 @@ pub fn cors<E: Send + Sync + 'static>(options: CorsOptions) -> Middleware<E> {
                 (Some(list), Some(origin)) if list.iter().any(|allowed| allowed == origin) => {
                     Some(origin.clone())
                 }
-                (Some(list), _) if !options.allow_credentials && list.iter().any(|allowed| allowed == "*") => {
+                (Some(list), _)
+                    if !options.allow_credentials && list.iter().any(|allowed| allowed == "*") =>
+                {
                     Some("*".to_owned())
                 }
                 _ => None,
