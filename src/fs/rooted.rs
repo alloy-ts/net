@@ -101,13 +101,21 @@ impl Root {
     }
 
     fn read_file(&self, path: &str) -> io::Result<Vec<u8>> {
-        let mut file = self.open_read(path)?;
+        const MAX_ROOT_READ_BYTES: u64 = 16 * 1024 * 1024;
+        let file = self.open_read(path)?;
         let size = file.metadata()?.len();
-        if size > 16 * 1024 * 1024 {
+        if size > MAX_ROOT_READ_BYTES {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "buffered RootedFs.read is limited to 16 MiB; use RootedFile range/stream access"));
         }
-        let mut bytes = Vec::with_capacity(size as usize);
-        file.read_to_end(&mut bytes)?;
+
+        // Metadata is only a snapshot: another writer can grow the same
+        // inode after the size check. Read at most limit + 1 and reject if
+        // the extra byte exists, so concurrent growth cannot bypass the cap.
+        let mut bytes = Vec::with_capacity(size.min(MAX_ROOT_READ_BYTES) as usize);
+        file.take(MAX_ROOT_READ_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_ROOT_READ_BYTES {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "buffered RootedFs.read is limited to 16 MiB; use RootedFile range/stream access"));
+        }
         Ok(bytes)
     }
 
@@ -443,6 +451,20 @@ mod tests {
         assert!(root.exists("nested/data.txt").unwrap());
         root.delete("nested/data.txt").unwrap();
         assert!(!root.exists("nested/data.txt").unwrap());
+        std::fs::remove_dir_all(root_path).unwrap();
+    }
+
+    #[test]
+    fn whole_file_read_rejects_content_over_16_mib() {
+        const LIMIT: usize = 16 * 1024 * 1024;
+        let root_path = temp_dir();
+        std::fs::write(root_path.join("large.bin"), vec![0u8; LIMIT + 1]).unwrap();
+        let root = Root::open(root_path.to_str().unwrap()).unwrap();
+
+        let error = root.read_file("large.bin").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("16 MiB"));
+
         std::fs::remove_dir_all(root_path).unwrap();
     }
 
