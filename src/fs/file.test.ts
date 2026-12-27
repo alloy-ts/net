@@ -125,6 +125,25 @@ describe("RootedFs capability", () => {
     expect(await readFile(join(outsidePath, "secret.txt"), "utf8")).toBe("secret");
   });
 
+  test("bounds whole-file reads while allowing complete large-file streaming", async () => {
+    const rootPath = join(dir, "large-root");
+    await mkdir(rootPath);
+    const rooted = new RootedFs(rootPath);
+    const size = 16 * 1024 * 1024 + 1;
+    await writeFile(join(rootPath, "large.bin"), new Uint8Array(size));
+
+    await expect(rooted.read("large.bin")).rejects.toThrow(/16 MiB/);
+
+    const reader = rooted.stream("large.bin").getReader();
+    let streamed = 0;
+    while (true) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      streamed += chunk.value.byteLength;
+    }
+    expect(streamed).toBe(size);
+  });
+
   test("rejects symlinked root entries and does not recursively delete directories", async () => {
     const rootPath = join(dir, "root");
     const outsidePath = join(dir, "outside");
