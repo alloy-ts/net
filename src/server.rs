@@ -104,7 +104,8 @@ struct JsState {
 /// shared JS response state, and the registered notFound handler (for
 /// `c.notFound()`).
 struct JsEnv {
-    env_value: Value,
+    /// Original JavaScript bindings object, retained without JSON cloning.
+    env_value: Option<JsRef>,
     state: Arc<StdMutex<JsState>>,
     not_found: Option<Arc<JsHandler>>,
     /// Whole-dispatch handler deadline, when a timeout is configured.
@@ -1079,10 +1080,9 @@ impl Stack {
         execution: Option<Unknown>,
     ) -> Result<Unknown<'static>> {
         let mut prepared = read_request(&env, &request)?;
-        let env_value = match bindings {
-            Some(value) => js_to_json(&env, &value).unwrap_or(Value::Null),
-            None => Value::Null,
-        };
+        let env_value = bindings
+            .map(|value| create_js_ref(&env, &value))
+            .transpose()?;
         let execution = execution
             .map(|value| create_js_ref(&env, &value))
             .transpose()?;
@@ -1842,7 +1842,10 @@ fn build_context(env: &Env, ctx: &NetContext<JsEnv>) -> Result<Object<'static>> 
     attach_body_method(env, &mut req_object, "blob")?;
     attach_body_method(env, &mut req_object, "formData")?;
     object.set_named_property("req", req_object)?;
-    object.set_named_property("env", json_to_js(env, &ctx.env.env_value)?)?;
+    match ctx.env.env_value.as_ref() {
+        Some(bindings) => object.set_named_property("env", bindings.get(env)?)?,
+        None => object.set_named_property("env", undefined(env)?)?,
+    }
     let execution = state
         .lock_recover()
         .execution
@@ -2620,13 +2623,6 @@ fn js_error(env: &Env, message: &str) -> Result<Unknown<'static>> {
     ctor.call(message.to_owned())
 }
 
-fn js_to_json(env: &Env, value: &Unknown) -> Result<Value> {
-    let json: Object = env.get_global()?.get_named_property("JSON")?;
-    let stringify: Function<Unknown, String> = json.get_named_property("stringify")?;
-    let text = stringify.apply(json, *value)?;
-    serde_json::from_str(&text).map_err(|error| Error::from_reason(error.to_string()))
-}
-
 fn json_to_js(env: &Env, value: &Value) -> Result<Unknown<'static>> {
     let json: Object = env.get_global()?.get_named_property("JSON")?;
     let parse: Function<String, Unknown> = json.get_named_property("parse")?;
@@ -2644,7 +2640,7 @@ fn dispatch_prepared(
     env: &Env,
     server: &Stack,
     mut prepared: Prepared,
-    env_value: Option<Value>,
+    env_value: Option<JsRef>,
     execution: Option<JsRef>,
 ) -> Result<Unknown<'static>> {
     if let Some(func) = server.view.inner.get_path.lock_recover().as_ref() {
@@ -2669,7 +2665,6 @@ fn dispatch_prepared(
         }
     }
     let inner = server.view.inner.clone();
-    let env_value = env_value.unwrap_or(Value::Null);
     let promise = env.spawn_future_with_callback(
         async move { dispatch_inner(inner, prepared, env_value, execution).await },
         finish_wire,
@@ -2701,7 +2696,7 @@ struct Wire {
 async fn dispatch_inner(
     inner: Arc<Inner>,
     prepared: Prepared,
-    env_value: Value,
+    env_value: Option<JsRef>,
     execution: Option<JsRef>,
 ) -> Result<Wire> {
     let head = prepared.method.eq_ignore_ascii_case("HEAD");
@@ -3334,7 +3329,7 @@ async fn axum_dispatch(
             MAX_BODY_BYTES as usize,
         )),
     };
-    let wire = match dispatch_inner(inner, prepared, Value::Null, None).await {
+    let wire = match dispatch_inner(inner, prepared, None, None).await {
         Ok(wire) => wire,
         Err(_) => return axum_error(StatusCode::INTERNAL_SERVER_ERROR),
     };
