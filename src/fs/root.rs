@@ -438,7 +438,18 @@ mod windows_impl {
             if !root.dir_metadata()?.is_dir() {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "root is not a directory"));
             }
-            Ok(Self { root: Arc::new(root), display_path: Arc::new(canonical) })
+            // canonicalize may return the Win32 extended-length prefix. Strip
+            // it from the informational JS path so Node's fileURLToPath/path
+            // module compare like-for-like drive and UNC paths.
+            let canonical_text = canonical.to_string_lossy();
+            let display = if let Some(unc) = canonical_text.strip_prefix(r"\\?\UNC\") {
+                PathBuf::from(format!(r"\\{unc}"))
+            } else if let Some(local) = canonical_text.strip_prefix(r"\\?\") {
+                PathBuf::from(local)
+            } else {
+                canonical.clone()
+            };
+            Ok(Self { root: Arc::new(root), display_path: Arc::new(display) })
         }
 
         pub fn root_path(&self) -> &Path {
@@ -714,6 +725,9 @@ impl FileRoot {
             .map_err(|error| napi::Error::from_reason(format!("rooted source open failed: {error}")))?;
         let metadata = file.metadata()
             .map_err(|error| napi::Error::from_reason(format!("rooted source metadata failed: {error}")))?;
+        if metadata.len() > 9_007_199_254_740_991 {
+            return Err(napi::Error::from_reason("rooted source exceeds JavaScript's safe integer range"));
+        }
         let last_modified = metadata.modified().ok()
             .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|duration| duration.as_secs_f64() * 1000.0);
