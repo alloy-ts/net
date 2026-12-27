@@ -143,7 +143,7 @@ fn set_prototype_of(env: &Env, object: Js, prototype: Js) -> Result<()> {
     Ok(())
 }
 
-fn define_property(env: &Env, object: Js, key: Js, descriptor: Object) -> Result<()> {
+fn define_property(env: &Env, object: Js, key: Js, descriptor: Object<'_>) -> Result<()> {
     let object_ctor = global(env, "Object")?;
     let define = get(env, object_ctor, "defineProperty")?;
     call(
@@ -854,9 +854,9 @@ fn web_fetch_inner(env: &Env, shared: &Arc<Shared>, args: Vec<Js>) -> Result<Js>
     let on_body: Function<Args, Js> =
         env.create_function_from_closure("fetchBody", move |ctx| {
             let env: &Env = ctx.env;
-            let signal = signal_ref.get(env)?;
+            let signal = own(signal_ref.get(env)?);
             call_method(env, signal, "throwIfAborted", Vec::new())?;
-            let request = request_ref.get(env)?;
+            let request = own(request_ref.get(env)?);
             let method = get_string(env, request, "method")?;
             let url = get_string(env, request, "url")?;
             let redirect = get_string(env, request, "redirect")?;
@@ -962,9 +962,9 @@ fn web_fetch_inner(env: &Env, shared: &Arc<Shared>, args: Vec<Js>) -> Result<Js>
             let reject_ref = JsRef::new(env, &reject.to_unknown())?;
             let abort: Function<Args, Js> =
                 env.create_function_from_closure("abort", move |ctx| {
-                    let signal = abort_signal_ref.get(ctx.env)?;
+                    let signal = own(abort_signal_ref.get(ctx.env)?);
                     let reason = get(ctx.env, signal, "reason")?;
-                    let reject = reject_ref.get(ctx.env)?;
+                    let reject = own(reject_ref.get(ctx.env)?);
                     call(ctx.env, reject, undefined(ctx.env)?, vec![reason])
                 })?;
             let abort_js = own(abort.to_unknown());
@@ -987,8 +987,8 @@ fn web_fetch_inner(env: &Env, shared: &Arc<Shared>, args: Vec<Js>) -> Result<Js>
             let flag_listener = flag_listener_ref.clone();
             let cleanup: Function<Args, Js> =
                 env.create_function_from_closure("cleanup", move |ctx| {
-                    let signal = cleanup_signal_ref.get(ctx.env)?;
-                    let abort = abort_ref.get(ctx.env)?;
+                    let signal = own(cleanup_signal_ref.get(ctx.env)?);
+                    let abort = own(abort_ref.get(ctx.env)?);
                     call_method(
                         ctx.env,
                         signal,
@@ -996,7 +996,7 @@ fn web_fetch_inner(env: &Env, shared: &Arc<Shared>, args: Vec<Js>) -> Result<Js>
                         vec![js_string(ctx.env, "abort")?, abort],
                     )?;
                     if let Some(listener_ref) = &flag_listener {
-                        let listener = listener_ref.get(ctx.env)?;
+                        let listener = own(listener_ref.get(ctx.env)?);
                         call_method(
                             ctx.env,
                             signal,
