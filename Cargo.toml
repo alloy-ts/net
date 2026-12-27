@@ -44,6 +44,9 @@ axum = "0.8"
 tower-mcp = { version = "0.24", features = ["http", "websocket"], optional = true }
 
 # Cloudflare Worker adapter.
+[target.'cfg(windows)'.dependencies]
+cap-std = "4.0.3"
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 worker = "0.9"
 
