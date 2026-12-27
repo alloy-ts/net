@@ -2304,9 +2304,11 @@ fn copy_bytes(env: &Env, value: Unknown) -> Result<Vec<u8>> {
     let offset = object.get_named_property::<u32>("byteOffset").unwrap_or(0) as usize;
     let length = object.get_named_property::<u32>("byteLength").unwrap_or(0) as usize;
     let bytes: &[u8] = buffer.as_ref();
-    let end = offset.saturating_add(length).min(bytes.len());
-    let start = offset.min(end);
-    Ok(bytes[start..end].to_vec())
+    let end = offset
+        .checked_add(length)
+        .filter(|end| *end <= bytes.len())
+        .ok_or_else(|| Error::from_reason("typed-array view is outside its backing ArrayBuffer"))?;
+    Ok(bytes[offset..end].to_vec())
 }
 
 fn headers_init(env: &Env, headers: &[(String, String)]) -> Result<Unknown<'static>> {
