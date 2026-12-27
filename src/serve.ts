@@ -65,7 +65,7 @@ export interface ServeOptions {
   error?: ServeErrorHandler;
   /** Handler timeout budget in milliseconds (stack timeout). */
   timeoutMs?: number;
-  /** Graceful listener drain bound in milliseconds; default 2000, zero aborts immediately. */
+  /** Graceful listener drain bound in milliseconds; default 30000, zero aborts immediately. */
   drainTimeoutMs?: number;
 }
 
@@ -574,6 +574,11 @@ export class Server extends NativeServer {
    * throws instead of racing the binding.
    */
   reload(patch: ServeReloadOptions): this {
+    const entries = Object.entries(patch);
+    if (entries.length === 0) return this;
+    if (entries.some(([, value]) => value === undefined)) {
+      throw new TypeError("reload fields must be omitted for Keep; undefined is not a patch operation");
+    }
     if (this.#direct) {
       throw new Error(
         "reload needs an overlay config base; direct-stack server has none",
@@ -585,7 +590,7 @@ export class Server extends NativeServer {
     checkUnsupported(patch as ServeOptions);
     if (
       patch.drainTimeoutMs !== undefined &&
-      (patch.drainTimeoutMs ?? 2000) !== (this.#options.drainTimeoutMs ?? 2000)
+      (patch.drainTimeoutMs ?? 30_000) !== (this.#options.drainTimeoutMs ?? 30_000)
     ) {
       throw new TypeError("drainTimeoutMs is fixed when the Server is constructed");
     }
