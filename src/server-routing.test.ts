@@ -68,6 +68,34 @@ describe("Stack routing", () => {
     expect(await (await stack.request("/en/hello")).text()).toBe("Hello");
   });
 
+  test("HEAD fallback compares route specificity before method fallback", async () => {
+    const stack = new Stack();
+    stack.get("/users", (c) => {
+      c.header("x-selected", "static-get");
+      return c.text("get body");
+    });
+    stack.head("/:id", (c) => {
+      c.header("x-selected", "param-head");
+      return c.text("head body");
+    });
+    const staticGet = await stack.request("/users", { method: "HEAD" });
+    expect(staticGet.headers.get("x-selected")).toBe("static-get");
+    expect(await staticGet.text()).toBe("");
+
+    const reverse = new Stack();
+    reverse.get("/:id", (c) => {
+      c.header("x-selected", "param-get");
+      return c.text("get body");
+    });
+    reverse.head("/users", (c) => {
+      c.header("x-selected", "static-head");
+      return c.text("head body");
+    });
+    const staticHead = await reverse.request("/users", { method: "HEAD" });
+    expect(staticHead.headers.get("x-selected")).toBe("static-head");
+    expect(await staticHead.text()).toBe("");
+  });
+
   test("path, optional, and regexp params", async () => {
     const stack = new Stack();
     stack.get("/user/:name", (c) => c.text(c.req.param("name") ?? ""));
