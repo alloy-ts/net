@@ -156,18 +156,28 @@ impl JsRef {
         })))
     }
 
-    pub(crate) fn get(&self, env: &Env) -> Result<Unknown<'static>> {
+    pub(crate) fn get<'env>(&self, env: &'env Env) -> Result<Unknown<'env>> {
+        if env.raw() != self.0.env || std::thread::current().id() != self.0.owner {
+            return Err(Error::from_reason(
+                "JavaScript reference accessed from a different N-API environment or thread",
+            ));
+        }
         let mut result = std::ptr::null_mut();
         check_status!(unsafe {
             sys::napi_get_reference_value(env.raw(), self.0.inner, &mut result)
         })?;
-        // Handle-scope value; callers contain the 'static within the
-        // current JS call, as before this module existed.
-        Ok(unsafe { std::mem::transmute(Unknown::from_napi_value(env.raw(), result)?) })
+        // Keep the handle-scope lifetime visible; never widen a local
+        // napi_value into a process-lifetime Rust value.
+        unsafe { Unknown::from_napi_value(env.raw(), result) }
     }
 
     /// Explicit release on the JS thread when this is the sole owner.
     pub(crate) fn unref(self, env: &Env) -> Result<()> {
+        if env.raw() != self.0.env || std::thread::current().id() != self.0.owner {
+            return Err(Error::from_reason(
+                "JavaScript reference released from a different N-API environment or thread",
+            ));
+        }
         let Ok(inner) = Arc::try_unwrap(self.0) else {
             return Ok(());
         };
