@@ -252,7 +252,10 @@ impl Root {
                 let directory = Arc::new(directory);
                 (directory.clone(), Some(directory))
             }
-            Err(_) => (Arc::new(open_directory(read_access)?), None),
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                (Arc::new(open_directory(read_access)?), None)
+            }
+            Err(error) => return Err(error),
         };
         let metadata = directory.metadata()?;
         use std::os::windows::fs::MetadataExt;
