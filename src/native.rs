@@ -85,6 +85,9 @@ impl<E: Send + Sync + 'static> Server<E> {
 
     /// Set the maximum graceful-drain duration after shutdown is signalled.
     /// A zero duration drops the serve future immediately after signalling.
+    ///
+    /// Unlike the JavaScript `drainTimeoutMs` option (bounded to 60 seconds),
+    /// this native Rust builder accepts any `Duration`; callers own that policy.
     pub fn drain_timeout(mut self, timeout: std::time::Duration) -> Self {
         self.drain_timeout = timeout;
         self
