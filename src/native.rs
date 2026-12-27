@@ -37,6 +37,31 @@ const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 struct App<E> {
     core: Arc<CoreServer<E, ServeOptions<E>>>,
     env: Arc<E>,
+    drain: Arc<DrainSignal>,
+}
+
+/// Broadcasts the hard drain deadline to in-flight dispatch and response streams.
+struct DrainSignal {
+    sender: tokio::sync::watch::Sender<bool>,
+}
+
+impl DrainSignal {
+    fn new() -> Self {
+        let (sender, _) = tokio::sync::watch::channel(false);
+        Self { sender }
+    }
+
+    fn cancel(&self) {
+        self.sender.send_replace(true);
+    }
+
+    async fn cancelled(&self) {
+        let mut receiver = self.sender.subscribe();
+        if *receiver.borrow() {
+            return;
+        }
+        let _ = receiver.changed().await;
+    }
 }
 
 /// Owns cancellation while the transport has not produced a response yet.
@@ -105,6 +130,7 @@ pub fn router<E: Send + Sync + 'static>(stack: Stack<E>, env: E) -> Router {
         .with_state(Arc::new(App {
             core: Arc::new(CoreServer::new(stack.snapshot(), None, "127.0.0.1", 0)),
             env: Arc::new(env),
+            drain: Arc::new(DrainSignal::new()),
         }))
 }
 
@@ -321,11 +347,13 @@ impl<E: Send + Sync + 'static> Server<E> {
             }
             let _ = stopping_tx.send(());
         };
+        let drain = Arc::new(DrainSignal::new());
         let app = Router::new()
             .fallback(any(dispatch::<E>))
             .with_state(Arc::new(App {
                 core: self.core.clone(),
                 env: self.env.clone(),
+                drain: drain.clone(),
             }));
         // Scope the serve future so it is dropped before lifecycle
         // returns to Idle. Otherwise a concurrent start could observe
@@ -339,6 +367,7 @@ impl<E: Send + Sync + 'static> Server<E> {
             let drain_deadline = async move {
                 let _ = stopping_rx.await;
                 tokio::time::sleep(drain_timeout).await;
+                drain.cancel();
             };
             tokio::select! {
                 result = &mut serve => result,
@@ -428,20 +457,31 @@ async fn dispatch<E: Send + Sync + 'static>(
     let deadline = stack
         .timeout_duration()
         .map(|timeout| tokio::time::Instant::now() + timeout);
-    let response = match deadline {
-        Some(deadline) => {
-            stack
-                .dispatch_with_timer_and_signal(
-                    net_request,
-                    app.env.clone(),
-                    tokio::time::sleep_until(deadline),
-                    cancellation.clone(),
-                )
-                .await
+    let dispatch = async {
+        match deadline {
+            Some(deadline) => {
+                stack
+                    .dispatch_with_timer_and_signal(
+                        net_request,
+                        app.env.clone(),
+                        tokio::time::sleep_until(deadline),
+                        cancellation.clone(),
+                    )
+                    .await
+            }
+            None => {
+                stack
+                    .dispatch_signal(net_request, app.env.clone(), cancellation.clone())
+                    .await
+            }
         }
-        None => stack
-            .dispatch_signal(net_request, app.env.clone(), cancellation.clone())
-            .await,
+    };
+    let response = tokio::select! {
+        response = dispatch => response,
+        _ = app.drain.cancelled() => {
+            cancellation.store(true, Ordering::SeqCst);
+            return error(StatusCode::SERVICE_UNAVAILABLE);
+        }
     };
     let response = guard_response(response, lease);
     let status = StatusCode::from_u16(response.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -486,6 +526,7 @@ async fn dispatch<E: Send + Sync + 'static>(
                 token: cancellation.clone(),
                 completed: false,
             }) as BoxByteStream;
+            let source = until_drain(source, app.drain.clone(), cancellation.clone());
             match deadline {
                 Some(deadline) => AxumBody::from_stream(until(source, deadline, cancellation.clone())),
                 None => AxumBody::from_stream(source),
@@ -522,6 +563,35 @@ fn declared_too_large(headers: &axum::http::HeaderMap) -> bool {
 /// The handler timeout covers stream production too: a body that is
 /// still producing chunks when the budget runs out fails the stream
 /// instead of running forever.
+fn until_drain(
+    stream: BoxByteStream,
+    drain: Arc<DrainSignal>,
+    cancellation: Arc<AtomicBool>,
+) -> BoxByteStream {
+    Box::pin(futures_util::stream::unfold(
+        (stream, false),
+        move |(mut stream, stopped)| {
+            let drain = drain.clone();
+            let cancellation = cancellation.clone();
+            async move {
+                if stopped {
+                    return None;
+                }
+                tokio::select! {
+                    _ = drain.cancelled() => {
+                        cancellation.store(true, Ordering::SeqCst);
+                        Some((
+                            Err(StreamError::new("server drain deadline exceeded")),
+                            (stream, true),
+                        ))
+                    }
+                    next = stream.next() => next.map(|chunk| (chunk, (stream, false))),
+                }
+            }
+        },
+    ))
+}
+
 fn until(
     stream: BoxByteStream,
     deadline: tokio::time::Instant,
@@ -678,6 +748,7 @@ mod tests {
         let app = Arc::new(App {
             core: Arc::new(CoreServer::new(stack.snapshot(), None, "127.0.0.1", 0)),
             env: Arc::new(()),
+            drain: Arc::new(DrainSignal::new()),
         });
         let task = tokio::spawn(async move {
             dispatch(State(app), test_request()).await
@@ -779,6 +850,7 @@ mod tests {
         let app = Arc::new(App {
             core: Arc::new(CoreServer::new(stack.snapshot(), None, "127.0.0.1", 0)),
             env: Arc::new(()),
+            drain: Arc::new(DrainSignal::new()),
         });
         let response = dispatch(State(app), test_request()).await;
         assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
@@ -804,6 +876,7 @@ mod tests {
         let app = Arc::new(App {
             core: Arc::new(CoreServer::new(stack.snapshot(), None, "127.0.0.1", 0)),
             env: Arc::new(()),
+            drain: Arc::new(DrainSignal::new()),
         });
         let response = dispatch(State(app), test_request()).await;
         drop(response.into_body());
@@ -831,6 +904,7 @@ mod tests {
         let app = Arc::new(App {
             core: Arc::new(CoreServer::new(stack.snapshot(), None, "127.0.0.1", 0)),
             env: Arc::new(()),
+            drain: Arc::new(DrainSignal::new()),
         });
         let response = dispatch(State(app), test_request()).await;
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
