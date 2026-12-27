@@ -3097,7 +3097,7 @@ fn finish_wire(env: &Env, wire: Wire) -> Result<Unknown<'static>> {
             .iter()
             .any(|(key, _)| key.eq_ignore_ascii_case("content-length"))
             && let Some(length) = wire.head_content_length.or_else(|| {
-                if wire.head_stream_suppressed { None } else { wire.body.len() }
+                if head_unknown_length { None } else { wire.body.len() }
             })
         {
             headers.push(("content-length".into(), length.to_string()));
@@ -3420,6 +3420,8 @@ async fn axum_dispatch(
         Err(_) => return axum_error(StatusCode::INTERNAL_SERVER_ERROR),
     };
     let status = StatusCode::from_u16(wire.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let head_unknown_length =
+        wire.head && (wire.head_stream_suppressed || wire.body.len().is_none());
     let mut response = HttpResponse::builder().status(status);
     let mut declared_length = None;
     for (name, value) in &wire.headers {
@@ -3449,10 +3451,17 @@ async fn axum_dispatch(
         }
     }
     // The response body is written as it is produced.
-    let body =
-        if wire.head || status == StatusCode::NO_CONTENT || status == StatusCode::NOT_MODIFIED {
-            AxumBody::empty()
+    let body = if wire.head {
+        if head_unknown_length {
+            AxumBody::from_stream(futures_util::stream::empty::<
+                std::result::Result<Bytes, std::io::Error>,
+            >())
         } else {
+            AxumBody::empty()
+        }
+    } else if status == StatusCode::NO_CONTENT || status == StatusCode::NOT_MODIFIED {
+        AxumBody::empty()
+    } else {
             match wire.body {
                 net::Body::Buffered(bytes) => AxumBody::from(bytes),
                 net::Body::Stream(stream) => {
