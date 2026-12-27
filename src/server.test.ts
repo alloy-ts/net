@@ -101,6 +101,12 @@ describe("Rocket Stack", () => {
   });
 });
 
+test("direct Stack empty reload is a no-op and undefined is not Keep", () => {
+  const server = new Server(new Stack(), { port: 0 });
+  expect(server.reload({})).toBe(server);
+  expect(() => server.reload({ port: undefined } as never)).toThrow(/undefined/);
+});
+
 test("retained Stack and basePath handles cannot republish a retired builder", async () => {
   const original = new Stack();
   original.get("/before", (context) => context.text("before"));
