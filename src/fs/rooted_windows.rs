@@ -14,6 +14,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::Path;
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 type Handle = *mut c_void;
@@ -334,7 +335,7 @@ impl RootedFs {
         let root = self.root.clone();
         let file = tokio::task::spawn_blocking(move || root.open_read(&path))
             .await.map_err(napi_error)?.map_err(napi_error)?;
-        Ok(RootedFile { file: Arc::new(file) })
+        Ok(RootedFile { file: Arc::new(file), closed: Arc::new(AtomicBool::new(false)) })
     }
     #[napi]
     pub async fn read(&self, path: String) -> napi::Result<Buffer> {
@@ -396,13 +397,19 @@ impl RootedFs {
 
 /// An opened file pinned to the identity selected by RootedFs.open().
 #[napi(namespace = "net")]
-pub struct RootedFile { file: Arc<StdFile> }
+pub struct RootedFile { file: Arc<StdFile>, closed: Arc<AtomicBool> }
 
 #[napi(namespace = "net")]
 impl RootedFile {
     #[napi(getter)]
     pub fn size(&self) -> napi::Result<f64> {
+        if self.closed.load(Ordering::Acquire) { return Err(napi::Error::from_reason("RootedFile is closed")); }
         Ok(self.file.metadata().map_err(napi_error)?.len() as f64)
+    }
+    #[napi]
+    pub fn close(&self) -> napi::Result<()> {
+        self.closed.store(true, Ordering::Release);
+        Ok(())
     }
     #[napi(js_name = "readRange")]
     pub async fn read_range(&self, start: f64, end: f64) -> napi::Result<Buffer> {
@@ -410,6 +417,7 @@ impl RootedFile {
             || start.fract() != 0.0 || end.fract() != 0.0 || end >= u64::MAX as f64 {
             return Err(napi::Error::from_reason("invalid byte range"));
         }
+        if self.closed.load(Ordering::Acquire) { return Err(napi::Error::from_reason("RootedFile is closed")); }
         let start = start as u64;
         let end = end as u64;
         let file = self.file.clone();
@@ -433,9 +441,12 @@ impl RootedFile {
     #[napi]
     pub fn stream<'env>(&self, env: &'env Env) -> napi::Result<ReadableStream<'env, Buffer>> {
         use futures::StreamExt;
+        if self.closed.load(Ordering::Acquire) { return Err(napi::Error::from_reason("RootedFile is closed")); }
         let file = self.file.clone();
+        let closed = self.closed.clone();
         let size = file.metadata().map_err(napi_error)?.len();
-        let stream = futures::stream::try_unfold((file, 0u64, size), |(file, offset, size)| async move {
+        let stream = futures::stream::try_unfold((file, closed, 0u64, size), |(file, closed, offset, size)| async move {
+            if closed.load(Ordering::Acquire) { return Err(napi::Error::from_reason("RootedFile is closed")); }
             if offset >= size { return Ok(None); }
             let file_for_read = file.clone();
             let bytes = tokio::task::spawn_blocking(move || {
@@ -448,7 +459,7 @@ impl RootedFile {
                 Ok::<_, io::Error>(out)
             }).await.map_err(napi_error)?.map_err(napi_error)?;
             let next = offset + bytes.len() as u64;
-            Ok(Some((Buffer::from(bytes), (file, next, size))))
+            Ok(Some((Buffer::from(bytes), (file, closed, next, size))))
         }).boxed();
         ReadableStream::new(env, stream)
     }
