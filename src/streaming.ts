@@ -150,14 +150,14 @@ export function streamSSE(
     writeSSE(event) {
       return write(() => {
         // Bound serializer input before constructing the complete frame.
-        // SSE line prefixes/UTF-8 expansion are conservatively budgeted at
-        // eight output bytes per UTF-16 code unit plus fixed framing.
+        // This is an allocation guard, not the wire-size calculation: the
+        // encoded UTF-8 byte length is checked by write() before enqueue.
         const inputUnits =
           (event.data?.length ?? 0) +
           (event.event?.length ?? 0) +
           (event.id?.length ?? 0);
-        if (inputUnits > Math.floor((MAX_SSE_FRAME_BYTES - 256) / 8)) {
-          throw new RangeError("SSE event fields exceed the frame input budget");
+        if (inputUnits > MAX_SSE_FRAME_BYTES) {
+          throw new RangeError("SSE event fields exceed the bounded input budget");
         }
         const frame = net.sseFrame(event);
         if (frame.length > MAX_SSE_FRAME_BYTES) {
