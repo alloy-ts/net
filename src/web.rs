@@ -143,14 +143,14 @@ fn set_prototype_of(env: &Env, object: Js, prototype: Js) -> Result<()> {
     Ok(())
 }
 
-fn define_property(env: &Env, object: Js, key: Js, descriptor: Object<'_>) -> Result<()> {
+fn define_property(env: &Env, object: Js, key: Js, descriptor: Js) -> Result<()> {
     let object_ctor = global(env, "Object")?;
     let define = get(env, object_ctor, "defineProperty")?;
     call(
         env,
         define,
         object_ctor,
-        vec![object, key, own(descriptor.to_unknown())],
+        vec![object, key, descriptor],
     )?;
     Ok(())
 }
@@ -161,7 +161,7 @@ fn define_value(env: &Env, object: Js, name: &str, value: Js) -> Result<()> {
     descriptor.set_named_property("writable", true)?;
     descriptor.set_named_property("configurable", true)?;
     descriptor.set_named_property("enumerable", false)?;
-    define_property(env, object, js_string(env, name)?, descriptor)
+    define_property(env, object, js_string(env, name)?, own(descriptor.to_unknown()))
 }
 
 fn define_getter<F>(env: &Env, object: Js, name: &str, getter: F) -> Result<()>
@@ -296,7 +296,7 @@ where
     let mut descriptor = Object::new(env)?;
     descriptor.set_named_property("value", length)?;
     descriptor.set_named_property("configurable", true)?;
-    define_property(env, ctor_js, js_string(env, "length")?, descriptor)?;
+    define_property(env, ctor_js, js_string(env, "length")?, own(descriptor.to_unknown()))?;
     Ok(ctor_js)
 }
 
@@ -519,7 +519,7 @@ fn build_file(env: &Env, shared: &Arc<Shared>) -> Result<Js> {
         descriptor.set_named_property("value", state)?;
         descriptor.set_named_property("configurable", true)?;
         let symbol = ctor_shared.file_state.get(env)?;
-        define_property(env, instance, symbol, descriptor)?;
+        define_property(env, instance, symbol, own(descriptor.to_unknown()))?;
         Ok(instance)
     })?;
     let prototype = prototype_of(env, ctor)?;
@@ -732,7 +732,7 @@ fn with_metadata(
     for (name, value) in descriptors {
         let mut descriptor = Object::new(env)?;
         descriptor.set_named_property("value", value)?;
-        define_property(env, response, js_string(env, name)?, descriptor)?;
+        define_property(env, response, js_string(env, name)?, own(descriptor.to_unknown()))?;
     }
     Ok(response)
 }
