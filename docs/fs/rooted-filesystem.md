@@ -6,10 +6,11 @@ Status: **implemented on Unix and Windows targets; other platforms fail closed**
 
 Construct new RootedFs(rootPath) with an absolute directory path to explicitly grant access to one directory. The root is opened once and retained as a directory handle. Subsequent operations accept only relative paths:
 
-- read(path) — read a regular file.
+- read(path) — buffer a regular file up to 16 MiB. Larger files must use open(path) and its bounded range/stream API.
 - write(path, data) — atomically replace a file; parent directories must exist; new files use mode 0600.
 - exists(path) and size(path) — inspect regular files.
 - stream(path) — stream in bounded 64 KiB chunks.
+- open(path) — pin a regular file handle; RootedFile.readRange is limited to 8 MiB per call, and RootedFile.stream uses bounded 64 KiB chunks.
 - delete(path) — unlink one file or symlink entry. It does not recursively remove directories.
 
 Example:
@@ -56,4 +57,4 @@ const preview = await file.slice(0, 1024).arrayBuffer();
 await io.close();
 ```
 
-The adapter maps the absolute file URI to a relative path under the configured root, opens the file lazily once, and retains that opened handle for range reads. Nested slices compose as half-open ranges. Streams read bounded 64 KiB chunks with backpressure; explicit arrayBuffer/text buffering is limited by maxBytes. Io.close prevents further opens and closes opened RootedFile handles. This initial adapter supports only file: URIs; HTTPS and Git HTTPS remain separate capabilities and are not inferred from URI parsing.
+The adapter maps the absolute file URI to a relative path under the configured root, opens the file lazily once, and retains that opened handle for range reads. Nested slices compose as half-open ranges. Streams read bounded 64 KiB chunks with backpressure; explicit arrayBuffer/text buffering is limited by maxBytes. The compatibility RootedFs.read(path) buffer method is separately capped at 16 MiB. Io.close prevents further opens and closes opened RootedFile handles. This initial adapter supports only file: URIs; HTTPS and Git HTTPS remain separate capabilities and are not inferred from URI parsing.
