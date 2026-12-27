@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vite-plus/test";
-import { Stack, Response, File } from "./main.ts";
+import { Stack, Response, File, Server } from "./main.ts";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { spawn } from "node:child_process";
@@ -99,6 +99,26 @@ describe("Rocket Stack", () => {
     await second.stop();
     await running;
   });
+});
+
+test("overlay registrations after reload reach the active listener", async () => {
+  const server = new Server({
+    port: 0,
+    routes: { "/before": () => new Response("before") },
+  });
+  server.reload({
+    routes: { "/after": () => new Response("after") },
+  });
+  server.get("/late", (c) => c.text("late"));
+  try {
+    const port = await server.listen();
+    const base = `http://127.0.0.1:${port}`;
+    expect(await (await globalThis.fetch(`${base}/after`)).text()).toBe("after");
+    expect(await (await globalThis.fetch(`${base}/late`)).text()).toBe("late");
+    expect((await globalThis.fetch(`${base}/before`)).status).toBe(404);
+  } finally {
+    await server.stop();
+  }
 });
 
 test("the packaged Rocket server keeps a standalone Node process alive", async () => {
