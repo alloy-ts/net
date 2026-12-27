@@ -342,6 +342,64 @@ mod imp {
         }
 
         #[test]
+        fn atomic_write_replaces_symlink_entry_without_touching_target() {
+            let temp = Temp::new();
+            let outside = temp.0.with_extension("outside-atomic");
+            fs::write(&outside, b"secret").unwrap();
+            symlink(&outside, temp.0.join("replace-link")).unwrap();
+            let root = RootDir::open(&temp.0).unwrap();
+            root.write("replace-link", b"safe").unwrap();
+            assert_eq!(fs::read(&outside).unwrap(), b"secret");
+            assert_eq!(fs::read(temp.0.join("replace-link")).unwrap(), b"safe");
+            let _ = fs::remove_file(outside);
+        }
+
+        #[test]
+        fn delete_unlinks_symlink_entry_without_touching_target() {
+            let temp = Temp::new();
+            let outside = temp.0.with_extension("outside-delete");
+            fs::write(&outside, b"secret").unwrap();
+            symlink(&outside, temp.0.join("delete-link")).unwrap();
+            let root = RootDir::open(&temp.0).unwrap();
+            root.remove_file("delete-link").unwrap();
+            assert_eq!(fs::read(&outside).unwrap(), b"secret");
+            assert!(!temp.0.join("delete-link").exists());
+            let _ = fs::remove_file(outside);
+        }
+
+        #[test]
+        fn concurrent_leaf_symlink_swaps_never_read_outside_target() {
+            let temp = Temp::new();
+            let outside = temp.0.with_extension("outside-race");
+            fs::write(&outside, b"secret").unwrap();
+            fs::write(temp.0.join("victim"), b"safe").unwrap();
+            let root = RootDir::open(&temp.0).unwrap();
+            let root_path = temp.0.clone();
+            let outside_path = outside.clone();
+            let mutator = std::thread::spawn(move || {
+                for _ in 0..250 {
+                    let victim = root_path.join("victim");
+                    let _ = fs::remove_file(&victim);
+                    symlink(&outside_path, &victim).unwrap();
+                    fs::remove_file(&victim).unwrap();
+                    fs::write(&victim, b"safe").unwrap();
+                }
+            });
+            for _ in 0..500 {
+                match root.read("victim") {
+                    Ok(bytes) => assert_eq!(bytes, b"safe"),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound
+                        || error.kind() == io::ErrorKind::PermissionDenied
+                        || error.raw_os_error() == Some(libc::ELOOP) => {}
+                    Err(error) => panic!("unexpected read error during symlink swap: {error}"),
+                }
+            }
+            mutator.join().unwrap();
+            assert_eq!(fs::read(&outside).unwrap(), b"secret");
+            let _ = fs::remove_file(outside);
+        }
+
+        #[test]
         fn capability_remains_bound_to_open_root_after_rename() {
             let temp = Temp::new();
             let root = RootDir::open(&temp.0).unwrap();
