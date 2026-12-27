@@ -199,6 +199,8 @@ describe("Server application surface", () => {
 describe("serve option contracts", () => {
   test("unknown keys, host/hostname conflict, bad timeoutMs/port throw", () => {
     expect(() => serve({ nope: 1 } as never)).toThrow(/unknown serve option/);
+    expect(() => new Server({ routes: { "/unsafe": { constructor: () => new Response("bad") } } })).toThrow(/invalid HTTP method token|unsupported method/i);
+    expect(() => new Server({ routes: { "/unsafe": { "bad method": () => new Response("bad") } } })).toThrow(/invalid HTTP method token/);
     expect(() => new Server({ host: "a", hostname: "b" })).toThrow(/conflict/);
     expect(() => new Server({ timeoutMs: -1 })).toThrow(RangeError);
     expect(() => new Server({ timeoutMs: Number.NaN })).toThrow(RangeError);
