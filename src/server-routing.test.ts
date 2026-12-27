@@ -2,6 +2,26 @@ import { describe, expect, test } from "vite-plus/test";
 import { RegExpRouter, Response, SmartRouter, Stack } from "./main.ts";
 
 describe("Stack routing", () => {
+  test("latest duplicate route wins and static GET outranks a param HEAD route", async () => {
+    const stack = new Stack();
+    stack.get("/duplicate", (c) => c.text("first"));
+    stack.get("/duplicate", (c) => c.text("last"));
+    expect(await (await stack.request("/duplicate")).text()).toBe("last");
+
+    stack.head("/:id", (c) => {
+      c.header("x-selected-route", "head-param");
+      return c.text("head");
+    });
+    stack.get("/users", (c) => {
+      c.header("x-selected-route", "get-static");
+      return c.text("users");
+    });
+    const head = await stack.request("/users", { method: "HEAD" });
+    expect(head.status).toBe(200);
+    expect(head.headers.get("x-selected-route")).toBe("get-static");
+    expect(await head.text()).toBe("");
+  });
+
   test("SmartRouter trie fallback preserves repeated path separators", async () => {
     const stack = new Stack({ router: new SmartRouter() });
     stack.get("/admin", (c) => c.text("single"));
