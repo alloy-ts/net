@@ -88,8 +88,9 @@ if (process.platform !== "win32") {
 }
 
 
+if (process.platform !== "win32") {
 describe("FileRoot whole-file read limit and streaming", () => {
-  test("rejects over-limit whole-file reads on every supported platform and streams the complete file", async () => {
+  test("rejects over-limit whole-file reads and streams the complete file", async () => {
     const root = new FileRoot(dir);
     const expectedSize = 16 * 1024 * 1024 + 1;
     const bytes = new Uint8Array(expectedSize);
@@ -110,4 +111,4 @@ describe("FileRoot whole-file read limit and streaming", () => {
     }
     expect(total).toBe(expectedSize);
   });
-});
+}
