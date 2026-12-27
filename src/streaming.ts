@@ -161,11 +161,11 @@ export function streamSSE(
         if (frame.length > MAX_SSE_FRAME_BYTES) {
           throw new RangeError("SSE frame exceeds MAX_SSE_FRAME_BYTES");
         }
-        return new TextEncoder().encode(frame);
+        return frame;
       });
     },
     heartbeat() {
-      return write(() => new TextEncoder().encode(net.sseFrame({ comment: "heartbeat" })));
+      return write(() => net.sseFrame({ comment: "heartbeat" }));
     },
     close,
   };
