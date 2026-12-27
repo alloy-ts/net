@@ -6,7 +6,7 @@
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
@@ -25,6 +25,7 @@ pub struct Socket {
     remote_address: Arc<std::sync::RwLock<Option<String>>>,
     remote_port: Arc<AtomicU16>,
     destroyed: Arc<AtomicBool>,
+    generation: Arc<AtomicU64>,
     cancelled: tokio::sync::watch::Sender<bool>,
     block_list: Option<BlockList>,
 }
@@ -37,10 +38,19 @@ impl Socket {
         // `new Socket({ blockList })`: read manually because a
         // `#[napi(object)]` field cannot hold a class.
         if let Some(options) = options
-            && let Ok(block_list) =
-                options.get_named_property::<ClassInstance<BlockList>>("blockList")
+            && options.has_named_property("blockList")?
         {
-            socket.block_list = Some((*block_list).clone());
+            let value = options.get_named_property::<Unknown>("blockList")?;
+            if value.get_type()? != ValueType::Undefined {
+                // SAFETY: cast validates instance type; mismatch is Err.
+                let block_list = unsafe { value.cast::<ClassInstance<BlockList>>() }
+                    .map_err(|_| {
+                        napi::Error::from_reason(
+                            "ERR_INVALID_ARG_TYPE: options.blockList must be a BlockList",
+                        )
+                    })?;
+                socket.block_list = Some((*block_list).clone());
+            }
         }
         Ok(socket)
     }
@@ -54,6 +64,7 @@ impl Socket {
             remote_address: Arc::new(std::sync::RwLock::new(None)),
             remote_port: Arc::new(AtomicU16::new(0)),
             destroyed: Arc::new(AtomicBool::new(false)),
+            generation: Arc::new(AtomicU64::new(0)),
             cancelled: tokio::sync::watch::channel(false).0,
             block_list: None,
         }
@@ -71,6 +82,7 @@ impl Socket {
             remote_address: Arc::new(std::sync::RwLock::new(peer.map(|a| a.ip().to_string()))),
             remote_port: Arc::new(AtomicU16::new(peer.map(|a| a.port()).unwrap_or(0))),
             destroyed: Arc::new(AtomicBool::new(false)),
+            generation: Arc::new(AtomicU64::new(0)),
             cancelled: tokio::sync::watch::channel(false).0,
             block_list: None,
         }
@@ -108,13 +120,20 @@ impl Socket {
     /// address is blocked the connect is rejected.
     #[napi]
     pub async fn connect(&self, port: u16, host: Option<String>) -> napi::Result<()> {
+        if self.destroyed.load(Ordering::SeqCst) {
+            return Err(napi::Error::from_reason("socket is destroyed"));
+        }
+        let generation = self.generation.load(Ordering::SeqCst);
         let host = host.unwrap_or_else(|| "127.0.0.1".to_string());
-        let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
-            .await
-            .map_err(|e| {
-                napi::Error::new(napi::Status::GenericFailure, format!("connect failed: {e}"))
-            })?
-            .collect();
+        let mut cancelled = self.cancelled.subscribe();
+        let addrs: Vec<std::net::SocketAddr> = tokio::select! {
+            _ = cancelled.changed() => return Err(napi::Error::from_reason("socket is destroyed")),
+            result = tokio::net::lookup_host((host.as_str(), port)) => result,
+        }
+        .map_err(|e| {
+            napi::Error::new(napi::Status::GenericFailure, format!("connect failed: {e}"))
+        })?
+        .collect();
         let mut last_error = None;
         let mut stream = None;
         let mut blocked = false;
@@ -127,7 +146,12 @@ impl Socket {
                 blocked = true;
                 continue;
             }
-            match TcpStream::connect(addr).await {
+            let mut cancelled = self.cancelled.subscribe();
+            let outcome = tokio::select! {
+                _ = cancelled.changed() => return Err(napi::Error::from_reason("socket is destroyed")),
+                result = TcpStream::connect(addr) => result,
+            };
+            match outcome {
                 Ok(connected) => {
                     stream = Some(connected);
                     break;
@@ -155,6 +179,12 @@ impl Socket {
             }
         };
 
+        if self.destroyed.load(Ordering::SeqCst)
+            || self.generation.load(Ordering::SeqCst) != generation
+        {
+            drop(stream);
+            return Err(napi::Error::from_reason("socket is destroyed"));
+        }
         if let Ok(local) = stream.local_addr() {
             *self.local_address.write().unwrap() = Some(local.ip().to_string());
             self.local_port.store(local.port(), Ordering::SeqCst);
@@ -169,8 +199,6 @@ impl Socket {
         *r_lock = Some(rh);
         let mut w_lock = self.write_half.lock().await;
         *w_lock = Some(wh);
-        self.cancelled.send_replace(false);
-        self.destroyed.store(false, Ordering::SeqCst);
         Ok(())
     }
 
@@ -253,6 +281,7 @@ impl Socket {
     /// Destroy the socket immediately and close the TCP connection.
     #[napi]
     pub async fn destroy(&self) -> napi::Result<()> {
+        self.generation.fetch_add(1, Ordering::SeqCst);
         self.destroyed.store(true, Ordering::SeqCst);
         self.cancelled.send_replace(true);
         *self.read_half.lock().await = None;
@@ -306,6 +335,9 @@ impl NetServer {
     /// Begin listening for connections.
     #[napi]
     pub async fn listen(&self, port: u16, host: Option<String>) -> napi::Result<u16> {
+        if self.listening.load(Ordering::SeqCst) || self.listener.lock().await.is_some() {
+            return Err(napi::Error::from_reason("server already listening"));
+        }
         let host = host.unwrap_or_else(|| "127.0.0.1".to_string());
         let addr = format!("{}:{}", host, port);
         let listener = TcpListener::bind(&addr).await.map_err(|e| {
@@ -313,12 +345,13 @@ impl NetServer {
         })?;
 
         let bound_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
-        self.port.store(bound_port, Ordering::SeqCst);
         let mut l = self.listener.lock().await;
         if l.is_some() {
+            // Concurrent listen won; do not overwrite its port.
             return Err(napi::Error::from_reason("server already listening"));
         }
         *l = Some(Arc::new(listener));
+        self.port.store(bound_port, Ordering::SeqCst);
         self.cancelled.send_replace(false);
         self.listening.store(true, Ordering::SeqCst);
 

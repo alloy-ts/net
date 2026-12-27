@@ -1,5 +1,5 @@
 import { expect, test } from "vite-plus/test";
-import { BlockList, SocketAddress } from "./main.ts";
+import { BlockList, SocketAddress, Socket, isGlobalUnicast } from "./main.ts";
 import * as native from "../dist/index.js";
 
 test("BlockList address/range/subnet check, Node shape", () => {
@@ -56,7 +56,7 @@ test("SocketAddress defaults, parse, validation", () => {
   expect(new SocketAddress({ family: "ipv6" }).address).toBe("::");
   expect(SocketAddress.parse("1.2.3.4:1234")?.port).toBe(1234);
   expect(SocketAddress.parse("[1::1]:1234")?.address).toBe("1::1");
-  expect(SocketAddress.parse("bogus")).toBeNull();
+  expect(SocketAddress.parse("bogus")).toBeUndefined();
   expect(() => new SocketAddress({ address: "::1" })).toThrow(/Invalid socket address/);
   expect(() => new SocketAddress({ port: 70000 })).toThrow(/65536/);
   const blockList = new BlockList();
@@ -78,4 +78,26 @@ test("Socket blockList option rejects blocked outbound connect", async () => {
   } finally {
     await server.close();
   }
+});
+
+test("fromJSON malformed keeps rules; wrong blockList type throws", () => {
+  const blockList = new BlockList();
+  blockList.addAddress("10.0.0.5");
+  expect(() => blockList.fromJSON("{not json")).toThrow(/Invalid blockList JSON/);
+  expect(() => blockList.fromJSON(["bogus"])).toThrow();
+  expect(blockList.check("10.0.0.5")).toBe(true);
+  expect(blockList.size).toBe(1);
+  expect(() => new Socket({ blockList: {} as never })).toThrow(/ERR_INVALID_ARG_TYPE/);
+  expect(() => new Socket({ blockList: "x" as never })).toThrow(/ERR_INVALID_ARG_TYPE/);
+});
+test("NON_PUBLIC_RANGES + isGlobalUnicast SSRF deny set", () => {
+  expect(BlockList.NON_PUBLIC_RANGES).toContain("0.0.0.0/8");
+  expect(BlockList.NON_PUBLIC_RANGES).toContain("100.64.0.0/10");
+  expect(BlockList.NON_PUBLIC_RANGES).toContain("64:ff9b::/96");
+  expect(Object.isFrozen(BlockList.NON_PUBLIC_RANGES)).toBe(true);
+  for (const ip of ["0.0.0.1", "100.64.0.1", "::", "::ffff:127.0.0.1", "169.254.169.254"]) {
+    expect(isGlobalUnicast(ip)).toBe(false);
+  }
+  expect(isGlobalUnicast("8.8.8.8")).toBe(true);
+  expect(isGlobalUnicast("bogus")).toBe(false);
 });

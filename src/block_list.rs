@@ -15,7 +15,8 @@ use napi::bindgen_prelude::*;
 use napi_derive::napi;
 
 /// CIDRs for private, loopback and link-local ranges (Node
-/// `BlockList.PRIVATE_RANGES`). SSRF guard material for adapters.
+/// `BlockList.PRIVATE_RANGES`). Parity only — NOT an SSRF guard;
+/// use `NON_PUBLIC_RANGES` / `is_global_unicast` for that.
 pub const PRIVATE_RANGES: [&str; 8] = [
     "10.0.0.0/8",
     "172.16.0.0/12",
@@ -26,6 +27,33 @@ pub const PRIVATE_RANGES: [&str; 8] = [
     "fe80::/10",
     "fc00::/7",
 ];
+
+/// Extended deny set for SSRF policy: every non-global-unicast range.
+/// Separate from Node-parity `PRIVATE_RANGES`.
+pub const NON_PUBLIC_RANGES: &[&str] = &[
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
+    "169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24",
+    "192.88.99.0/24", "192.168.0.0/16", "198.18.0.0/15",
+    "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4",
+    "255.255.255.255/32",
+    "::/128", "::1/128", "::ffff:0:0/96", "64:ff9b::/96",
+    "64:ff9b:1::/48", "100::/64", "2001::/32", "2001:db8::/32",
+    "2002::/16", "fc00::/7", "fe80::/10", "fec0::/10", "ff00::/8",
+];
+
+/// True only for globally routable unicast. IPv4-mapped IPv6 is
+/// judged by its embedded IPv4 address.
+pub fn is_global_unicast(ip: IpAddr) -> bool {
+    let ip = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+        v4 => v4,
+    };
+    !NON_PUBLIC_RANGES.iter().any(|cidr| {
+        let (addr, prefix) = cidr.split_once('/').unwrap();
+        let net: IpAddr = addr.parse().unwrap();
+        Rule::Subnet(net, prefix.parse().unwrap()).matches(ip)
+    })
+}
 
 fn family_of(ip: IpAddr) -> &'static str {
     match ip {
@@ -150,8 +178,12 @@ impl SocketAddress {
     }
 
     #[napi(js_name = "parse")]
-    pub fn napi_parse(input: String) -> Option<SocketAddress> {
-        Self::parse(&input)
+    pub fn napi_parse(input: String) -> Either<SocketAddress, ()> {
+        // Node returns undefined (not null) on failure.
+        match Self::parse(&input) {
+            Some(address) => Either::A(address),
+            None => Either::B(()),
+        }
     }
 }
 
@@ -309,46 +341,56 @@ impl BlockList {
         self.rules.write().unwrap().clear();
     }
 
-    /// Replace rules from `rules`/`toJSON` string form. Unparseable
-    /// entries are skipped, as in Node.
-    pub fn from_rules(&self, values: &[String]) {
-        self.clear_rules();
+    /// Replace rules from `rules`/`toJSON` string form, atomically:
+    /// every entry is validated before any rule changes, so malformed
+    /// input never clears an existing (security) rule set.
+    pub fn from_rules(&self, values: &[String]) -> std::result::Result<(), String> {
+        let mut parsed: Vec<Rule> = Vec::new();
         for value in values {
-            let _ = self.add_rule_string(value);
+            let rule = Self::parse_rule_string(value)?;
+            if !parsed.contains(&rule) {
+                parsed.push(rule);
+            }
         }
+        *self.rules.write().unwrap() = parsed;
+        Ok(())
     }
 
-    fn add_rule_string(&self, value: &str) -> std::result::Result<(), String> {
+    fn parse_rule_string(value: &str) -> std::result::Result<Rule, String> {
         if let Some(rest) = value.strip_prefix("Address: ") {
             let (family, addr) = rest.split_once(' ').ok_or("bad rule")?;
-            self.add_ip(parse_typed(addr, Some(&family.to_lowercase()))?);
+            Ok(Rule::Address(parse_typed(
+                addr,
+                Some(&family.to_lowercase()),
+            )?))
         } else if let Some(rest) = value.strip_prefix("Subnet: ") {
             let (_family, cidr) = rest.split_once(' ').ok_or("bad rule")?;
-            self.add_cidr_str(cidr)?;
+            let (addr, prefix) = cidr.split_once('/').ok_or("bad rule")?;
+            let ip: IpAddr = addr.parse().map_err(|_| "Invalid socket address")?;
+            let prefix: u32 = prefix.parse().map_err(|_| "Invalid socket address")?;
+            let max = if ip.is_ipv4() { 32 } else { 128 };
+            if prefix > max {
+                return Err("prefix out of range".to_string());
+            }
+            Ok(Rule::Subnet(ip, prefix as u8))
         } else if let Some(rest) = value.strip_prefix("Range: ") {
             let (family, range) = rest.split_once(' ').ok_or("bad rule")?;
             let ty = family.to_lowercase();
-            // IPv6 ranges contain ':' but no '-'; split on last '-'
-            // that separates two addresses is ambiguous in text form,
-            // Node emits `start-end`; try each '-' split.
-            let mut done = false;
             for (i, _) in range.match_indices('-') {
                 if let (Ok(start), Ok(end)) = (
                     parse_typed(&range[..i], Some(&ty)),
                     parse_typed(&range[i + 1..], Some(&ty)),
                 ) {
-                    self.add_range_ip(start, end)?;
-                    done = true;
-                    break;
+                    if start > end {
+                        return Err("The argument 'start' must come before end.".into());
+                    }
+                    return Ok(Rule::Range(start, end));
                 }
             }
-            if !done {
-                return Err("bad rule".to_string());
-            }
+            Err("bad rule".to_string())
         } else {
-            return Err("bad rule".to_string());
+            Err(format!("Invalid blockList rule: {value}"))
         }
-        Ok(())
     }
 }
 
@@ -377,6 +419,11 @@ impl BlockList {
     #[napi(getter, js_name = "PRIVATE_RANGES")]
     pub fn private_ranges() -> Vec<String> {
         PRIVATE_RANGES.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[napi(getter, js_name = "NON_PUBLIC_RANGES")]
+    pub fn non_public_ranges() -> Vec<String> {
+        NON_PUBLIC_RANGES.iter().map(|s| s.to_string()).collect()
     }
 
     #[napi(js_name = "isBlockList")]
@@ -444,6 +491,11 @@ impl BlockList {
 
     #[napi(js_name = "addCIDRs")]
     pub fn add_cidrs(&self, cidrs: Vec<String>) -> napi::Result<()> {
+        // Validate all before mutating: no partial security policy.
+        let probe = BlockList::new();
+        for cidr in &cidrs {
+            probe.add_cidr_str(cidr).map_err(napi::Error::from_reason)?;
+        }
         for cidr in &cidrs {
             self.add_cidr_str(cidr).map_err(napi::Error::from_reason)?;
         }
@@ -524,12 +576,28 @@ impl BlockList {
     }
 
     #[napi(js_name = "fromJSON")]
-    pub fn from_json(&self, value: Either<Vec<String>, String>) {
-        let values = match value {
+    pub fn from_json(&self, value: Either<Vec<String>, String>) -> napi::Result<()> {
+        let values: Vec<String> = match value {
             Either::A(values) => values,
-            Either::B(json) => serde_json::from_str(&json).unwrap_or_default(),
+            Either::B(json) => serde_json::from_str(&json).map_err(|e| {
+                napi::Error::from_reason(format!("Invalid blockList JSON: {e}"))
+            })?,
         };
-        self.from_rules(&values);
+        self.from_rules(&values).map_err(napi::Error::from_reason)
+    }
+}
+
+/// SSRF predicate: globally routable unicast only. Accepts string
+/// or SocketAddress; unparseable input is false (fail closed).
+#[cfg(not(target_arch = "wasm32"))]
+#[napi(namespace = "net", js_name = "isGlobalUnicast")]
+pub fn napi_is_global_unicast(address: AddressArg<'_>) -> bool {
+    match address {
+        Either::A(address) => address
+            .parse::<IpAddr>()
+            .map(is_global_unicast)
+            .unwrap_or(false),
+        Either::B(address) => is_global_unicast(address.ip()),
     }
 }
 
@@ -579,7 +647,7 @@ mod tests {
         assert!(list.check_ip(ip("fe80::1")));
         assert!(!list.check_ip(ip("8.8.8.8")));
         let restored = BlockList::new();
-        restored.from_rules(&list.rule_strings());
+        restored.from_rules(&list.rule_strings()).unwrap();
         assert_eq!(restored.rule_count(), list.rule_count());
         assert!(restored.check_ip(ip("192.168.1.1")));
     }
@@ -596,6 +664,25 @@ mod tests {
         assert_eq!(list.rule_count(), 1);
         list.remove(Rule::Address(ip("10.0.0.5")));
         assert_eq!(list.rule_count(), 0);
+    }
+
+    #[test]
+    fn from_rules_malformed_keeps_existing() {
+        let list = BlockList::new();
+        list.add_ip(ip("10.0.0.5"));
+        assert!(list.from_rules(&["bogus".to_string()]).is_err());
+        assert!(list.check_ip(ip("10.0.0.5")));
+        assert_eq!(list.rule_count(), 1);
+    }
+
+    #[test]
+    fn non_public_and_global_unicast() {
+        for blocked in ["0.0.0.1","100.64.0.1","192.0.2.1","224.0.0.1","::","64:ff9b::a00:1","::ffff:127.0.0.1","fe80::1"] {
+            assert!(!is_global_unicast(ip(blocked)), "{blocked}");
+        }
+        assert!(is_global_unicast(ip("8.8.8.8")));
+        assert!(is_global_unicast(ip("2606:4700:4700::1111")));
+        assert!(is_global_unicast(ip("::ffff:8.8.8.8")));
     }
 
     #[test]

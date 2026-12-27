@@ -1,13 +1,13 @@
 import { expect, test } from "vite-plus/test";
 import { once } from "node:events";
-import { createNetServer, connectSocket, createHttpServer, http, fs } from "./main.ts";
+import { createNetServer, connectSocket, Socket, NetServer, nodeNet, createHttpServer, http, fs } from "./main.ts";
 import * as native from "../dist/index.js";
 
 test("Node TCP streams exchange data and expose connection metadata", async () => {
-  const server = createNetServer((socket) => socket.pipe(socket));
+  const server = nodeNet.createServer((socket) => socket.pipe(socket));
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
-  const client = connectSocket((server.address() as { port: number }).port, "127.0.0.1");
+  const client = nodeNet.connect((server.address() as { port: number }).port, "127.0.0.1");
   try {
     await once(client, "connect");
     expect(client.remoteAddress).toBe("127.0.0.1");
@@ -73,4 +73,28 @@ test("native destroy cancels an outstanding read", async () => {
     await peer.destroy();
     await server.close();
   }
+});
+
+test("exported Socket/NetServer are native, Node facade stays under nodeNet", async () => {
+  expect(Socket).toBe(native.net.Socket);
+  expect(NetServer).toBe(native.net.NetServer);
+  expect(createNetServer).toBe(native.net.createNetServer);
+  expect(connectSocket).toBe(native.net.connectSocket);
+  expect(nodeNet.Socket).not.toBe(Socket);
+  const server = createNetServer();
+  const port = await server.listen(0, "127.0.0.1");
+  await expect(server.listen(0, "127.0.0.1")).rejects.toThrow(/already listening/);
+  expect(server.port).toBe(port);
+  const accepted = server.accept();
+  const client = await connectSocket(port, "127.0.0.1");
+  const peer = await accepted;
+  await client.destroy(); await peer.destroy(); await server.close();
+});
+test("destroy during pending connect is not undone", async () => {
+  const socket = new Socket();
+  const pending = socket.connect(9, "10.255.255.1");
+  const rejected = expect(pending).rejects.toThrow(/destroyed|connect failed/);
+  await socket.destroy();
+  await rejected;
+  expect(socket.destroyed).toBe(true);
 });

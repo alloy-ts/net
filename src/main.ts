@@ -1,7 +1,7 @@
 // All NAPI exports live under the `net` namespace (#[napi(namespace = "net")]).
 // Top-level names are re-exported for compatibility, except where a Web/Node
 // facade below already owns the name (Request, Response, File, Blob, fetch,
-// Socket, createNetServer, connectSocket).
+// connectSocket).
 import { net } from "../dist/index.js";
 import { Server, serve } from "./serve.ts";
 
@@ -24,7 +24,18 @@ export type SocketAddress = net.SocketAddress;
 Object.defineProperty(BlockList, "PRIVATE_RANGES", {
   value: Object.freeze(new BlockList().PRIVATE_RANGES),
 });
+Object.defineProperty(BlockList, "NON_PUBLIC_RANGES", {
+  value: Object.freeze(new BlockList().NON_PUBLIC_RANGES),
+});
 export const { RegExpRouter, TrieRouter, SmartRouter, AbortFlag } = net;
+// Raw TCP types are ours (Rust, src/socket.rs); Node's stay under nodeNet.
+export const Socket = net.Socket;
+export const NetServer = net.NetServer;
+export const createNetServer = net.createNetServer;
+export const connectSocket = net.connectSocket;
+export type Socket = net.Socket;
+export type NetServer = net.NetServer;
+export const isGlobalUnicast = net.isGlobalUnicast;
 export type Stack = net.Stack;
 export { Client } from "./client.ts";
 export type { ClientOptions } from "./client.ts";
@@ -65,12 +76,6 @@ export type ResponseInit = globalThis.ResponseInit;
 export * as nodeNet from "node:net";
 export * as http from "node:http";
 export * as fs from "node:fs";
-export {
-  Socket,
-  Server as NetServer,
-  createServer as createNetServer,
-  connect as connectSocket,
-} from "node:net";
 export {
   IncomingMessage,
   ServerResponse,
