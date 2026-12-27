@@ -50,7 +50,14 @@ export function streamSSE(
   let cancelled = false;
   let closing = false;
   let writePending = false;
+  let terminalError: unknown;
   let capacityWaiter: (() => void) | undefined;
+
+  const wakeCapacityWaiter = (): void => {
+    const wake = capacityWaiter;
+    capacityWaiter = undefined;
+    wake?.();
+  };
   let inFlight: Promise<void> = Promise.resolve();
   const aborter = new AbortController();
 
@@ -60,16 +67,12 @@ export function streamSSE(
         controller = inner;
       },
       pull() {
-        const wake = capacityWaiter;
-        capacityWaiter = undefined;
-        wake?.();
+        wakeCapacityWaiter();
       },
-      cancel() {
+      cancel(reason) {
         cancelled = true;
-        aborter.abort();
-        const wake = capacityWaiter;
-        capacityWaiter = undefined;
-        wake?.();
+        aborter.abort(reason);
+        wakeCapacityWaiter();
       },
     },
     { highWaterMark: 1 },
@@ -83,17 +86,29 @@ export function streamSSE(
     writePending = true;
     inFlight = (async () => {
       try {
-        while (!cancelled && controller && (controller.desiredSize ?? 0) <= 0) {
+        while (!cancelled && !terminalError && controller && (controller.desiredSize ?? 0) <= 0) {
           await new Promise<void>((resolve) => {
             capacityWaiter = resolve;
           });
         }
+        if (terminalError) throw terminalError;
         if (cancelled || !controller) throw new Error("SSE stream is closed");
         controller.enqueue(bytes);
       } finally {
         writePending = false;
       }
     })();
+    // Observe detached writes immediately without changing the promise
+    // returned to a caller that correctly awaits it.
+    void inFlight.catch((error) => {
+      if (!cancelled && !terminalError) {
+        try {
+          console.error("Unobserved SSE write rejection; await writeSSE/heartbeat", error);
+        } catch {
+          // Diagnostics must never create a second failure path.
+        }
+      }
+    });
     return inFlight;
   };
 
@@ -128,6 +143,9 @@ export function streamSSE(
       await produce(stream);
     } catch (error) {
       if (!cancelled) {
+        terminalError = error;
+        aborter.abort(error);
+        wakeCapacityWaiter();
         try {
           controller?.error(error);
         } catch {
