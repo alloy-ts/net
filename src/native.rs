@@ -730,6 +730,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn drain_deadline_cancels_pending_native_handler() {
+        let captured = Arc::new(std::sync::Mutex::new(None));
+        let captured_handler = captured.clone();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let started_handler = started.clone();
+        let stack = Stack::new();
+        stack.get("/test", move |c: Context<()>, _next: Next<()>| {
+            let captured = captured_handler.clone();
+            let started = started_handler.clone();
+            async move {
+                *captured.lock().unwrap() = Some(c);
+                started.notify_one();
+                std::future::pending::<crate::net::Result<crate::net::Response>>().await
+            }
+        });
+        let app = Arc::new(App {
+            core: Arc::new(CoreServer::new(stack.snapshot(), None, "127.0.0.1", 0)),
+            env: Arc::new(()),
+            drain: Arc::new(DrainSignal::new()),
+        });
+        let task = tokio::spawn(dispatch(State(app.clone()), test_request()));
+        started.notified().await;
+        app.drain.cancel();
+
+        let response = task.await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            captured.lock().unwrap().as_ref().unwrap().signal_cancelled(),
+            "the drain deadline must cancel the active request context"
+        );
+    }
+
+    #[tokio::test]
     async fn disconnect_while_handler_is_pending_cancels_context() {
         let captured_slot = Arc::new(std::sync::Mutex::new(None));
         let slot = captured_slot.clone();
