@@ -337,7 +337,7 @@ export class Server extends NativeServer {
           if (name === "basePath") {
             return server.#stackView([...prefixes, String(args[0])]);
           }
-          const kind = kinds[name];
+          const kind = kinds[name] ?? (routeMethods.has(name) ? "route" : undefined);
           if (kind !== undefined) {
             const previousPath = lastPath;
             const nextPath =
