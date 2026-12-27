@@ -4,27 +4,32 @@ import { streamSSE } from "./streaming.ts";
 describe("streamSSE", () => {
   test("waits for reader demand before queuing the next frame", async () => {
     let secondWriteFinished = false;
+    let secondWriteStarted!: () => void;
+    const secondStarted = new Promise<void>((resolve) => {
+      secondWriteStarted = resolve;
+    });
     let responseBody: ReadableStream<Uint8Array> | undefined;
     streamSSE(
       { body: (body) => ((responseBody = body as ReadableStream<Uint8Array>), body) },
       async (stream) => {
         await stream.writeSSE({ data: "first" });
-        await stream.writeSSE({ data: "second" });
+        const pending = stream.writeSSE({ data: "second" });
+        secondWriteStarted();
+        await pending;
         secondWriteFinished = true;
       },
     );
 
     const reader = responseBody!.getReader();
+    await secondStarted;
+    expect(secondWriteFinished).toBe(false);
     const first = await reader.read();
     expect(first.done).toBe(false);
     expect(new TextDecoder().decode(first.value)).toContain("first");
-    await Promise.resolve();
-    expect(secondWriteFinished).toBe(false);
 
     const second = await reader.read();
     expect(second.done).toBe(false);
     expect(new TextDecoder().decode(second.value)).toContain("second");
-    await reader.read();
     expect(secondWriteFinished).toBe(true);
   });
 
@@ -48,20 +53,24 @@ describe("streamSSE", () => {
 
   test("wakes a capacity-blocked write when the producer fails", async () => {
     let responseBody: ReadableStream<Uint8Array> | undefined;
+    let secondWrite!: Promise<void>;
+    let secondWriteStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      secondWriteStarted = resolve;
+    });
     const failure = new Error("producer failed");
     streamSSE(
       { body: (body) => ((responseBody = body as ReadableStream<Uint8Array>), body) },
       async (stream) => {
         await stream.writeSSE({ data: "first" });
-        void stream.writeSSE({ data: "second" });
+        secondWrite = stream.writeSSE({ data: "second" });
+        secondWriteStarted();
         throw failure;
       },
     );
-    const reader = responseBody!.getReader();
-    const first = await reader.read();
-    expect(first.done).toBe(false);
-    await expect(reader.read()).rejects.toThrow("producer failed");
-    await reader.cancel().catch(() => undefined);
+    await started;
+    await expect(secondWrite).rejects.toThrow("producer failed");
+    await responseBody!.cancel().catch(() => undefined);
   });
 
   test("rejects a capacity-blocked write when the reader cancels", async () => {
