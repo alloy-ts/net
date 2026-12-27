@@ -301,7 +301,8 @@ export class Server extends NativeServer {
         const value = Reflect.get(current, property, current) as unknown;
         if (typeof value !== "function") return value;
         const method = String(property);
-        if (kinds[method]) {
+        const kind = kinds[method];
+        if (kind) {
           return (...args: unknown[]) => {
             const effectiveArgs = [...args];
             const pathIndex = method === "on" ? 1 : 0;
@@ -312,7 +313,7 @@ export class Server extends NativeServer {
                 effectiveArgs.splice(pathIndex, 0, lastPath);
               }
             }
-            server.#record(kinds[method], (stack) => {
+            server.#record(kind, (stack) => {
               const view = resolveView(stack);
               const register = Reflect.get(view, property, view) as (...values: unknown[]) => unknown;
               register.apply(view, effectiveArgs);
