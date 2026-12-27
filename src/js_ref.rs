@@ -162,6 +162,9 @@ impl JsRef {
                 "JavaScript reference accessed from a different N-API environment or thread",
             ));
         }
+        if !*lock(&self.0.queue.alive) {
+            return Err(Error::from_reason("JavaScript reference environment is shutting down"));
+        }
         let mut result = std::ptr::null_mut();
         check_status!(unsafe {
             sys::napi_get_reference_value(env.raw(), self.0.inner, &mut result)
