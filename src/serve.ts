@@ -286,11 +286,9 @@ export class Server extends NativeServer {
             const nextPath =
               routeMethods.has(name) && typeof args[0] === "string"
                 ? args[0]
-                : name === "use"
-                  ? typeof args[0] === "string" ? args[0] : "*"
-                  : name === "on"
-                    ? Array.isArray(args[1]) ? String(args[1][args[1].length - 1] ?? previousPath) : String(args[1] ?? previousPath)
-                    : previousPath;
+                : name === "on"
+                  ? Array.isArray(args[1]) ? String(args[1][args[1].length - 1] ?? previousPath) : String(args[1] ?? previousPath)
+                  : previousPath;
             server.#record(kind, (stack) => {
               const scoped = prefixes.reduce((current, prefix) => current.basePath(prefix), stack);
               const method = (scoped as unknown as Record<string, (...values: unknown[]) => unknown>)[name];
