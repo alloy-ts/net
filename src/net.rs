@@ -857,6 +857,33 @@ impl<E> Stack<E> {
         }
     }
 
+    /// Replace this builder's shared registration state in place while
+    /// preserving its identity. Existing Stack handles and base-path views
+    /// therefore continue publishing to the same listener after reload.
+    pub(crate) fn replace_from(&self, source: &Self) {
+        if Arc::ptr_eq(&self.inner, &source.inner) {
+            return;
+        }
+
+        let records = source.inner.records.lock_recover().clone();
+        let not_found = source.inner.not_found.lock_recover().clone();
+        let on_error = source.inner.on_error.lock_recover().clone();
+        let strict = source.is_strict();
+        let timeout = *source.inner.timeout.lock_recover();
+
+        let mut router = AnyRouter::new(self.inner.router_kind);
+        for (id, record) in records.iter().enumerate() {
+            let _ = router.add(&record.method, &record.path, id as u32);
+        }
+
+        *self.inner.router.lock_recover() = router;
+        *self.inner.records.lock_recover() = records;
+        *self.inner.not_found.lock_recover() = not_found;
+        *self.inner.on_error.lock_recover() = on_error;
+        self.inner.strict.store(strict, std::sync::atomic::Ordering::SeqCst);
+        *self.inner.timeout.lock_recover() = timeout;
+    }
+
     pub(crate) fn set_not_found(&self, handler: Arc<dyn Handler<E>>) {
         *self.inner.not_found.lock_recover() = Some(handler);
     }
