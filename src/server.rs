@@ -1135,6 +1135,64 @@ impl Server {
         self.view.inner.listening.load(Ordering::SeqCst)
     }
 
+    /// In-process dispatch through the same ActiveSlot used by the
+    /// listener. This keeps fetch()/request() and network requests on
+    /// one committed generation after reload.
+    #[napi(
+        ts_args_type = "request: globalThis.Request, bindings?: unknown, execution?: unknown",
+        ts_return_type = "Promise<globalThis.Response>"
+    )]
+    pub fn fetch(
+        &self,
+        env: Env,
+        request: Unknown,
+        bindings: Option<Unknown>,
+        execution: Option<Unknown>,
+    ) -> Result<Unknown<'static>> {
+        let prepared = prepare_request(&env, &request)?;
+        let env_value = bindings
+            .map(|value| create_js_ref(&env, &value))
+            .transpose()?;
+        let execution = execution
+            .map(|value| create_js_ref(&env, &value))
+            .transpose()?;
+        let inner = self.view.inner.clone();
+        let get_path = inner.get_path.lock_recover().clone();
+        dispatch_prepared_inner(&env, inner, get_path, prepared, env_value, execution)
+    }
+
+    #[napi(
+        ts_args_type = "input: string | globalThis.Request, init?: globalThis.RequestInit, bindings?: unknown, execution?: unknown",
+        ts_return_type = "Promise<globalThis.Response>"
+    )]
+    pub fn request(
+        &self,
+        env: Env,
+        input: Either<String, Unknown>,
+        init: Option<Unknown>,
+        bindings: Option<Unknown>,
+        execution: Option<Unknown>,
+    ) -> Result<Unknown<'static>> {
+        let request = match input {
+            Either::A(value) => {
+                let url = if value.starts_with("http://") || value.starts_with("https://") {
+                    value
+                } else {
+                    format!("http://localhost{}", merge_path("/", &value))
+                };
+                new_request(&env, &url, init)?
+            }
+            Either::B(request) => {
+                if let Some(init) = init {
+                    new_request_from(&env, &request, &init)?
+                } else {
+                    request
+                }
+            }
+        };
+        self.fetch(env, request, bindings, execution)
+    }
+
     // Declared Promise<void>: the exported Server's start() blocks
     // until stopped. The native promise resolves with the bound
     // port, which the overlay glue uses for `ready`/`listen()`.
@@ -1254,7 +1312,7 @@ impl Server {
             slot: source.slot.clone(),
             not_found_js: StdMutex::new(source.not_found_js.lock_recover().clone()),
             pending: source.pending.clone(),
-            get_path: StdMutex::new(None),
+            get_path: StdMutex::new(source.get_path.lock_recover().clone()),
             legacy_remote: StdMutex::new(source.legacy_remote.lock_recover().clone()),
             running: Mutex::new(None),
             timer: StdMutex::new(None),
@@ -2593,11 +2651,24 @@ fn to_static(value: Unknown) -> Unknown<'static> {
 fn dispatch_prepared(
     env: &Env,
     server: &Stack,
+    prepared: Prepared,
+    env_value: Option<JsRef>,
+    execution: Option<JsRef>,
+) -> Result<Unknown<'static>> {
+    let inner = server.view.inner.clone();
+    let get_path = inner.get_path.lock_recover().clone();
+    dispatch_prepared_inner(env, inner, get_path, prepared, env_value, execution)
+}
+
+fn dispatch_prepared_inner(
+    env: &Env,
+    inner: Arc<Inner>,
+    get_path: Option<UserFn>,
     mut prepared: Prepared,
     env_value: Option<JsRef>,
     execution: Option<JsRef>,
 ) -> Result<Unknown<'static>> {
-    if let Some(func) = server.view.inner.get_path.lock_recover().as_ref() {
+    if let Some(func) = get_path.as_ref() {
         let request = build_raw_request(
             env,
             &prepared.url,
@@ -2618,7 +2689,6 @@ fn dispatch_prepared(
             }
         }
     }
-    let inner = server.view.inner.clone();
     let promise = env.spawn_future_with_callback(
         async move { dispatch_inner(inner, prepared, env_value, execution).await },
         finish_wire,
