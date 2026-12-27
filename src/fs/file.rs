@@ -77,12 +77,14 @@ impl File {
     }
 
     #[napi(getter)]
-    pub fn size(&self) -> f64 {
-        if let Ok(metadata) = fs::metadata(&self.path) {
-            metadata.len() as f64
-        } else {
-            0.0
-        }
+    pub fn size(&self) -> napi::Result<f64> {
+        let metadata = fs::metadata(&self.path).map_err(|error| {
+            napi::Error::new(
+                Status::GenericFailure,
+                format!("failed to read file metadata: {error}"),
+            )
+        })?;
+        Ok(metadata.len() as f64)
     }
 
     #[napi(getter, js_name = "type")]
