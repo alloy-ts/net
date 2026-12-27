@@ -45,4 +45,44 @@ describe("streamSSE", () => {
     await responseBody!.cancel();
     expect(producerSignal?.aborted).toBe(true);
   });
+
+  test("wakes a capacity-blocked write when the producer fails", async () => {
+    let responseBody: ReadableStream<Uint8Array> | undefined;
+    const failure = new Error("producer failed");
+    streamSSE(
+      { body: (body) => ((responseBody = body as ReadableStream<Uint8Array>), body) },
+      async (stream) => {
+        await stream.writeSSE({ data: "first" });
+        void stream.writeSSE({ data: "second" });
+        throw failure;
+      },
+    );
+    const reader = responseBody!.getReader();
+    const first = await reader.read();
+    expect(first.done).toBe(false);
+    await expect(reader.read()).rejects.toThrow("producer failed");
+    await reader.cancel().catch(() => undefined);
+  });
+
+  test("rejects a capacity-blocked write when the reader cancels", async () => {
+    let responseBody: ReadableStream<Uint8Array> | undefined;
+    let secondWriteRejected = false;
+    streamSSE(
+      { body: (body) => ((responseBody = body as ReadableStream<Uint8Array>), body) },
+      async (stream) => {
+        await stream.writeSSE({ data: "first" });
+        try {
+          await stream.writeSSE({ data: "second" });
+        } catch {
+          secondWriteRejected = true;
+        }
+      },
+    );
+    const reader = responseBody!.getReader();
+    await reader.read();
+    await reader.cancel();
+    await Promise.resolve();
+    expect(secondWriteRejected).toBe(true);
+  });
+
 });
