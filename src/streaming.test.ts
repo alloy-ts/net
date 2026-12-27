@@ -1,0 +1,48 @@
+import { describe, expect, test } from "vite-plus/test";
+import { streamSSE } from "./streaming.ts";
+
+describe("streamSSE", () => {
+  test("waits for reader demand before queuing the next frame", async () => {
+    let secondWriteFinished = false;
+    let responseBody: ReadableStream<Uint8Array> | undefined;
+    streamSSE(
+      { body: (body) => ((responseBody = body as ReadableStream<Uint8Array>), body) },
+      async (stream) => {
+        await stream.writeSSE({ data: "first" });
+        await stream.writeSSE({ data: "second" });
+        secondWriteFinished = true;
+      },
+    );
+
+    const reader = responseBody!.getReader();
+    const first = await reader.read();
+    expect(first.done).toBe(false);
+    expect(new TextDecoder().decode(first.value)).toContain("first");
+    await Promise.resolve();
+    expect(secondWriteFinished).toBe(false);
+
+    const second = await reader.read();
+    expect(second.done).toBe(false);
+    expect(new TextDecoder().decode(second.value)).toContain("second");
+    await reader.read();
+    expect(secondWriteFinished).toBe(true);
+  });
+
+  test("aborts the producer signal when the response reader cancels", async () => {
+    let responseBody: ReadableStream<Uint8Array> | undefined;
+    let producerSignal: AbortSignal | undefined;
+    streamSSE(
+      { body: (body) => ((responseBody = body as ReadableStream<Uint8Array>), body) },
+      (stream) => {
+        producerSignal = stream.signal;
+        return new Promise<void>((resolve) => {
+          stream.signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+      },
+    );
+
+    expect(producerSignal?.aborted).toBe(false);
+    await responseBody!.cancel();
+    expect(producerSignal?.aborted).toBe(true);
+  });
+});
