@@ -1,29 +1,37 @@
-# Adversarial review opinion — LazyFile / BlobSource and Server reload
+# Adversarial review opinion — LazyFile / BlobSource and the prior Server findings
 
-**Verdict: do not ratify or merge until CI passes.** The PR now includes a targeted fix for the two reported Server registration/reload defects, but the fix has not been built or executed in this environment.
+**Verdict: improved, but not verified; keep PR #1 draft and unmerged until exact-head CI passes.**
 
-## Server findings and changes
+## Status of the previously reported findings
 
-The review reported that (1) registrations made through Server methods after reload updated only the TypeScript builder, not the native listener's ActiveSlot, and (2) a Stack/basePath handle captured before reload could publish stale routes.
+| Prior finding | Current status | Evidence / qualification |
+|---|---|---|
+| Generation auxiliary state could diverge from the leased Stack | **Resolved in the current branch** | `JsGeneration` stores `not_found` and `timeout` in the same `Generation.config`; `dispatch_inner` loads both from the same lease. The old mutable fields remain as builder-side mirrors, not dispatch inputs. |
+| Native bind/reload listener snapshot race | **Fixed in this branch; needs race tests** | `src/active_slot.rs` now holds the lifecycle lock through validation, compile/publish and address update. `src/native.rs` snapshots listener config and reserves `Binding` under that same lock. |
+| `c.signal` timer cleanup and response-body cancellation | **Already addressed in the current branch** | `src/server.rs` stores a timeout cleanup TSFN and clears the JS timer after dispatch; timeout/HEAD/body-drop share a terminal latch. `CancelOnDropStream::drop` cancels the JS reader and aborts once. This does not imply the caller's raw request signal is mutated. |
+| Unknown HEAD length emitted as `Content-Length: 0` | **Fixed in this branch** | `src/native.rs` now emits Content-Length only when an explicit or computed GET length exists. |
+| Failed imperative registration recorded before apply | **Already addressed in the current branch** | `src/serve.ts` applies to the builder and publishes before appending the imperative replay record. A failed apply is not appended. |
+| Adapter drain policy diverged | **Fixed to a common 2-second bound in this branch** | N-API stop already waits two seconds; native Axum now waits for graceful drain for up to two seconds after shutdown is signalled, then drops the serve future. The duration is still a hard-coded default, not configurable. |
+| Route regex/pattern compilation had no explicit budget | **Partially fixed in this branch** | `src/router.rs` caps route pattern bytes at 4096 and compiled regexp source at 16 KiB, including TrieRouter registration. A total route-count / aggregate compiled-memory budget is still absent. |
+| N-API File metadata errors looked like empty files | **Fixed narrowly; capability security remains open** | `src/fs/file.rs` now returns a metadata error from the size getter instead of returning zero. The existing File API still accepts arbitrary local paths and directly reads/writes/deletes them; it is not the proposed injected, rooted LazyFile capability. |
 
-The current implementation on `feat/activeslot-specificity` has a native `replaceStack` publication API. This PR now:
+## Remaining confirmed or material risks
 
-- Routes Stack-compatible handles as real native Stack registration views, with their methods decorated to delegate through the owning Server. This preserves N-API class identity for APIs such as `route()` and `mount()` while avoiding stale builders. A handle captured before reload resolves methods against the Server's current generation rather than retaining the old builder.
-- Makes `basePath()` return the same kind of delegating view, including views captured before reload.
-- Publishes every imperative registration to the native Server slot via `replaceStack(current)`, in addition to recording it for future Keep reloads.
-- Keeps a stable identity for `server.stack` across reloads.
-- Adds a regression test that registers after reload, then registers again through pre-reload `stack` and `basePath` handles, and checks both in-process and network dispatch. It also checks that the replaced route table does not reappear.
+1. **File API security/layering remains unresolved.** The current `File` constructor accepts arbitrary path strings and direct filesystem operations. Do not treat the pure URI parser as an access-control boundary. Before production use, retain this API as explicitly legacy or require a rooted/injected filesystem capability.
+2. **Regex resource accounting is partial.** Per-pattern and generated-source limits now bound a single pattern, but a caller can still register many individually valid routes. Add an aggregate route-count/compiled-size budget if route registration is untrusted or dynamically exposed.
+3. **Drain is bounded but not configurable.** Two seconds is now consistent across the N-API and native adapters; choose and document whether that is the intended public default and whether it should be an option.
+4. **Exact A/B/C conformance gates remain unreviewed.** `spec-v2-draft.md` and `CONTEXT.md` were not available at the requested repository paths in this session. I cannot honestly label those gates exitable or claim full spec-v2 conformance.
+5. **No execution verification.** The current environment exposed GitHub file/commit operations but no repository checkout or test runner. I did not run Cargo, TypeScript, formatting, or CI commands. The changes must be built and tested on the exact PR head.
 
-These changes address the two reported failure mechanisms at the TypeScript overlay boundary. They do not prove the absence of other ActiveSlot, listener, or concurrency defects.
+## Sound areas retained
 
-## Evidence and remaining blockers
-
-The implementation was rebased onto the reported `0963722` head, and PR #1 is intended to target `feat/activeslot-specificity` so its diff remains scoped to the proposal and fix.
-
-No package install, TypeScript test run, Cargo test, or CI execution was available here. The regression test is added but **not yet run**. Require a passing run on the exact PR head before approval.
-
-The earlier LazyFile / BlobSource URI and range reference code remains pure reference logic only. It does not implement filesystem, HTTPS, or Git adapters, does not authorize file access, and does not establish adapter-level consistency or cancellation behavior.
+- Generation leases wrap streamed response bodies, keeping the leased generation alive through body completion/drop.
+- Dispatch reads the JS not-found handler and timeout from the same generation config as its Stack.
+- Routing uses method-aware matching and path-only matches for 405/Allow; specificity tests cover static, regex-param, param, optional and wildcard precedence.
+- PatchField Set/Clear semantics remove the corresponding imperative entries.
+- HEAD dispatch drops unread body streams rather than polling them.
+- Static body-bearing Responses are rejected in favor of a factory, avoiding one-shot response replay.
 
 ## Opinion
 
-The two reported reload/registration defects have been addressed in code and covered by a focused regression test, but their fix remains unverified until CI executes. Keep this PR draft and unmerged pending exact-head TypeScript and Rust checks, differential URI/range tests, and review of the remaining routing, lifecycle, cancellation, env, and HEAD findings.
+The specific defects previously reported for generation config isolation, bind/reload snapshotting, timer cleanup, HEAD length, registration recording, and adapter drain now have corresponding code paths that address them. Regex budgeting and File metadata reporting are partial fixes; filesystem capability isolation remains a substantive open issue. I would not merge until the new lifecycle/drain/HEAD/regex/File tests run on the exact PR head, plus the outstanding File capability decision and exact A/B/C spec review are resolved.
