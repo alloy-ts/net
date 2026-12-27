@@ -391,6 +391,9 @@ struct Inner {
     timer: StdMutex<Option<JsRef>>,
     /// Handler timeout budget from `timeoutMs` (alias `timeout`).
     timeout: StdMutex<Option<Duration>>,
+    /// Optional server-wide bindings object, retained by reference for
+    /// network dispatch just like the per-fetch bindings argument.
+    env: Option<JsRef>,
 }
 
 struct LegacyTable {
@@ -735,6 +738,7 @@ impl Stack {
             running: Mutex::new(None),
             timer: StdMutex::new(None),
             timeout: StdMutex::new(timeout),
+            env: None,
         });
         *inner.legacy_remote.lock_recover() =
             legacy_remote(&env, &inner, legacy_routes, legacy_fetch)?;
@@ -1115,8 +1119,8 @@ impl Stack {
     /// Wrap this stack in a server (listener). Does not start it:
     /// `await stack.serve({ port: 0 }).start()`.
     #[napi(ts_args_type = "options?: { port?: number; host?: string }", ts_return_type = "Server")]
-    pub fn serve(&self, options: Option<Object>) -> Result<Server> {
-        Server::from_stack(self, options)
+    pub fn serve(&self, env: Env, options: Option<Object>) -> Result<Server> {
+        Server::from_stack(&env, self, options)
     }
 }
 
@@ -1126,8 +1130,8 @@ impl Server {
         constructor,
         ts_args_type = "stack: Stack, options?: { port?: number; host?: string }"
     )]
-    pub fn new(stack: ClassInstance<Stack>, options: Option<Object>) -> Result<Self> {
-        Self::from_stack(&stack, options)
+    pub fn new(env: Env, stack: ClassInstance<Stack>, options: Option<Object>) -> Result<Self> {
+        Self::from_stack(&env, &stack, options)
     }
 
     #[napi(getter)]
@@ -1233,12 +1237,25 @@ impl Server {
 }
 
 impl Server {
-    fn from_stack(stack: &Stack, options: Option<Object>) -> Result<Self> {
+    fn from_stack(env: &Env, stack: &Stack, options: Option<Object>) -> Result<Self> {
         // Listener state is per-server, never shared through the
         // stack: clone the inner, share only slot/builder/pending.
         let source = &stack.view.inner;
         let mut port = source.configured_port.load(Ordering::SeqCst);
         let mut host = source.host.lock_recover().clone();
+        let env_bindings = if let Some(options) = options.as_ref() {
+            if let Ok(value) = options.get_named_property::<Unknown>("env") {
+                if is_defined(&value) {
+                    Some(create_js_ref(env, &value)?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         if let Some(options) = options {
             if let Ok(value) = options.get_named_property::<u16>("port") {
                 port = value;
@@ -1261,6 +1278,7 @@ impl Server {
             running: Mutex::new(None),
             timer: StdMutex::new(None),
             timeout: StdMutex::new(*source.timeout.lock_recover()),
+            env: env_bindings,
         });
         Ok(Self {
             view: View {
@@ -3281,7 +3299,7 @@ async fn axum_dispatch(
             MAX_BODY_BYTES as usize,
         )),
     };
-    let wire = match dispatch_inner(inner, prepared, None, None).await {
+    let wire = match dispatch_inner(inner.clone(), prepared, inner.env.clone(), None).await {
         Ok(wire) => wire,
         Err(_) => return axum_error(StatusCode::INTERNAL_SERVER_ERROR),
     };
