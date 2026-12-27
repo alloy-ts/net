@@ -354,9 +354,8 @@ impl<E, C> CoreServer<E, C> {
     }
 
     /// Reload transaction with address validation. The lifecycle
-    /// snapshot is taken and released before the gate/compile, so
-    /// compilation never blocks bind/stop; a transition in progress
-    /// rejects instead of racing the binding.
+    /// Lifecycle serialization is held across compile/publication so
+    /// bind cannot reserve a stale address snapshot.
     pub fn reload<Err, F>(
         &self,
         host: &PatchField<String>,
