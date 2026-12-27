@@ -420,6 +420,8 @@ struct Inner {
     drain_timeout: StdMutex<Duration>,
     /// Broadcasts the forced-drain deadline to active dispatch and body streams.
     drain: StdMutex<Arc<DrainSignal>>,
+    /// Requests remain active through response-body EOF, not just dispatch.
+    active: StdMutex<Arc<ActiveRequests>>,
 }
 
 struct DrainSignal {
@@ -443,6 +445,68 @@ impl DrainSignal {
         }
         let _ = receiver.changed().await;
     }
+}
+
+struct ActiveRequests {
+    sender: tokio::sync::watch::Sender<usize>,
+}
+
+impl ActiveRequests {
+    fn new() -> Self {
+        let (sender, _) = tokio::sync::watch::channel(0);
+        Self { sender }
+    }
+
+    fn enter(self: &Arc<Self>) -> ActiveRequestGuard {
+        self.sender.send_modify(|count| *count += 1);
+        ActiveRequestGuard {
+            active: self.clone(),
+        }
+    }
+
+    async fn wait_empty(&self) {
+        let mut receiver = self.sender.subscribe();
+        loop {
+            if *receiver.borrow() == 0 {
+                return;
+            }
+            if receiver.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    fn leave(&self) {
+        self.sender
+            .send_modify(|count| *count = count.saturating_sub(1));
+    }
+}
+
+struct ActiveRequestGuard {
+    active: Arc<ActiveRequests>,
+}
+
+impl Drop for ActiveRequestGuard {
+    fn drop(&mut self) {
+        self.active.leave();
+    }
+}
+
+fn keep_active(stream: BoxByteStream, guard: ActiveRequestGuard) -> BoxByteStream {
+    use futures_util::StreamExt;
+
+    Box::pin(futures_util::stream::unfold(
+        (stream, Some(guard)),
+        |(mut stream, guard)| async move {
+            match stream.next().await {
+                Some(item) => Some((item, (stream, guard))),
+                None => {
+                    drop(guard);
+                    None
+                }
+            }
+        },
+    ))
 }
 
 struct LegacyTable {
@@ -789,6 +853,7 @@ impl Stack {
             timeout: StdMutex::new(timeout),
             drain_timeout: StdMutex::new(Duration::from_secs(2)),
             drain: StdMutex::new(Arc::new(DrainSignal::new())),
+            active: StdMutex::new(Arc::new(ActiveRequests::new())),
         });
         *inner.legacy_remote.lock_recover() =
             legacy_remote(&env, &inner, legacy_routes, legacy_fetch)?;
@@ -1327,6 +1392,7 @@ impl Server {
             timeout: StdMutex::new(*source.timeout.lock_recover()),
             drain_timeout: StdMutex::new(drain_timeout),
             drain: StdMutex::new(Arc::new(DrainSignal::new())),
+            active: StdMutex::new(Arc::new(ActiveRequests::new())),
         });
         Ok(Self {
             view: View {
@@ -3258,6 +3324,7 @@ async fn axum_start(inner: Arc<Inner>, extra: Router) -> Result<u16> {
         .port();
     inner.bound_port.store(bound, Ordering::SeqCst);
     *inner.drain.lock_recover() = Arc::new(DrainSignal::new());
+    *inner.active.lock_recover() = Arc::new(ActiveRequests::new());
     let app = axum_router(inner.clone()).merge(extra);
     let (shutdown, done) = oneshot::channel();
     let active = inner.clone();
@@ -3352,6 +3419,8 @@ async fn axum_dispatch(
             MAX_BODY_BYTES as usize,
         )),
     };
+    let active = inner.active.lock_recover().clone();
+    let active_guard = active.enter();
     let drain = inner.drain.lock_recover().clone();
     let wire = tokio::select! {
         result = dispatch_inner(inner, prepared, Value::Null, None) => match result {
@@ -3395,12 +3464,17 @@ async fn axum_dispatch(
     // The response body is written as it is produced.
     let body =
         if wire.head || status == StatusCode::NO_CONTENT || status == StatusCode::NOT_MODIFIED {
+            drop(active_guard);
             AxumBody::empty()
         } else {
             match wire.body {
-                net::Body::Buffered(bytes) => AxumBody::from(bytes),
+                net::Body::Buffered(bytes) => {
+                    drop(active_guard);
+                    AxumBody::from(bytes)
+                }
                 net::Body::Stream(stream) => {
                     let source = stream.take().unwrap_or_else(crate::body::empty_stream);
+                    let source = keep_active(source, active_guard);
                     AxumBody::from_stream(until_drain(source, drain))
                 }
             }
@@ -3444,7 +3518,8 @@ async fn axum_stop(inner: Arc<Inner>) -> Result<()> {
     if let Some(mut server) = running.take() {
         let _ = server.shutdown.send(());
         let drain_timeout = *inner.drain_timeout.lock_recover();
-        if tokio::time::timeout(drain_timeout, &mut server.task)
+        let active = inner.active.lock_recover().clone();
+        if tokio::time::timeout(drain_timeout, active.wait_empty())
             .await
             .is_err()
         {
@@ -3452,9 +3527,10 @@ async fn axum_stop(inner: Arc<Inner>) -> Result<()> {
             // Broadcast before aborting the listener task so in-flight
             // dispatch futures and response streams are dropped as well.
             inner.drain.lock_recover().cancel();
+            let _ = tokio::time::timeout(Duration::from_secs(1), active.wait_empty()).await;
             server.task.abort();
-            let _ = server.task.await;
         }
+        let _ = server.task.await;
     }
     inner.listening.store(false, Ordering::SeqCst);
     inner.bound_port.store(0, Ordering::SeqCst);
