@@ -113,6 +113,24 @@ describe("Context and request helpers", () => {
     expect(seen).toBe(marker);
   });
 
+  test("fetch env preserves live object identity, functions, and mutations", async () => {
+    const stack = new Stack();
+    const bindings = {
+      token: "before",
+      read() { return this.token; },
+    };
+    stack.get("/env", (c) => {
+      const env = c.env as typeof bindings;
+      return c.text(`${env === bindings}:${env.read()}`);
+    });
+
+    const response = await stack.fetch(new Request("http://localhost/env"), bindings);
+    expect(await response.text()).toBe("true:before");
+    bindings.token = "after";
+    const updated = await stack.fetch(new Request("http://localhost/env"), bindings);
+    expect(await updated.text()).toBe("true:after");
+  });
+
   test("c.req.query decodes + as a space and keeps %2B and path plus signs", async () => {
     const stack = new Stack();
     stack.get("/search", (c) => {
