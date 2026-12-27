@@ -87,7 +87,6 @@ test("native File and Blob return real Web streams", async () => {
 });
 
 
-if (process.platform !== "win32") {
 describe("RootedFs capability", () => {
   test("keeps reads, atomic writes, and deletes beneath the granted directory", async () => {
     const rootPath = join(dir, "root");
@@ -144,8 +143,3 @@ describe("RootedFs capability", () => {
     await expect(rooted.delete("file.txt/child")).rejects.toThrow();
   });
 });
-} else {
-  test("RootedFs fails closed on unsupported platforms", () => {
-    expect(() => new RootedFs(dir)).toThrow(/not supported on this platform/);
-  });
-}
