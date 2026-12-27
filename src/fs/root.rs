@@ -311,8 +311,32 @@ pub struct RootDir;
 #[cfg(not(unix))]
 impl RootDir {
     pub fn open(_: impl AsRef<Path>) -> io::Result<Self> {
-        Err(io::Error::new(io::ErrorKind::Unsupported, "rooted filesystem capability is not implemented on this platform"))
+        Err(unsupported())
     }
+
+    pub fn read(&self, _: impl AsRef<Path>) -> io::Result<Vec<u8>> {
+        Err(unsupported())
+    }
+
+    pub fn write(&self, _: impl AsRef<Path>, _: &[u8]) -> io::Result<()> {
+        Err(unsupported())
+    }
+
+    pub fn create_dir_all(&self, _: impl AsRef<Path>) -> io::Result<()> {
+        Err(unsupported())
+    }
+
+    pub fn remove_file(&self, _: impl AsRef<Path>) -> io::Result<()> {
+        Err(unsupported())
+    }
+}
+
+#[cfg(not(unix))]
+fn unsupported() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "rooted filesystem capability is not implemented on this platform",
+    )
 }
 
 
