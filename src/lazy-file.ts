@@ -58,13 +58,14 @@ function relativeFilePath(rootPath: string, fileUrl: URL): string {
 class RootedBlobSource implements BlobSource {
   private handlePromise?: Promise<RootedFile>;
   private cachedStat?: FileStat;
+  private closed = false;
   constructor(
     private readonly root: RootedFs,
     readonly path: string,
     private readonly canOpen: () => boolean,
   ) {}
   private handle(): Promise<RootedFile> {
-    if (!this.canOpen()) return Promise.reject(new Error("Io is closed"));
+    if (this.closed || !this.canOpen()) return Promise.reject(new Error("Io is closed"));
     this.handlePromise ??= this.root.open(this.path);
     return this.handlePromise;
   }
@@ -81,6 +82,13 @@ class RootedBlobSource implements BlobSource {
     return (await this.stat()).size;
   }
   get cachedSize(): number | undefined { return this.cachedStat?.size; }
+  async close(): Promise<void> {
+    this.closed = true;
+    if (this.handlePromise) {
+      const handle = await this.handlePromise;
+      handle.close();
+    }
+  }
 }
 
 export class LazyBlob implements LazyBlobLike {
@@ -175,6 +183,7 @@ export function createIo(options: IoOptions): Io {
   const maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) throw new RangeError("maxBytes must be a non-negative safe integer");
   let closed = false;
+  const sources = new Set<RootedBlobSource>();
   return Object.freeze({
     file(uri: string | URL, hints: { name?: string; type?: string; lastModified?: number } = {}): LazyFile {
       if (closed) throw new Error("Io is closed");
@@ -182,6 +191,7 @@ export function createIo(options: IoOptions): Io {
       if (parsed.scheme !== "file") throw new TypeError("this Io instance has only a rooted file capability");
       const path = relativeFilePath(options.file.rootPath, parsed.url);
       const source = new RootedBlobSource(options.file, path, () => !closed);
+      sources.add(source);
       const textUri = typeof uri === "string" ? uri : uri.href;
       return new LazyFile(
         source,
@@ -193,7 +203,12 @@ export function createIo(options: IoOptions): Io {
         () => !closed,
       );
     },
-    async close(): Promise<void> { closed = true; },
+    async close(): Promise<void> {
+      if (closed) return;
+      closed = true;
+      await Promise.all([...sources].map((source) => source.close()));
+      sources.clear();
+    },
   });
 }
 
