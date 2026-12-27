@@ -7,6 +7,7 @@
 //! `net` + `router` carry no platform dependencies.
 
 pub mod active_slot;
+pub mod block_list;
 pub mod body;
 pub mod client;
 pub mod context;

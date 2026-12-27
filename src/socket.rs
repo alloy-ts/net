@@ -12,6 +12,9 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
 
+use crate::block_list::BlockList;
+
+
 /// A TCP socket wrapping independent read and write halves.
 #[napi(namespace = "net")]
 pub struct Socket {
@@ -23,11 +26,25 @@ pub struct Socket {
     remote_port: Arc<AtomicU16>,
     destroyed: Arc<AtomicBool>,
     cancelled: tokio::sync::watch::Sender<bool>,
+    block_list: Option<BlockList>,
 }
 
 #[napi(namespace = "net")]
 impl Socket {
     #[napi(constructor)]
+    pub fn with_options(options: Option<Object<'_>>) -> napi::Result<Self> {
+        let mut socket = Self::new();
+        // `new Socket({ blockList })`: read manually because a
+        // `#[napi(object)]` field cannot hold a class.
+        if let Some(options) = options
+            && let Ok(block_list) =
+                options.get_named_property::<ClassInstance<BlockList>>("blockList")
+        {
+            socket.block_list = Some((*block_list).clone());
+        }
+        Ok(socket)
+    }
+
     pub fn new() -> Self {
         Socket {
             read_half: Arc::new(Mutex::new(None)),
@@ -38,6 +55,7 @@ impl Socket {
             remote_port: Arc::new(AtomicU16::new(0)),
             destroyed: Arc::new(AtomicBool::new(false)),
             cancelled: tokio::sync::watch::channel(false).0,
+            block_list: None,
         }
     }
 
@@ -54,6 +72,7 @@ impl Socket {
             remote_port: Arc::new(AtomicU16::new(peer.map(|a| a.port()).unwrap_or(0))),
             destroyed: Arc::new(AtomicBool::new(false)),
             cancelled: tokio::sync::watch::channel(false).0,
+            block_list: None,
         }
     }
 
@@ -84,14 +103,57 @@ impl Socket {
         if p == 0 { None } else { Some(p) }
     }
 
-    /// Connect to a remote TCP server.
+    /// Connect to a remote TCP server. Addresses on the socket's
+    /// blockList (constructor option) are skipped; if every resolved
+    /// address is blocked the connect is rejected.
     #[napi]
     pub async fn connect(&self, port: u16, host: Option<String>) -> napi::Result<()> {
         let host = host.unwrap_or_else(|| "127.0.0.1".to_string());
-        let addr = format!("{}:{}", host, port);
-        let stream = TcpStream::connect(&addr).await.map_err(|e| {
-            napi::Error::new(napi::Status::GenericFailure, format!("connect failed: {e}"))
-        })?;
+        let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+            .await
+            .map_err(|e| {
+                napi::Error::new(napi::Status::GenericFailure, format!("connect failed: {e}"))
+            })?
+            .collect();
+        let mut last_error = None;
+        let mut stream = None;
+        let mut blocked = false;
+        for addr in addrs {
+            if self
+                .block_list
+                .as_ref()
+                .is_some_and(|list| list.check_ip(addr.ip()))
+            {
+                blocked = true;
+                continue;
+            }
+            match TcpStream::connect(addr).await {
+                Ok(connected) => {
+                    stream = Some(connected);
+                    break;
+                }
+                Err(error) => last_error = Some(error),
+            }
+        }
+        let stream = match stream {
+            Some(stream) => stream,
+            None if blocked && last_error.is_none() => {
+                return Err(napi::Error::from_reason(format!(
+                    "connect to {host}:{port} blocked by blockList"
+                )));
+            }
+            None => {
+                return Err(napi::Error::new(
+                    napi::Status::GenericFailure,
+                    format!(
+                        "connect failed: {}",
+                        last_error
+                            .map(|e| e.to_string())
+                            .unwrap_or_else(|| "no address resolved".to_string())
+                    ),
+                ));
+            }
+        };
 
         if let Ok(local) = stream.local_addr() {
             *self.local_address.write().unwrap() = Some(local.ip().to_string());

@@ -14,6 +14,16 @@ export type { SSEEventInit, SSEStream, SSECContext } from "./streaming.ts";
 // captured native listener: `new Server(stackOrHandler, options?)`,
 // not listening until listen()/start().
 export const Stack = net.Stack;
+// Node node:net value types, implemented in Rust (src/block_list.rs).
+export const BlockList = net.BlockList;
+export const SocketAddress = net.SocketAddress;
+export type BlockList = net.BlockList;
+export type SocketAddress = net.SocketAddress;
+// Node exposes PRIVATE_RANGES as a frozen static; napi getters are
+// instance-level, so lift the Rust-owned list onto the class.
+Object.defineProperty(BlockList, "PRIVATE_RANGES", {
+  value: Object.freeze(new BlockList().PRIVATE_RANGES),
+});
 export const { RegExpRouter, TrieRouter, SmartRouter, AbortFlag } = net;
 export type Stack = net.Stack;
 export { Client } from "./client.ts";
