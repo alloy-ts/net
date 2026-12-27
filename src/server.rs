@@ -332,6 +332,14 @@ fn state_response(state: &JsState) -> net::Response {
     response
 }
 
+#[derive(Clone, Default)]
+struct JsGeneration {
+    /// Dispatch-visible JS configuration belongs to the same immutable
+    /// generation as its compiled Stack.
+    not_found: Option<Arc<JsHandler>>,
+    timeout: Option<Duration>,
+}
+
 struct Inner {
     host: StdMutex<String>,
     configured_port: AtomicU16,
@@ -339,7 +347,7 @@ struct Inner {
     listening: AtomicBool,
     /// Builder stack registration mutates; dispatch reads slot.
     net: net::Stack<JsEnv>,
-    slot: Arc<ActiveSlot<JsEnv, ()>>,
+    slot: Arc<ActiveSlot<JsEnv, JsGeneration>>,
     not_found_js: StdMutex<Option<Arc<JsHandler>>>,
     pending: Arc<PendingRegistry>,
     get_path: StdMutex<Option<UserFn>>,
@@ -680,7 +688,10 @@ impl Stack {
             configured_port: AtomicU16::new(port),
             bound_port: AtomicU16::new(0),
             listening: AtomicBool::new(false),
-            slot: Arc::new(ActiveSlot::new(net_server.snapshot(), None)),
+            slot: Arc::new(ActiveSlot::new(
+                net_server.snapshot(),
+                Some(Arc::new(JsGeneration { not_found: None, timeout })),
+            )),
             net: net_server.clone(),
             not_found_js: StdMutex::new(None),
             pending: Arc::new(PendingRegistry::default()),
@@ -1139,11 +1150,15 @@ impl Server {
         *self.view.inner.timeout.lock_recover() =
             *stack.view.inner.timeout.lock_recover();
         let builder = stack.view.inner.net.clone();
+        let config = Arc::new(JsGeneration {
+            not_found: self.view.inner.not_found_js.lock_recover().clone(),
+            timeout: *self.view.inner.timeout.lock_recover(),
+        });
         self.view
             .inner
             .slot
             .transact(|_generation| {
-                Ok::<_, crate::active_slot::ReloadError>((builder.snapshot(), None))
+                Ok::<_, crate::active_slot::ReloadError>((builder.snapshot(), Some(config)))
             })
             .unwrap_or(0)
     }
@@ -1225,8 +1240,12 @@ impl Server {
 
 fn publish_generation(inner: &Arc<Inner>) {
     let builder = inner.net.clone();
+    let config = Arc::new(JsGeneration {
+        not_found: inner.not_found_js.lock_recover().clone(),
+        timeout: *inner.timeout.lock_recover(),
+    });
     let _ = inner.slot.transact(|_generation| {
-        Ok::<_, crate::active_slot::ReloadError>((builder.snapshot(), None))
+        Ok::<_, crate::active_slot::ReloadError>((builder.snapshot(), Some(config)))
     });
 }
 
@@ -2443,10 +2462,12 @@ async fn dispatch_inner(
 ) -> Result<Wire> {
     let head = prepared.method.eq_ignore_ascii_case("HEAD");
     let lease = inner.slot.load();
-    let generation_stack = lease.generation().stack.clone();
+    let generation = lease.generation();
+    let generation_stack = generation.stack.clone();
+    let generation_config = generation.config.as_deref().cloned().unwrap_or_default();
     let deadline = generation_stack
         .timeout_duration()
-        .or(*inner.timeout.lock_recover())
+        .or(generation_config.timeout)
         .map(|timeout| tokio::time::Instant::now() + timeout);
     if !generation_stack.has_match(&prepared.method, &prepared.path)
         && let Some(wire) = call_legacy(&inner, &prepared, deadline).await?
@@ -2461,7 +2482,7 @@ async fn dispatch_inner(
     let env = Arc::new(JsEnv {
         env_value,
         state: state.clone(),
-        not_found: inner.not_found_js.lock_recover().clone(),
+        not_found: generation_config.not_found,
         deadline,
         streams: Arc::new(StreamRegistry::default()),
     });
