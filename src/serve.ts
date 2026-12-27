@@ -253,9 +253,17 @@ export class Server extends NativeServer {
     return Object.getOwnPropertyDescriptor(NativeServer.prototype, "version")?.get?.call(this) as bigint;
   }
 
+  #publish(): void {
+    // The overlay's current Stack owns a builder separate from the
+    // listener's ActiveSlot after reload. Publish every imperative
+    // mutation through the listener, not only explicit reloads.
+    (this as unknown as { replaceStack(stack: Stack): number }).replaceStack(this.#current);
+  }
+
   #record(kind: ImperativeKind, apply: (stack: Stack) => void): this {
     this.#imperative.push({ kind, apply });
     apply(this.#current);
+    this.#publish();
     return this;
   }
 
@@ -315,7 +323,9 @@ export class Server extends NativeServer {
           apply: (stack) =>
             (stack.basePath(path) as unknown as Record<string, Function>)[method]!(...args),
         });
-        return original(...args);
+        const result = original(...args);
+        this.#publish();
+        return result;
       };
     }
     return view;
