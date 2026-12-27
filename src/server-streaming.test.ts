@@ -139,6 +139,34 @@ describe("streamed bodies", () => {
     expect(cancels).toBe(1);
   });
 
+  test("HEAD fallback suppresses streaming GET without aborting c.signal or inventing length", async () => {
+    let pulls = 0;
+    let cancels = 0;
+    let signal: AbortSignal | undefined;
+    const stack = new Stack();
+    stack.get("/head-stream", (c) => {
+      signal = c.signal;
+      return new Response(new ReadableStream<Uint8Array>({
+        pull() { pulls++; },
+        cancel() { cancels++; },
+      }, { highWaterMark: 0 }));
+    });
+    const server = stack.serve({ port: 0 });
+    const port = await server.listen();
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/head-stream`, { method: "HEAD" });
+      expect(response.status).toBe(200);
+      expect(response.headers.get("content-length")).toBeNull();
+      expect(await response.text()).toBe("");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(pulls).toBe(0);
+      expect(cancels).toBe(1);
+      expect(signal?.aborted).toBe(false);
+    } finally {
+      await server.stop();
+    }
+  });
+
   test("HTTP client disconnect cancels the source and aborts c.signal", async () => {
     let cancelled = false;
     let requestSignal: AbortSignal | undefined;
