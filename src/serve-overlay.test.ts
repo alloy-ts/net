@@ -379,6 +379,7 @@ describe("ActiveSlot + specificity conformance", () => {
       });
       savedStack.notFound((c) => c.text("custom missing", 404));
       savedStack.onError((_error, c) => c.text("custom error", 500));
+      savedStack.get("/boom", () => { throw new Error("expected test error"); });
 
       const cases = [
         ["/fresh", 200, "fresh"],
@@ -387,6 +388,7 @@ describe("ActiveSlot + specificity conformance", () => {
         ["/v1/b", 200, "b"],
         ["/v1/chain", 200, "chain-first"],
         ["/guarded/no-route", 404, "custom missing"],
+        ["/boom", 500, "custom error"],
       ] as const;
       for (const [path, status, body] of cases) {
         const inProcess = await server.fetch(new Request(`http://localhost${path}`));
