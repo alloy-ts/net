@@ -82,12 +82,13 @@ export function streamSSE(
   );
 
   const observeWrite = (promise: Promise<void>): Promise<void> => {
-    // Attach a rejection observer synchronously. Returning the original
-    // promise preserves rejection for callers that await it.
+    // Attach a rejection observer synchronously so detached writes do not
+    // become process-level unhandled rejections. This is diagnostic only:
+    // JavaScript cannot tell here whether the caller will later await it.
     void promise.catch((error) => {
       if (!cancelled && !terminalError) {
         try {
-          console.error("Unobserved SSE write rejection; await writeSSE/heartbeat", error);
+          console.error("SSE write rejected; await and handle writeSSE/heartbeat failures", error);
         } catch {
           // Diagnostics must never create a second failure path.
         }
