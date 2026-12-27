@@ -483,7 +483,7 @@ async fn dispatch<E: Send + Sync + 'static>(
             let source = stream.take().unwrap_or_else(crate::body::empty_stream);
             let source = Box::pin(CancelOnDropBody {
                 source,
-                token: cancellation,
+                token: cancellation.clone(),
                 completed: false,
             }) as BoxByteStream;
             match deadline {
