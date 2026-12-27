@@ -448,7 +448,8 @@ impl RootedFile {
     pub fn stream<'env>(&self, env: &'env Env) -> napi::Result<ReadableStream<'env, Buffer>> {
         use futures::StreamExt;
         if self.closed.load(Ordering::Acquire) { return Err(napi::Error::from_reason("RootedFile is closed")); }
-        let file = self.file.clone();
+        let file = self.file.lock().unwrap_or_else(|e| e.into_inner()).as_ref().cloned()
+            .ok_or_else(|| napi::Error::from_reason("RootedFile is closed"))?;
         let closed = self.closed.clone();
         let size = file.metadata().map_err(napi_error)?.len();
         let stream = futures::stream::try_unfold((file, closed, 0u64, size), |(file, closed, offset, size)| async move {
