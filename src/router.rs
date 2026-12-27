@@ -793,15 +793,14 @@ fn expand_optional(path: &str) -> Vec<String> {
 
 fn split_path(path: &str) -> Vec<String> {
     let bare = path.split(['?', '#']).next().unwrap_or(path);
-    let mut parts: Vec<String> = bare
-        .split('/')
-        .filter(|part| !part.is_empty())
-        .map(str::to_owned)
-        .collect();
-    if bare.len() > 1 && bare.ends_with('/') {
-        parts.push(String::new());
+    let without_leading_slash = bare.strip_prefix('/').unwrap_or(bare);
+    if without_leading_slash.is_empty() {
+        return Vec::new();
     }
-    parts
+    // Preserve empty interior/trailing segments. Collapsing repeated
+    // separators makes /admin and //admin indistinguishable and can
+    // bypass static-route guards when the TrieRouter is selected.
+    without_leading_slash.split('/').map(str::to_owned).collect()
 }
 
 fn anchored(source: &str) -> String {
@@ -878,6 +877,16 @@ mod tests {
             router.match_route("GET", "/www1.example.com/hello").len(),
             1
         );
+    }
+
+    #[test]
+    fn repeated_slashes_do_not_collapse_into_static_or_param_routes() {
+        let mut router = TrieRouter::default();
+        router.add("GET", "/admin", "static").unwrap();
+        router.add("GET", "/:page", "param").unwrap();
+        assert_eq!(router.match_route("GET", "/admin")[0].handler, "static");
+        assert!(router.match_route("GET", "//admin").is_empty());
+        assert!(router.match_route("GET", "/admin//").is_empty());
     }
 
     #[test]
