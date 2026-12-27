@@ -1,25 +1,29 @@
-# Adversarial review opinion — LazyFile / BlobSource
+# Adversarial review opinion — LazyFile / BlobSource and Server reload
 
-**Verdict: do not ratify or merge this proposal yet.** The API direction is reasonable, but URI parsing and range resolution are security-sensitive boundary code. A pure reference implementation is useful; it is not evidence that the adapters or server lifecycle conform.
+**Verdict: do not ratify or merge until CI passes.** The PR now includes a targeted fix for the two reported Server registration/reload defects, but the fix has not been built or executed in this environment.
 
-## Scope and evidence
+## Server findings and changes
 
-This opinion covers the pure URI parser and nested slice arithmetic in this proposal, together with the adversarial findings supplied in the review conversation. It does not claim that I independently reproduced the JavaScript server/network split, native Rust behavior, or the full test suite. The reported feat/activeslot-specificity head (0963722) could not be fetched through the connected repository view in this session, and no dependency installation or CI execution was available.
+The review reported that (1) registrations made through Server methods after reload updated only the TypeScript builder, not the native listener's ActiveSlot, and (2) a Stack/basePath handle captured before reload could publish stale routes.
 
-## Parser and range review
+The current implementation on `feat/activeslot-specificity` has a native `replaceStack` publication API. This PR now:
 
-The initial reference parser has cross-language gaps that need explicit regression coverage: HTTPS URLs with a query but no explicit path, malformed authorities and ports, Git ref validation, empty repository path components, malformed percent escapes, encoded separators, and deeply nested slice arithmetic. The TypeScript and Rust implementations must consume identical fixtures and agree on all accepted and rejected inputs.
+- Routes Stack-compatible handles through a Server-owned delegating Proxy. A handle captured before reload resolves methods against the Server's current generation rather than retaining the old builder.
+- Makes `basePath()` return the same kind of delegating view, including views captured before reload.
+- Publishes every imperative registration to the native Server slot via `replaceStack(current)`, in addition to recording it for future Keep reloads.
+- Keeps a stable identity for `server.stack` across reloads.
+- Adds a regression test that registers after reload, then registers again through pre-reload `stack` and `basePath` handles, and checks both in-process and network dispatch. It also checks that the replaced route table does not reappear.
 
-The resolver contract is: each slice is relative to the prior view; offsets are clamped; ranges are half-open; reversed ranges become empty at the normalized start; and arithmetic must never wrap. The JavaScript-facing size domain must be explicit because JavaScript numbers cannot exactly represent arbitrary u64 values. URI parsing remains separate from authorization: a valid file URI must still be constrained by the granted filesystem root, redirects must be re-authorized, and HTTPS range responses must be validator-checked.
+These changes address the two reported failure mechanisms at the TypeScript overlay boundary. They do not prove the absence of other ActiveSlot, listener, or concurrency defects.
 
-## Remaining blockers
+## Evidence and remaining blockers
 
-1. Run TypeScript type-checking and the actual vite-plus tests on the PR head.
-2. Run cargo fmt, cargo test, cargo check --all-targets, and the wasm target check on the same head.
-3. Add differential/property tests feeding identical URI and slice vectors to both implementations, including percent-encoded UTF-8, malformed authorities and ports, duplicate and unknown Git keys, invalid Git refs, deeply nested slices, and i64::MIN.
-4. Test filesystem-root containment, redirect re-authorization, HTTPS range validation, source mutation detection, and cancellation at the adapter boundary.
-5. Treat the reported ActiveSlot/reload split, stale handles, failed-registration persistence, route-key dispatch, HEAD/cancellation, env serialization, duplicate-route precedence, and router selection issues as unverified blockers until each has a focused regression test on 0963722 and a passing CI run. Require in-process and network dispatch to agree after every register/reload sequence, including registration through pre-reload handles.
+The implementation was rebased onto the reported `0963722` head, and PR #1 is intended to target `feat/activeslot-specificity` so its diff remains scoped to the proposal and fix.
+
+No package install, TypeScript test run, Cargo test, or CI execution was available here. The regression test is added but **not yet run**. Require a passing run on the exact PR head before approval.
+
+The earlier LazyFile / BlobSource URI and range reference code remains pure reference logic only. It does not implement filesystem, HTTPS, or Git adapters, does not authorize file access, and does not establish adapter-level consistency or cancellation behavior.
 
 ## Opinion
 
-The previous proposal's baseline was stale and did not justify a verified or ratified status. The server findings are credible and serious enough to block approval, but I cannot honestly label them independently reproduced from this repository snapshot. Keep this PR draft and unmerged until the implementation is tested on the exact moving head and the blockers above are closed.
+The two reported reload/registration defects have been addressed in code and covered by a focused regression test, but their fix remains unverified until CI executes. Keep this PR draft and unmerged pending exact-head TypeScript and Rust checks, differential URI/range tests, and review of the remaining routing, lifecycle, cancellation, env, and HEAD findings.
