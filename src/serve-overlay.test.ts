@@ -73,6 +73,29 @@ describe("serve overlay", () => {
     expect(server.listening).toBe(false);
   });
 
+  test("method maps treat non-verb keys as HTTP methods, not Stack APIs", async () => {
+    let fireCalls = 0;
+    const server = new Server({
+      routes: {
+        "/custom": {
+          fire: (c) => {
+            fireCalls += 1;
+            return c.text("custom-fire");
+          },
+          use: (c) => c.text("custom-use"),
+        },
+      },
+    });
+    const fire = await server.request("/custom", { method: "FIRE" });
+    expect(fire.status).toBe(200);
+    expect(await fire.text()).toBe("custom-fire");
+    expect(fireCalls).toBe(1);
+    const use = await server.request("/custom", { method: "USE" });
+    expect(use.status).toBe(200);
+    expect(await use.text()).toBe("custom-use");
+    expect(fireCalls).toBe(1);
+  });
+
   test("namespace surface and unsupported options throw", () => {
     expect((net as Record<string, unknown>).serve).toBe(serve);
     expect((net as Record<string, unknown>).Server).toBe(Server);
