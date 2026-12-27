@@ -135,11 +135,51 @@ async fn native_server_enforces_drain_deadline_for_stuck_request() {
         .expect("server should stop at the configured drain deadline")
         .expect("server task should not panic")
         .expect("server should stop cleanly");
-    // Dropping the serve future closes the connection associated with the
-    // unfinished request rather than leaving the client hanging indefinitely.
     tokio::time::timeout(Duration::from_secs(1), request_task)
         .await
         .expect("stuck request connection should be closed at the deadline")
+        .expect("request task should not panic")
+;
+}
+
+#[tokio::test]
+async fn native_server_zero_drain_timeout_skips_grace_period() {
+    let entered = Arc::new(Notify::new());
+    let stack = Stack::<()>::new();
+    let handler_entered = entered.clone();
+    stack.get("/wait", move |c: Context<()>, _next: Next<()>| {
+        let entered = handler_entered.clone();
+        async move {
+            entered.notify_one();
+            std::future::pending::<()>().await;
+            #[allow(unreachable_code)]
+            Ok(c.text("unreachable", 200))
+        }
+    });
+
+    let server = Arc::new(Server::new(stack, (), "127.0.0.1", 0).drain_timeout(Duration::ZERO));
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let running_server = server.clone();
+    let server_task = tokio::spawn(async move {
+        running_server
+            .start_with_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+    });
+    let port = bound_port(&server).await;
+    let request_task = tokio::spawn(request(port));
+    entered.notified().await;
+    let _ = shutdown_tx.send(());
+
+    tokio::time::timeout(Duration::from_millis(250), server_task)
+        .await
+        .expect("zero drain timeout should stop without a grace period")
+        .expect("server task should not panic")
+        .expect("server should stop cleanly");
+    tokio::time::timeout(Duration::from_secs(1), request_task)
+        .await
+        .expect("zero drain timeout should close the stuck request")
         .expect("request task should not panic")
 ;
 }
