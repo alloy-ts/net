@@ -362,6 +362,9 @@ export class Server extends NativeServer {
               if (routeMethods.has(name) && typeof args[0] !== "string") {
                 (scoped as unknown as { get(path: string): Stack }).get(previousPath);
               }
+              if (typeof method !== "function") {
+                throw new TypeError(`Stack method "${name}" is not callable`);
+              }
               method.apply(scoped, args);
             });
             lastPath = nextPath;
@@ -374,6 +377,9 @@ export class Server extends NativeServer {
           const method = (scoped as unknown as Record<string, (...values: unknown[]) => unknown>)[
             name
           ];
+          if (typeof method !== "function") {
+            throw new TypeError(`Stack method "${name}" is not callable`);
+          }
           const result = method.apply(scoped, args);
           return result === scoped ? target : result;
         },
