@@ -122,6 +122,9 @@ struct StreamRegistry {
     next_id: AtomicU64,
     streams: StdMutex<HashMap<u64, net::Body>>,
     head: bool,
+    /// True when a streamed HEAD body was suppressed before its length
+    /// could be observed; do not turn the replacement empty body into CL: 0.
+    head_stream_suppressed: AtomicBool,
     /// Timeout and transport cancellation share one terminal winner.
     terminal: Arc<AtomicBool>,
     timeout_active: Arc<AtomicBool>,
@@ -2446,6 +2449,7 @@ fn adopt_js_response_stream(
     let reader = readable.read()?;
     let cancel = reader.cancel_handle();
     if registry.head {
+        registry.head_stream_suppressed.store(true, Ordering::SeqCst);
         // Suppress/cancel the response stream without aborting c.signal:
         // HEAD is a metadata request, not a disconnected client.
         drop(reader);
@@ -2712,6 +2716,7 @@ struct Wire {
     body: net::Body,
     head: bool,
     head_content_length: Option<usize>,
+    head_stream_suppressed: bool,
     execution: Option<JsRef>,
 }
 
@@ -2776,6 +2781,7 @@ async fn dispatch_inner(
         body: response.body,
         head,
         head_content_length: response.head_content_length,
+        head_stream_suppressed: streams.head_stream_suppressed.load(Ordering::SeqCst),
         execution,
     })
 }
@@ -2920,6 +2926,7 @@ async fn call_legacy(
             body: net::Body::from(body.to_vec()),
             head: prepared.method.eq_ignore_ascii_case("HEAD"),
             head_content_length: None,
+            head_stream_suppressed: streams.head_stream_suppressed.load(Ordering::SeqCst),
             execution: None,
         })),
         "stream" => {
@@ -2947,6 +2954,7 @@ fn error_wire(message: &str) -> Wire {
         body: net::Body::from(message.as_bytes().to_vec()),
         head: false,
         head_content_length: None,
+        head_stream_suppressed: false,
         execution: None,
     }
 }
@@ -2959,6 +2967,7 @@ fn timeout_wire(head: bool) -> Wire {
         body: response.body,
         head,
         head_content_length: None,
+        head_stream_suppressed: false,
         execution: None,
     }
 }
@@ -3063,7 +3072,9 @@ fn finish_wire(env: &Env, wire: Wire) -> Result<Unknown<'static>> {
         if !headers
             .iter()
             .any(|(key, _)| key.eq_ignore_ascii_case("content-length"))
-            && let Some(length) = wire.head_content_length.or(wire.body.len())
+            && let Some(length) = wire.head_content_length.or_else(|| {
+                if wire.head_stream_suppressed { None } else { wire.body.len() }
+            })
         {
             headers.push(("content-length".into(), length.to_string()));
         }
@@ -3406,7 +3417,9 @@ async fn axum_dispatch(
         response = response.header(name, value);
     }
     if wire.head && status != StatusCode::NO_CONTENT && status != StatusCode::NOT_MODIFIED {
-        if let Some(length) = declared_length.or(wire.head_content_length).or(wire.body.len()) {
+        if let Some(length) = declared_length.or(wire.head_content_length).or_else(|| {
+            if wire.head_stream_suppressed { None } else { wire.body.len() }
+        }) {
             response = response.header(axum::http::header::CONTENT_LENGTH, length.to_string());
         }
     }
