@@ -123,9 +123,9 @@ function checkUnsupported(options: ServeOptions): void {
     options.drainTimeoutMs !== undefined &&
     (!Number.isFinite(options.drainTimeoutMs) ||
       options.drainTimeoutMs < 0 ||
-      options.drainTimeoutMs > 60_000)
+      options.drainTimeoutMs > 30_000)
   ) {
-    throw new RangeError("serve option drainTimeoutMs must be a finite number from 0 to 60000");
+    throw new RangeError("serve option drainTimeoutMs must be a finite number from 0 to 30000");
   }
   if (options.port !== undefined && options.port !== null) {
     if (!Number.isInteger(options.port) || options.port < 0 || options.port > 65535) {
