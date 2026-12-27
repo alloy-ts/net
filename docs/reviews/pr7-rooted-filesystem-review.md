@@ -10,11 +10,11 @@ Reviewed head: a6621d06d42183f08d850a9aac24ac6172db024f4da5ed05880bc0e22aba0991
 
 ### Important: writes are not atomic
 
-RootDir::write opens the destination with O_TRUNC and writes in place. A short write, process crash, or I/O error can leave the prior file truncated or partially replaced. PR #9's same-directory exclusive temporary file followed by descriptor-relative rename is a stronger replacement model and should be preferred.
+RootDir::write opens the destination with O_TRUNC and writes in place. A short write, process crash, or I/O error can leave the prior file truncated or partially replaced. PR #9's same-directory exclusive temporary file followed by descriptor-relative rename is a stronger replacement model and should be preferred; PR #10 carries that model to Windows using handle-relative rename.
 
 ### Important: whole-file reads are unbounded
 
-RootDir::read reads the entire file into a Vec, and the N-API method returns it as one Buffer. A caller can request a very large file and exhaust process memory. Add a configured maximum for explicit buffering and make streaming/range reads the scalable path.
+RootDir::read reads the entire file into a Vec, and the N-API method returns it as one Buffer. A caller can request a very large file and exhaust process memory. Add a configured maximum for explicit buffering and make streaming/range reads the scalable path. PR #10 caps RootedFs.read at 16 MiB and adds pinned RootedFile range/stream access.
 
 ### Integration gap: no LazyFile / BlobSource adapter
 
@@ -26,7 +26,7 @@ The documentation correctly calls out trusted root initialization, non-attacker-
 
 ### Platform gap is accurately disclosed
 
-The non-Unix implementation fails closed. Windows handle-relative operations are not present in PR #7.
+The non-Unix implementation fails closed. Windows handle-relative operations are not present in PR #7; PR #10 adds a separate Windows backend for the consolidated RootedFs API.
 
 ## Positive findings
 
@@ -38,4 +38,4 @@ The non-Unix implementation fails closed. Windows handle-relative operations are
 
 ## Recommendation
 
-Supersede the duplicate FileRoot API with the consolidated RootedFs API. Require atomic replacement writes, bounded buffering, pinned-file range/stream access, Windows handle-relative support, and exact-head Unix/Windows CI before removing draft status.
+Supersede the duplicate FileRoot API with the consolidated RootedFs API in the PR #9 → #10 stack. That stack now includes atomic replacement writes, bounded buffering, pinned-file range/stream access, and a Windows handle-relative backend. Exact-head Unix/Windows CI remains mandatory before removing draft status.
