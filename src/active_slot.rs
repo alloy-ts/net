@@ -475,6 +475,52 @@ mod tests {
     }
 
     #[test]
+    fn reload_serializes_listener_snapshot_until_generation_publish() {
+        use std::sync::Barrier;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let server = Arc::new(CoreServer::new(
+            text_stack("old"),
+            Some(Arc::new(())),
+            "127.0.0.1",
+            3000,
+        ));
+        let entered_build = Arc::new(Barrier::new(2));
+        let release_build = Arc::new(Barrier::new(2));
+        let reload_server = server.clone();
+        let entered = entered_build.clone();
+        let release = release_build.clone();
+        let reload = std::thread::spawn(move || {
+            reload_server.reload(
+                &PatchField::Set("localhost".to_owned()),
+                &PatchField::Set(9000),
+                |_generation| {
+                    entered.wait();
+                    release.wait();
+                    Ok::<_, ReloadError>((text_stack("new"), Some(Arc::new(()))))
+                },
+            )
+        });
+
+        entered_build.wait();
+        let snapshot_server = server.clone();
+        let (sent, received) = mpsc::channel();
+        let snapshot = std::thread::spawn(move || {
+            let value = snapshot_server.listener_snapshot();
+            let _ = sent.send(value);
+        });
+        assert!(received.recv_timeout(Duration::from_millis(25)).is_err());
+
+        release_build.wait();
+        reload.join().unwrap().unwrap();
+        let listener = received.recv_timeout(Duration::from_secs(1)).unwrap();
+        snapshot.join().unwrap();
+        assert_eq!(listener.host, "localhost");
+        assert_eq!(listener.configured_port, 9000);
+    }
+
+    #[test]
     fn address_patch_rules() {
         let mut snap = ListenerConfig::new("127.0.0.1", 0);
         // Pre-bind Set updates configured.
