@@ -437,12 +437,16 @@ export class Server extends NativeServer {
    * a fresh listener generation.
    */
   override async start(): Promise<void> {
-    if (this.#stopped !== undefined) {
-      throw new Error("server already started");
-    }
+    // A restart requested while stop() is draining must wait for that
+    // transition before checking the previous blocking start's latch.
+    // stop() clears #stopped as it completes; checking it first would
+    // incorrectly reject this documented restart path.
     if (this.#state === "stopping" && this.#stopping) {
       await this.#stopping;
       return this.start();
+    }
+    if (this.#stopped !== undefined) {
+      throw new Error("server already started");
     }
     let resolve!: () => void;
     const promise = new Promise<void>((res) => {
