@@ -1214,7 +1214,8 @@ impl Server {
             stack.view.inner.not_found_js.lock_recover().clone();
         *self.view.inner.timeout.lock_recover() =
             *stack.view.inner.timeout.lock_recover();
-        let builder = stack.view.inner.net.clone();
+        self.view.net.replace_from(&stack.view.inner.net);
+        let builder = self.view.net.clone();
         let config = Arc::new(JsGeneration {
             not_found: self.view.inner.not_found_js.lock_recover().clone(),
             timeout: *self.view.inner.timeout.lock_recover(),
