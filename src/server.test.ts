@@ -101,6 +101,32 @@ describe("Rocket Stack", () => {
   });
 });
 
+test("retained Stack and basePath handles cannot republish a retired builder", async () => {
+  const original = new Stack();
+  original.get("/before", (context) => context.text("before"));
+  const originalBase = original.basePath("/v1");
+  const server = new Server(original, { port: 0 });
+  const replacement = new Stack();
+  replacement.get("/after", (context) => context.text("after"));
+
+  server.replaceStack(replacement);
+  // Both handles still point at the old registration view. Their
+  // publication must use the server's new authoritative builder.
+  original.get("/stale", (context) => context.text("stale"));
+  originalBase.get("/stale-base", (context) => context.text("stale base"));
+
+  try {
+    const port = await server.listen();
+    const base = `http://127.0.0.1:${port}`;
+    expect(await (await globalThis.fetch(`${base}/after`)).text()).toBe("after");
+    expect((await globalThis.fetch(`${base}/before`)).status).toBe(404);
+    expect((await globalThis.fetch(`${base}/stale`)).status).toBe(404);
+    expect((await globalThis.fetch(`${base}/v1/stale-base`)).status).toBe(404);
+  } finally {
+    await server.stop();
+  }
+});
+
 test("the packaged Rocket server keeps a standalone Node process alive", async () => {
   const entry = fileURLToPath(new URL("../dist/index.mjs", import.meta.url));
   const script = `import { Stack, Response } from ${JSON.stringify(entry)};
