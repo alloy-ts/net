@@ -123,9 +123,24 @@ fn components(path: &str) -> io::Result<Vec<&str>> {
     Ok(parts)
 }
 fn is_dos_device_name(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
-    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (["COM", "LPT"].iter().any(|p| stem.strip_prefix(p).is_some_and(|n| n.len() == 1 && matches!(n.as_bytes()[0], b'1'..=b'9'))))
+    // Win32 treats device names as reserved even when an extension is
+    // appended. Trim spaces/dots from the stem as well: otherwise names
+    // such as "CON .txt" can alias a device after Win32 normalization.
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches([' ', '.'])
+        .to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || ["COM", "LPT"].iter().any(|prefix| {
+        stem.strip_prefix(prefix).is_some_and(|suffix| {
+            matches!(suffix, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"
+                | "¹" | "²" | "³")
+        })
+    })
 }
 fn wide_component(name: &str) -> io::Result<Vec<u16>> {
     if name.is_empty() || name.contains('\0') { return Err(invalid_path()); }
@@ -308,11 +323,19 @@ impl Root {
     }
     fn delete(&self, path: &str) -> io::Result<()> {
         let (parent, name) = self.parent(path)?;
+        // Do not request FILE_NON_DIRECTORY_FILE here: that flag also
+        // rejects directory symlinks opened with FILE_OPEN_REPARSE_POINT.
+        // We must open the reparse entry itself, then distinguish it from a
+        // real directory before marking the entry for deletion.
         let file = open_relative(
             &parent, &name, DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-            FILE_OPEN, FILE_NON_DIRECTORY_FILE, 0,
+            FILE_OPEN, 0, 0,
         )?;
-        if file.metadata()?.is_dir() {
+        let metadata = file.metadata()?;
+        use std::os::windows::fs::MetadataExt;
+        if metadata.is_dir()
+            && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+        {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "directory deletion is not supported"));
         }
         mark_delete(&file)
@@ -479,7 +502,7 @@ impl RootedFile {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::windows::fs::symlink_file;
+    use std::os::windows::fs::{symlink_dir, symlink_file};
     use std::path::PathBuf;
     static NEXT: AtomicU64 = AtomicU64::new(0);
     fn temp_dir() -> PathBuf {
@@ -502,6 +525,33 @@ mod tests {
         std::fs::remove_dir_all(root_path).unwrap();
         std::fs::remove_dir_all(outside_path).unwrap();
     }
+    #[test]
+    fn rejects_dos_device_names_and_win32_normalized_aliases() {
+        for bad in [
+            "CON", "con.txt", "PRN.log", "AUX", "NUL", "COM1", "LPT9",
+            "COM¹", "LPT²", "COM³.txt", "CON .txt", "NUL .data",
+            "CONIN$", "CONOUT$.txt",
+        ] {
+            assert!(components(bad).is_err(), "accepted DOS device alias {bad}");
+        }
+    }
+
+    #[test]
+    fn delete_removes_directory_symlink_without_following_target() {
+        let root_path = temp_dir();
+        let outside_path = temp_dir();
+        std::fs::write(outside_path.join("secret"), b"secret").unwrap();
+        symlink_dir(&outside_path, root_path.join("directory-link")).unwrap();
+        let root = Root::open(root_path.to_str().unwrap()).unwrap();
+
+        root.delete("directory-link").unwrap();
+
+        assert!(!root_path.join("directory-link").exists());
+        assert_eq!(std::fs::read(outside_path.join("secret")).unwrap(), b"secret");
+        std::fs::remove_dir_all(root_path).unwrap();
+        std::fs::remove_dir_all(outside_path).unwrap();
+    }
+
     #[test]
     fn atomic_replace_does_not_follow_destination_reparse_point() {
         let root_path = temp_dir();
