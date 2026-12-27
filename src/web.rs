@@ -80,7 +80,7 @@ fn is_nullish(value: &Js) -> bool {
     )
 }
 
-fn as_object(env: &Env, value: Js) -> Result<Object<'static>> {
+fn as_object<'env>(env: &'env Env, value: Js) -> Result<Object<'env>> {
     Ok(unsafe { Object::from_napi_value(env.raw(), value.raw())? })
 }
 
@@ -143,7 +143,7 @@ fn set_prototype_of(env: &Env, object: Js, prototype: Js) -> Result<()> {
     Ok(())
 }
 
-fn define_property(env: &Env, object: Js, key: Js, descriptor: Object) -> Result<()> {
+fn define_property<'env>(env: &'env Env, object: Js, key: Js, descriptor: Object<'env>) -> Result<()> {
     let object_ctor = global(env, "Object")?;
     let define = get(env, object_ctor, "defineProperty")?;
     call(
@@ -166,7 +166,7 @@ fn define_value(env: &Env, object: Js, name: &str, value: Js) -> Result<()> {
 
 fn define_getter<F>(env: &Env, object: Js, name: &str, getter: F) -> Result<()>
 where
-    F: 'static + Fn(FunctionCallContext) -> Result<Js>,
+    F: 'static + for<'env> Fn(FunctionCallContext<'env>) -> Result<Js>,
 {
     let function: Function<Args, Js> = env.create_function_from_closure(name, getter)?;
     let mut descriptor = Object::new(env)?;
@@ -178,7 +178,7 @@ where
 
 fn define_method<F>(env: &Env, object: Js, name: &str, method: F) -> Result<()>
 where
-    F: 'static + Fn(FunctionCallContext) -> Result<Js>,
+    F: 'static + for<'env> Fn(FunctionCallContext<'env>) -> Result<Js>,
 {
     let function: Function<Args, Js> = env.create_function_from_closure(name, method)?;
     define_value(env, object, name, own(function.to_unknown()))
@@ -282,7 +282,7 @@ fn make_subclass<F>(
     constructor: F,
 ) -> Result<Js>
 where
-    F: 'static + Fn(FunctionCallContext) -> Result<Js>,
+    F: 'static + for<'env> Fn(FunctionCallContext<'env>) -> Result<Js>,
 {
     let super_ctor = global(env, super_name)?;
     let ctor: Function<Args, Js> = env.create_function_from_closure(name, constructor)?;

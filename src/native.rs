@@ -11,7 +11,10 @@
 //! with a 413 before dispatch, and a body that grows past the cap
 //! without declaring it fails the stream.
 
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context as TaskContext, Poll};
 
 use axum::Router;
 use axum::body::Body as AxumBody;
@@ -34,6 +37,64 @@ const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 struct App<E> {
     core: Arc<CoreServer<E, ServeOptions<E>>>,
     env: Arc<E>,
+}
+
+/// Owns cancellation while the transport has not produced a response yet.
+/// If the service future is dropped by a disconnected peer, cooperative
+/// handlers observe cancellation through Context::signal_cancelled().
+struct DispatchCancellationGuard {
+    token: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl DispatchCancellationGuard {
+    fn new(token: Arc<AtomicBool>) -> Self {
+        Self { token, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for DispatchCancellationGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.token.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Keeps the same request cancellation token alive through response
+/// streaming. Dropping the HTTP body before EOF means the peer went away.
+struct CancelOnDropBody {
+    source: BoxByteStream,
+    token: Arc<AtomicBool>,
+    completed: bool,
+}
+
+impl futures_core::Stream for CancelOnDropBody {
+    type Item = std::result::Result<bytes::Bytes, StreamError>;
+
+    fn poll_next(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        let result = this.source.as_mut().poll_next(cx);
+        if matches!(result, Poll::Ready(None)) {
+            this.completed = true;
+        }
+        result
+    }
+}
+
+impl Drop for CancelOnDropBody {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.token.store(true, Ordering::SeqCst);
+        }
+    }
 }
 
 /// An Axum router serving `stack` with environment `env`.
@@ -270,7 +331,7 @@ impl<E: Send + Sync + 'static> Server<E> {
         // Idle while the old listener future still owns the socket.
         let drain_timeout = self.drain_timeout;
         let result = {
-            let serve = axum::serve(listener, app).with_graceful_shutdown(shutdown);
+            let serve = axum::serve(listener, app).with_graceful_shutdown(shutdown).into_future();
             tokio::pin!(serve);
             // After the configured graceful-drain bound, dropping the
             // serve future closes remaining connections rather than hanging stop.
@@ -356,8 +417,11 @@ async fn dispatch<E: Send + Sync + 'static>(
     net_request.body = Body::stream(crate::body::limited(chunks, MAX_BODY_BYTES));
 
     let head = net_request.method.eq_ignore_ascii_case("HEAD");
-    // One generation lease for the whole request, held through the
-    // response body by guard_response below.
+    // One token spans handler dispatch and response streaming. The guard
+    // covers disconnect-before-response; the body wrapper covers disconnect
+    // after headers have been sent.
+    let cancellation = Arc::new(AtomicBool::new(false));
+    let mut cancellation_guard = DispatchCancellationGuard::new(cancellation.clone());
     let lease = app.core.slot.load();
     let stack = lease.generation().stack.clone();
     let deadline = stack
@@ -366,14 +430,17 @@ async fn dispatch<E: Send + Sync + 'static>(
     let response = match deadline {
         Some(deadline) => {
             stack
-                .dispatch_with_timer(
+                .dispatch_with_timer_and_signal(
                     net_request,
                     app.env.clone(),
                     tokio::time::sleep_until(deadline),
+                    cancellation.clone(),
                 )
                 .await
         }
-        None => stack.dispatch(net_request, app.env.clone()).await,
+        None => stack
+            .dispatch_signal(net_request, app.env.clone(), cancellation.clone())
+            .await,
     };
     let response = guard_response(response, lease);
     let status = StatusCode::from_u16(response.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -392,6 +459,9 @@ async fn dispatch<E: Send + Sync + 'static>(
             HeaderName::try_from(name.as_str()),
             HeaderValue::try_from(value.as_str()),
         ) else {
+            // This is an adapter response-construction failure, not a peer
+            // disconnect; do not report it as request cancellation.
+            cancellation_guard.disarm();
             return error(StatusCode::INTERNAL_SERVER_ERROR);
         };
         builder = builder.header(name, value);
@@ -403,9 +473,18 @@ async fn dispatch<E: Send + Sync + 'static>(
     }
     // The response body is written as it is produced.
     let body = match response.body {
-        Body::Buffered(bytes) => AxumBody::from(bytes),
+        Body::Buffered(bytes) => {
+            cancellation_guard.disarm();
+            AxumBody::from(bytes)
+        }
         Body::Stream(stream) => {
+            cancellation_guard.disarm();
             let source = stream.take().unwrap_or_else(crate::body::empty_stream);
+            let source = Box::pin(CancelOnDropBody {
+                source,
+                token: cancellation,
+                completed: false,
+            }) as BoxByteStream;
             match deadline {
                 Some(deadline) => AxumBody::from_stream(until(source, deadline)),
                 None => AxumBody::from_stream(source),
@@ -498,6 +577,245 @@ mod tests {
         assert_eq!(server.drain_timeout, std::time::Duration::from_millis(75));
         let server = server.drain_timeout(std::time::Duration::ZERO);
         assert_eq!(server.drain_timeout, std::time::Duration::ZERO);
+    }
+
+    #[test]
+    fn dropping_dispatch_future_marks_request_cancelled() {
+        let token = Arc::new(AtomicBool::new(false));
+        {
+            let _guard = DispatchCancellationGuard::new(token.clone());
+        }
+        assert!(token.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn completed_dispatch_does_not_mark_request_cancelled() {
+        let token = Arc::new(AtomicBool::new(false));
+        let mut guard = DispatchCancellationGuard::new(token.clone());
+        guard.disarm();
+        drop(guard);
+        assert!(!token.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn dropping_streamed_response_marks_request_cancelled() {
+        let token = Arc::new(AtomicBool::new(false));
+        let source: BoxByteStream = Box::pin(futures_util::stream::pending());
+        let body = CancelOnDropBody {
+            source,
+            token: token.clone(),
+            completed: false,
+        };
+        drop(body);
+        assert!(token.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn fully_consumed_response_stream_is_not_cancelled() {
+        let token = Arc::new(AtomicBool::new(false));
+        let source: BoxByteStream = Box::pin(futures_util::stream::iter(vec![Ok(
+            bytes::Bytes::from_static(b"done"),
+        )]));
+        let mut body = CancelOnDropBody {
+            source,
+            token: token.clone(),
+            completed: false,
+        };
+        assert_eq!(body.next().await.unwrap().unwrap(), bytes::Bytes::from_static(b"done"));
+        assert!(body.next().await.is_none());
+        drop(body);
+        assert!(!token.load(Ordering::SeqCst));
+    }
+
+    fn test_request() -> AxumRequest {
+        AxumRequest::builder()
+            .uri("/test")
+            .body(AxumBody::empty())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn disconnect_while_handler_is_pending_cancels_context() {
+        let captured_slot = Arc::new(std::sync::Mutex::new(None));
+        let slot = captured_slot.clone();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let started_handler = started.clone();
+        let stack = Stack::new();
+        stack.get("/test", move |c: Context<()>, _next: Next<()>| {
+            let slot = slot.clone();
+            let started = started_handler.clone();
+            async move {
+                *slot.lock().unwrap() = Some(c.clone());
+                started.notify_one();
+                std::future::pending::<crate::net::Result<crate::net::Response>>().await
+            }
+        });
+        let app = Arc::new(App {
+            core: Arc::new(CoreServer::new(stack.snapshot(), None, "127.0.0.1", 0)),
+            env: Arc::new(()),
+        });
+        let task = tokio::spawn(async move {
+            dispatch(State(app), test_request()).await
+        });
+        started.notified().await;
+        task.abort();
+        let _ = task.await;
+        assert!(
+            captured_slot.lock().unwrap().as_ref().unwrap().signal_cancelled(),
+            "dropping the transport dispatch future must cancel its context"
+        );
+    }
+
+    #[tokio::test]
+    async fn real_peer_disconnect_cancels_pending_native_handler() {
+        let captured = Arc::new(std::sync::Mutex::new(None));
+        let captured_handler = captured.clone();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let started_handler = started.clone();
+        let stack = Stack::new();
+        stack.get("/test", move |c: Context<()>, _next: Next<()>| {
+            let captured = captured_handler.clone();
+            let started = started_handler.clone();
+            async move {
+                *captured.lock().unwrap() = Some(c);
+                started.notify_one();
+                std::future::pending::<crate::net::Result<crate::net::Response>>().await
+            }
+        });
+        let server = Arc::new(Server::new(stack, (), "127.0.0.1", 0));
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let running_server = server.clone();
+        let running = tokio::spawn(async move {
+            running_server
+                .start_with_shutdown(async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while server.port() == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("server should bind");
+        let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", server.port()))
+            .await
+            .unwrap();
+        use tokio::io::AsyncWriteExt;
+        socket
+            .write_all(b"GET /test HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), started.notified())
+            .await
+            .expect("handler should start after the request is sent");
+        drop(socket);
+
+        let cancellation_observed = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            async {
+                loop {
+                    if captured
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|context| context.signal_cancelled())
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            },
+        )
+        .await
+        .is_ok();
+        let _ = shutdown_tx.send(());
+        let server_result = running.await.unwrap();
+        assert!(server_result.is_ok());
+        assert!(
+            cancellation_observed,
+            "a real TCP peer disconnect must cancel the handler before the drain deadline"
+        );
+    }
+
+    #[tokio::test]
+    async fn timeout_cancels_context_before_returning_gateway_timeout() {
+        let captured_slot = Arc::new(std::sync::Mutex::new(None));
+        let slot = captured_slot.clone();
+        let stack = Stack::new().timeout(Some(std::time::Duration::from_millis(10)));
+        stack.get("/test", move |c: Context<()>, _next: Next<()>| {
+            let slot = slot.clone();
+            async move {
+                *slot.lock().unwrap() = Some(c);
+                std::future::pending::<crate::net::Result<crate::net::Response>>().await
+            }
+        });
+        let app = Arc::new(App {
+            core: Arc::new(CoreServer::new(stack.snapshot(), None, "127.0.0.1", 0)),
+            env: Arc::new(()),
+        });
+        let response = dispatch(State(app), test_request()).await;
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert!(
+            captured_slot.lock().unwrap().as_ref().unwrap().signal_cancelled(),
+            "the deadline must win by cancelling the request context"
+        );
+    }
+
+    #[tokio::test]
+    async fn dropping_response_body_cancels_context() {
+        let captured_slot = Arc::new(std::sync::Mutex::new(None));
+        let slot = captured_slot.clone();
+        let stack = Stack::new();
+        stack.get("/test", move |c: Context<()>, _next: Next<()>| {
+            let slot = slot.clone();
+            async move {
+                *slot.lock().unwrap() = Some(c.clone());
+                let source: BoxByteStream = Box::pin(futures_util::stream::pending());
+                Ok(c.stream(source, "text/plain"))
+            }
+        });
+        let app = Arc::new(App {
+            core: Arc::new(CoreServer::new(stack.snapshot(), None, "127.0.0.1", 0)),
+            env: Arc::new(()),
+        });
+        let response = dispatch(State(app), test_request()).await;
+        drop(response.into_body());
+        assert!(
+            captured_slot.lock().unwrap().as_ref().unwrap().signal_cancelled(),
+            "dropping a streamed HTTP response must cancel its context"
+        );
+    }
+
+    #[tokio::test]
+    async fn completed_response_body_does_not_cancel_context() {
+        let captured_slot = Arc::new(std::sync::Mutex::new(None));
+        let slot = captured_slot.clone();
+        let stack = Stack::new();
+        stack.get("/test", move |c: Context<()>, _next: Next<()>| {
+            let slot = slot.clone();
+            async move {
+                *slot.lock().unwrap() = Some(c.clone());
+                let source: BoxByteStream = Box::pin(futures_util::stream::iter(vec![Ok(
+                    bytes::Bytes::from_static(b"done"),
+                )]));
+                Ok(c.stream(source, "text/plain"))
+            }
+        });
+        let app = Arc::new(App {
+            core: Arc::new(CoreServer::new(stack.snapshot(), None, "127.0.0.1", 0)),
+            env: Arc::new(()),
+        });
+        let response = dispatch(State(app), test_request()).await;
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(bytes, bytes::Bytes::from_static(b"done"));
+        assert!(
+            !captured_slot.lock().unwrap().as_ref().unwrap().signal_cancelled(),
+            "normal body completion must not be reported as cancellation"
+        );
     }
 
     #[tokio::test]

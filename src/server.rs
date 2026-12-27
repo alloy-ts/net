@@ -993,7 +993,7 @@ impl Stack {
         self.view
             .inner
             .net
-            .set_not_found(Arc::new(JsNotFoundHandler(handler)));
+            .set_not_found(Arc::new(JsNotFoundHandler(handler.clone())));
         publish_generation_with(&self.view.inner, |config| {
             config.not_found = Some(handler.clone());
         });
@@ -1561,10 +1561,10 @@ fn store_fn_raw(_env: &Env, reference: &UserFn) -> Result<UserFn> {
     Ok(reference.clone())
 }
 
-fn borrow_fn(
-    env: &Env,
-    reference: &UserFn,
-) -> Result<Function<CallArgs<(Unknown<'static>, Unknown<'static>)>, Unknown<'static>>> {
+fn borrow_fn<'a>(
+    env: &'a Env,
+    reference: &'a UserFn,
+) -> Result<Function<'a, CallArgs<(Unknown<'static>, Unknown<'static>)>, Unknown<'static>>> {
     let value = reference.get(env)?;
     unsafe { Function::from_napi_value(env.raw(), value.raw()) }
 }

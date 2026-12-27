@@ -905,8 +905,28 @@ impl<E> Stack<E> {
     where
         E: Send + Sync + 'static,
     {
+        self.dispatch_with_timer_and_signal(
+            req,
+            env,
+            timer,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .await
+    }
+
+    /// Dispatch with an adapter-owned cancellation token. The adapter can
+    /// set this token when its transport future or response body is dropped.
+    pub(crate) async fn dispatch_with_timer_and_signal(
+        &self,
+        req: Request,
+        env: Arc<E>,
+        timer: impl Future<Output = ()>,
+        signal: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Response
+    where
+        E: Send + Sync + 'static,
+    {
         let head = req.method.eq_ignore_ascii_case("HEAD");
-        let signal = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut dispatch = Box::pin(self.dispatch_signal(req, env, signal.clone()));
         let mut timer = Box::pin(timer);
         let mut response = std::future::poll_fn(|cx| {
