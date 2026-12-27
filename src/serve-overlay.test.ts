@@ -322,7 +322,7 @@ describe("ActiveSlot + specificity conformance", () => {
 
   test("failed registration is not replayed by a later reload", () => {
     const server = new Server();
-    expect(() => server.get("/invalid", null as never)).toThrow();
+    expect(() => server.get("/:id{(", (c) => c.text("invalid"))).toThrow();
     expect(() => server.reload({ timeoutMs: 1000 })).not.toThrow();
   });
 
