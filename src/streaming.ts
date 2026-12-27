@@ -149,9 +149,9 @@ export function streamSSE(
     signal: aborter.signal,
     writeSSE(event) {
       return write(() => {
-        // Bound serializer input before constructing the complete frame.
-        // This is an allocation guard, not the wire-size calculation: the
-        // encoded UTF-8 byte length is checked by write() before enqueue.
+        // Bound UTF-16 input before allocating encoded fields, then
+        // calculate the exact UTF-8 wire size (including SSE prefixes and
+        // blank-line terminator) before constructing the native frame.
         const inputUnits =
           (event.data?.length ?? 0) +
           (event.event?.length ?? 0) +
@@ -159,11 +159,27 @@ export function streamSSE(
         if (inputUnits > MAX_SSE_FRAME_BYTES) {
           throw new RangeError("SSE event fields exceed the bounded input budget");
         }
-        const frame = net.sseFrame(event);
-        if (frame.length > MAX_SSE_FRAME_BYTES) {
+        const encoder = new TextEncoder();
+        let bytes = 1; // final blank-line terminator
+        if (event.id !== undefined) bytes += 4 + encoder.encode(event.id).byteLength + 1;
+        if (event.event !== undefined) bytes += 7 + encoder.encode(event.event).byteLength + 1;
+        if (event.retry !== undefined) {
+          bytes += 7 + String(Math.max(0, event.retry)).length + 1;
+        }
+        if (event.data !== undefined) {
+          for (const line of event.data.split("\\n")) {
+            bytes += 6 + encoder.encode(line).byteLength + 1;
+          }
+        }
+        if (bytes > MAX_SSE_FRAME_BYTES) {
           throw new RangeError("SSE frame exceeds MAX_SSE_FRAME_BYTES");
         }
-        return new TextEncoder().encode(frame);
+        const frame = net.sseFrame(event);
+        const encoded = encoder.encode(frame);
+        if (encoded.byteLength > MAX_SSE_FRAME_BYTES) {
+          throw new RangeError("SSE frame exceeds MAX_SSE_FRAME_BYTES");
+        }
+        return encoded;
       });
     },
     heartbeat() {
