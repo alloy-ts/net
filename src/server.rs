@@ -2780,7 +2780,11 @@ async fn dispatch_inner(
         response = generation_stack.dispatch(request, env) => response,
         _ = cancel_rx => {
             streams.abort_once("Server shutdown deadline");
+            streams.timeout_active.store(false, Ordering::SeqCst);
             inner.active.lock_recover().retain(|entry| entry.id != active_id);
+            if let Some(cleanup) = state.lock_recover().timeout_cleanup.take() {
+                cleanup.call((), ThreadsafeFunctionCallMode::NonBlocking);
+            }
             return Ok(timeout_wire(head));
         }
     };
