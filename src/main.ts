@@ -14,7 +14,7 @@ export type { SSEEventInit, SSEStream, SSECContext } from "./streaming.ts";
 // captured native listener: `new Server(stackOrHandler, options?)`,
 // not listening until listen()/start().
 export const Stack = net.Stack;
-export const { RegExpRouter, TrieRouter, SmartRouter, AbortFlag } = net;
+export const { RegExpRouter, TrieRouter, SmartRouter, AbortFlag, FileRoot } = net;
 export type Stack = net.Stack;
 export { Client } from "./client.ts";
 export type { ClientOptions } from "./client.ts";
