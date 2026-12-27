@@ -43,7 +43,7 @@ describe("RootedFs-backed LazyFile", () => {
         /outside the granted/,
       );
       expect(() => io.file("https://example.com/data")).toThrow(
-        /only has a rooted file capability/,
+        /has only a rooted file capability/,
       );
     } finally {
       await rm(outside, { recursive: true, force: true });
