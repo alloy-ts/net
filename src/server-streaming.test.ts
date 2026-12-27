@@ -114,4 +114,52 @@ describe("streamed bodies", () => {
     expect(body).toContain("data: two\n\n");
     expect(body).toContain(": heartbeat\n\n");
   });
+  test("HEAD cancels a response stream without pulling it", async () => {
+    let pulls = 0;
+    let cancels = 0;
+    const source = new ReadableStream<Uint8Array>({
+      pull() { pulls += 1; },
+      cancel() { cancels += 1; },
+    }, { highWaterMark: 0 });
+    const stack = new Stack();
+    stack.head("/head", () => new Response(source));
+    const response = await stack.request("/head");
+    expect(response.status).toBe(200);
+    expect(response.body).toBeNull();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(pulls).toBe(0);
+    expect(cancels).toBe(1);
+  });
+
+  test("HTTP client disconnect cancels the source and aborts c.signal", async () => {
+    let cancelled = false;
+    let requestSignal: AbortSignal | undefined;
+    const stack = new Stack();
+    stack.get("/disconnect", (c) => {
+      requestSignal = c.signal;
+      const source = new ReadableStream<Uint8Array>({
+        start(controller) { controller.enqueue(new TextEncoder().encode("first")); },
+        pull() { return new Promise<void>(() => {}); },
+        cancel() { cancelled = true; },
+      });
+      return c.body(source);
+    });
+    const server = stack.serve({ port: 0 });
+    const port = await server.listen();
+    try {
+      const client = connect(port, "127.0.0.1");
+      client.on("data", () => client.destroy());
+      client.write("GET /disconnect HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n");
+      await Promise.race([
+        once(client, "close"),
+        new Promise((resolve) => setTimeout(resolve, 1000)),
+      ]);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(cancelled).toBe(true);
+      expect(requestSignal?.aborted).toBe(true);
+    } finally {
+      await server.stop();
+    }
+  });
+
 });

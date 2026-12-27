@@ -65,6 +65,19 @@ describe("handler timeout", () => {
     expect(await response.text()).toBe("done");
   });
 
+  test("successful dispatch clears its deadline timer", async () => {
+    let signal: AbortSignal | undefined;
+    const stack = new Stack({ timeoutMs: 40 });
+    stack.get("/fast", (c) => {
+      signal = c.signal;
+      return c.text("ok");
+    });
+    const response = await stack.request("/fast");
+    expect(await response.text()).toBe("ok");
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(signal?.aborted).toBe(false);
+  });
+
   test("hung handler returns 504 over real HTTP and the listener keeps serving", async () => {
     const stack = new Stack({ timeoutMs: 30 });
     const server = stack.serve({ port: 0 });

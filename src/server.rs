@@ -14,8 +14,10 @@
 //! Axum accepts custom HTTP methods such as QUERY and PURGE at the listener.
 
 use std::collections::HashMap;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
+use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
 use axum::{
@@ -71,6 +73,8 @@ type UserFn = JsRef;
 /// at the JavaScript stream the reply carries.
 type HandlerReply = (String, u16, Vec<(String, String)>, Buffer, u32);
 type RemoteFn = ThreadsafeFunction<String, Promise<HandlerReply>, String, Status, false, false, 0>;
+type AbortFn = ThreadsafeFunction<String, (), String, Status, false, false, 0>;
+type CleanupFn = ThreadsafeFunction<(), (), (), Status, false, false, 0>;
 
 /// Per-request JS state, shared by every handler in one dispatch through
 /// the core environment. Mirrors the Hono Context response state:
@@ -92,6 +96,8 @@ struct JsState {
     /// the dispatch: a stream can only be read once, so the second
     /// handler must see the same request, not a fresh empty one.
     stream_raw: Option<JsRef>,
+    /// Schedules deadline-timer cleanup back onto the JS owner thread.
+    timeout_cleanup: Option<CleanupFn>,
 }
 
 /// Core environment for JS dispatch: bindings, execution context, the
@@ -115,6 +121,32 @@ struct JsEnv {
 struct StreamRegistry {
     next_id: AtomicU64,
     streams: StdMutex<HashMap<u64, net::Body>>,
+    head: bool,
+    /// Timeout and transport cancellation share one terminal winner.
+    terminal: Arc<AtomicBool>,
+    timeout_active: Arc<AtomicBool>,
+    abort: StdMutex<Option<Arc<AbortFn>>>,
+}
+
+impl StreamRegistry {
+    fn for_request(head: bool, timeout_active: bool) -> Self {
+        Self {
+            head,
+            timeout_active: Arc::new(AtomicBool::new(timeout_active)),
+            ..Self::default()
+        }
+    }
+
+    fn abort_once(&self, reason: &str) {
+        if !self.terminal.swap(true, Ordering::SeqCst)
+            && let Some(abort) = self.abort.lock_recover().clone()
+        {
+            abort.call(
+                reason.to_owned(),
+                ThreadsafeFunctionCallMode::NonBlocking,
+            );
+        }
+    }
 }
 
 impl StreamRegistry {
@@ -1618,7 +1650,8 @@ fn make_next(
 }
 
 /// Framework-owned cancellation signal for `c.signal`: one
-/// AbortController per dispatch, aborted by the deadline timer.
+/// AbortController per dispatch, aborted by the deadline, HEAD suppression,
+/// or early response-body teardown.
 /// The caller's `c.req.raw.signal` is never touched.
 fn signal_object(env: &Env, ctx: &NetContext<JsEnv>) -> Result<Unknown<'static>> {
     let state = ctx.env.state.clone();
@@ -1636,17 +1669,44 @@ fn signal_object(env: &Env, ctx: &NetContext<JsEnv>) -> Result<Unknown<'static>>
     let controller_object: Object =
         unsafe { Object::from_napi_value(env.raw(), controller.raw())? };
     let signal: Unknown = controller_object.get_named_property("signal")?;
-    if let Some(deadline) = ctx.env.deadline {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let abort: Function<(), Unknown> = controller_object.get_named_property("abort")?;
-        let controller_ref = create_js_ref(env, &controller)?;
-        let timer_fn: Function<(), ()> = env.create_function_from_closure("signal", move |ctx| {
-            if let Ok(controller) = controller_ref.get(ctx.env) {
+    let terminal = ctx.env.streams.terminal.clone();
+    let timeout_active = ctx.env.streams.timeout_active.clone();
+    let controller_ref = create_js_ref(env, &controller)?;
+    let abort_ref = controller_ref.clone();
+    let abort_callback: Function<String, ()> = env.create_function_from_closure(
+        "abortRequestSignal",
+        move |ctx| {
+            let reason: String = ctx.first_arg()?;
+            if let Ok(controller) = abort_ref.get(ctx.env) {
                 let object: Object =
                     unsafe { Object::from_napi_value(ctx.env.raw(), controller.raw())? };
-                if let Ok(abort) = object.get_named_property::<Function<(), Unknown>>("abort") {
-                    let _ = abort.apply(object, ());
+                if let Ok(abort) = object.get_named_property::<Function<String, Unknown>>("abort") {
+                    let _ = abort.call(reason);
                 }
+            }
+            Ok(())
+        },
+    )?;
+    let abort = Arc::new(
+        abort_callback
+            .build_threadsafe_function::<String>()
+            .callee_handled::<false>()
+            .build()?,
+    );
+    *ctx.env.streams.abort.lock_recover() = Some(abort.clone());
+    if let Some(deadline) = ctx.env.deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let timeout_abort = abort.clone();
+        let timer_terminal = terminal.clone();
+        let timer_active = timeout_active.clone();
+        let timer_fn: Function<(), ()> = env.create_function_from_closure("signal", move |_| {
+            if timer_active.swap(false, Ordering::SeqCst)
+                && !timer_terminal.swap(true, Ordering::SeqCst)
+            {
+                timeout_abort.call(
+                    "Handler timeout".to_owned(),
+                    ThreadsafeFunctionCallMode::NonBlocking,
+                );
             }
             Ok(())
         })?;
@@ -1656,15 +1716,34 @@ fn signal_object(env: &Env, ctx: &NetContext<JsEnv>) -> Result<Unknown<'static>>
             timer_fn,
             remaining.as_millis().min(u32::MAX as u128) as u32,
         )))?;
+        let timer_ref = create_js_ref(env, &timer)?;
+        let cleanup_fn: Function<(), ()> = env.create_function_from_closure(
+            "clearRequestTimeout",
+            move |ctx| {
+                if let Ok(global) = ctx.env.get_global()
+                    && let Ok(clear) =
+                        global.get_named_property::<Function<Unknown, Unknown>>("clearTimeout")
+                    && let Ok(value) = timer_ref.get(ctx.env)
+                {
+                    let _ = clear.call(value);
+                }
+                let _ = timer_ref.unref(ctx.env);
+                Ok(())
+            },
+        )?;
+        let cleanup = cleanup_fn
+            .build_threadsafe_function::<()>()
+            .callee_handled::<false>()
+            .build()?;
+        state.lock_recover().timeout_cleanup = Some(cleanup);
         // Do not keep the process alive for a deadline timer.
         if let Ok(timer_object) = unsafe { Object::from_napi_value(env.raw(), timer.raw()) }
             && let Ok(unref) = timer_object.get_named_property::<Function<(), Unknown>>("unref")
         {
             let _ = unref.apply(timer_object, ());
         }
-        let _ = abort;
     }
-    state.lock_recover().signal_controller = Some(create_js_ref(env, &controller)?);
+    state.lock_recover().signal_controller = Some(controller_ref);
     Ok(own(signal))
 }
 
@@ -2164,7 +2243,7 @@ fn encode_handler_value(
         && !is_nullish(&body)
         && is_readable_stream(ctx.env, &body)?
     {
-        let stream = adopt_js_stream(ctx.env, &body)?;
+        let stream = adopt_js_response_stream(ctx.env, &body, streams)?;
         let id = streams.register(stream);
         return reply_value(
             ctx.env,
@@ -2224,12 +2303,55 @@ fn is_readable_stream(env: &Env, value: &Unknown) -> Result<bool> {
     Ok(result)
 }
 
-/// Adopt a JavaScript `ReadableStream` as a core byte stream.
-///
-/// The reader is created here, on the JavaScript thread: napi's reader
-/// issues the reads through a threadsafe function, so the Rust side
-/// can drain the stream while the response is written. The stream is
-/// never buffered as a whole.
+/// A response reader whose drop cancels the JavaScript source. Axum drops
+/// this stream when the HTTP peer disconnects before the body is exhausted.
+struct CancelOnDropStream {
+    inner: Pin<
+        Box<dyn futures_core::Stream<Item = std::result::Result<Bytes, StreamError>> + Send>,
+    >,
+    cancel: Option<napi::bindgen_prelude::ReaderCancelHandle>,
+    abort: Option<Arc<AbortFn>>,
+    terminal: Arc<AtomicBool>,
+}
+
+impl futures_core::Stream for CancelOnDropStream {
+    type Item = std::result::Result<Bytes, StreamError>;
+
+    fn poll_next(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        let result = futures_core::Stream::poll_next(this.inner.as_mut(), cx);
+        if matches!(result, Poll::Ready(None)) {
+            this.cancel.take();
+            this.abort.take();
+        }
+        result
+    }
+}
+
+impl Drop for CancelOnDropStream {
+    fn drop(&mut self) {
+        if let Some(abort) = self.abort.take()
+            && !self.terminal.swap(true, Ordering::SeqCst)
+        {
+            abort.call(
+                "HTTP response body dropped".to_owned(),
+                ThreadsafeFunctionCallMode::NonBlocking,
+            );
+        }
+        if let Some(cancel) = self.cancel.take()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn(async move {
+                let _ = cancel.cancel(Some("HTTP response body dropped".to_owned())).await;
+            });
+        }
+    }
+}
+
+/// Adopt a JavaScript ReadableStream as a core byte stream.
 fn adopt_js_stream(env: &Env, value: &Unknown) -> Result<net::Body> {
     let readable: ReadableStream<Buffer> =
         unsafe { ReadableStream::from_napi_value(env.raw(), value.raw())? };
@@ -2240,6 +2362,41 @@ fn adopt_js_stream(env: &Env, value: &Unknown) -> Result<net::Body> {
             .map_err(|error| StreamError::new(error.to_string()))
     });
     Ok(net::Body::stream(Box::pin(chunks)))
+}
+
+/// Adopt a response stream. HEAD cancels before any pull; dropping the
+/// returned stream cancels on an early HTTP transport disconnect.
+fn adopt_js_response_stream(
+    env: &Env,
+    value: &Unknown,
+    registry: &StreamRegistry,
+) -> Result<net::Body> {
+    let readable: ReadableStream<Buffer> =
+        unsafe { ReadableStream::from_napi_value(env.raw(), value.raw())? };
+    let reader = readable.read()?;
+    let cancel = reader.cancel_handle();
+    if registry.head {
+        registry.abort_once("HEAD response body suppressed");
+        drop(reader);
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let _ = cancel.cancel(Some("HEAD response body suppressed".to_owned())).await;
+            });
+        }
+        return Ok(net::Body::empty());
+    }
+    let chunks = reader.map(|chunk| {
+        chunk
+            .map(|buffer| Bytes::from(buffer.to_vec()))
+            .map_err(|error| StreamError::new(error.to_string()))
+    });
+    let stream = CancelOnDropStream {
+        inner: Box::pin(chunks),
+        cancel: Some(cancel),
+        abort: registry.abort.lock_recover().clone(),
+        terminal: registry.terminal.clone(),
+    };
+    Ok(net::Body::stream(Box::pin(stream)))
 }
 
 fn is_defined(value: &Unknown) -> bool {
@@ -2504,20 +2661,28 @@ async fn dispatch_inner(
         execution,
         ..JsState::default()
     }));
+    let streams = Arc::new(StreamRegistry::for_request(head, deadline.is_some()));
     let env = Arc::new(JsEnv {
         env_value,
         state: state.clone(),
         not_found: generation_config.not_found,
         deadline,
-        streams: Arc::new(StreamRegistry::default()),
+        streams: streams.clone(),
     });
     let mut request = net::Request::new(&prepared.method, &prepared.url);
     request.path = prepared.path;
     request.headers = prepared.headers;
     request.body = prepared.body.clone();
     let response = generation_stack.dispatch(request, env).await;
+    streams.timeout_active.store(false, Ordering::SeqCst);
     let response = guard_response(response, lease);
-    let execution = state.lock_recover().execution.take();
+    let (execution, timeout_cleanup) = {
+        let mut state = state.lock_recover();
+        (state.execution.take(), state.timeout_cleanup.take())
+    };
+    if let Some(cleanup) = timeout_cleanup {
+        cleanup.call((), ThreadsafeFunctionCallMode::NonBlocking);
+    }
     Ok(Wire {
         status: response.status,
         headers: response.headers,
@@ -2629,7 +2794,7 @@ async fn call_legacy(
         return Ok(None);
     };
     let id = inner.pending.next_id.fetch_add(1, Ordering::Relaxed);
-    let streams = Arc::new(StreamRegistry::default());
+    let streams = Arc::new(StreamRegistry::for_request(prepared.method.eq_ignore_ascii_case("HEAD"), false));
     inner
         .pending
         .legacy
