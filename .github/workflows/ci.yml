@@ -63,11 +63,11 @@ jobs:
       # One-time cleanup for the existing repository-wide formatter backlog.
       # Only push events on the two stacked fix branches may write a formatting commit.
       - name: Apply repository formatting
-        if: github.event_name == 'push' && (github.ref == 'refs/heads/fix/pr3-transport-disconnect-cancellation' || github.ref == 'refs/heads/fix/rooted-fs-drain-cancel-pr13') && github.actor != 'github-actions[bot]'
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/fix/rooted-fs-drain-cancel-pr13') && github.actor != 'github-actions[bot]'
         run: npx vp check --fix
 
       - name: Commit repository formatting
-        if: github.event_name == 'push' && (github.ref == 'refs/heads/fix/pr3-transport-disconnect-cancellation' || github.ref == 'refs/heads/fix/rooted-fs-drain-cancel-pr13') && github.actor != 'github-actions[bot]'
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/fix/rooted-fs-drain-cancel-pr13') && github.actor != 'github-actions[bot]'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
