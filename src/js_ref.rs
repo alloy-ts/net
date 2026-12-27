@@ -118,8 +118,16 @@ fn queue_for(env: &Env) -> Result<Arc<CleanupQueue>> {
     let hook_arg = Arc::into_raw(queue.clone()) as *mut c_void;
     let status = unsafe { sys::napi_add_env_cleanup_hook(env.raw(), Some(env_cleanup), hook_arg) };
     if status != sys::Status::napi_ok {
-        // No hook: reclaim the leaked Arc; queue still works while env lives.
+        // Without a cleanup hook the registry could retain a stale env key
+        // and a TSFN past environment teardown. Fail construction instead.
         drop(unsafe { Arc::from_raw(hook_arg as *const CleanupQueue) });
+        unsafe {
+            sys::napi_release_threadsafe_function(
+                queue.tsfn as sys::napi_threadsafe_function,
+                sys::ThreadsafeFunctionReleaseMode::abort,
+            );
+        }
+        return Err(Error::from_reason("failed to register JavaScript environment cleanup hook"));
     }
     lock(registry()).insert(key, queue.clone());
     Ok(queue)
