@@ -115,6 +115,21 @@ describe("streamed bodies", () => {
     expect(body).toContain(": heartbeat\n\n");
   });
 
+  test("SSE accepts a 2,017-byte ASCII payload within the 16 KiB frame cap", async () => {
+    const payload = "x".repeat(2017);
+    const stack = new Stack();
+    stack.get("/sse-limit", (c) =>
+      streamSSE(c, async (stream) => {
+        await stream.writeSSE({ data: payload });
+      }),
+    );
+    const response = await stack.request("/sse-limit");
+    expect(response.status).toBe(200);
+    expect(await readAll(response.body as ReadableStream<Uint8Array>)).toBe(
+      `data: ${payload}\\n\\n`,
+    );
+  });
+
   test("HEAD cancels a response stream without pulling it", async () => {
     let pulls = 0;
     let cancels = 0;
