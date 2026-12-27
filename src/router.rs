@@ -44,11 +44,12 @@ pub fn specificity(pattern: &str) -> Vec<u8> {
         return vec![5];
     }
     let (marked, _groups) = mask_groups(pattern);
-    marked
-        .strip_prefix('/')
-        .unwrap_or(&marked)
+    let relative = marked.strip_prefix('/').unwrap_or(&marked);
+    if relative.is_empty() {
+        return Vec::new();
+    }
+    relative
         .split('/')
-        .filter(|part| !part.is_empty() || marked.starts_with("//"))
         .map(|part| {
             if part == "*" {
                 4
