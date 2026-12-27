@@ -3,7 +3,8 @@
 //! Run: `cargo run --example net_server` (PORT env, default 3000).
 
 use alloy_net::middleware::{CorsOptions, SecureHeadersOptions, cors, logger, secure_headers};
-use alloy_net::net::{Context, Error, Next, Server};
+use alloy_net::net::{Context, Error, Next};
+use alloy_net::Server;
 use serde_json::json;
 
 #[derive(Default)]
