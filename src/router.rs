@@ -145,7 +145,6 @@ impl<T: Clone> Router<T> for RegExpRouter<T> {
             });
             self.index += 1;
         }
-        self.compiled_pattern_bytes += added_pattern_bytes;
         Ok(())
     }
 
@@ -271,6 +270,7 @@ impl<T: Clone> Router<T> for TrieRouter<T> {
             });
             self.index += 1;
         }
+        self.compiled_pattern_bytes += added_pattern_bytes;
         Ok(())
     }
 
