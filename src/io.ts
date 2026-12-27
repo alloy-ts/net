@@ -164,11 +164,12 @@ class LazyBlobView implements LazyBlob {
   }
   stream(options?: { signal?: AbortSignal }): ReadableStream<Uint8Array> {
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    const view = this;
     return new ReadableStream<Uint8Array>({
       async pull(controller) {
         try {
           if (!reader) {
-            const { source, range } = await this.resolvedSource(options?.signal);
+            const { source, range } = await view.resolvedSource(options?.signal);
             reader = source.slice(range, options);
           }
           const result = await reader.read();
