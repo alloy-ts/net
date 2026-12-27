@@ -765,7 +765,7 @@ impl Stack {
             running: Mutex::new(None),
             timer: StdMutex::new(None),
             timeout: StdMutex::new(timeout),
-            drain_timeout: StdMutex::new(Duration::from_secs(2)),
+            drain_timeout: StdMutex::new(Duration::from_secs(30)),
         });
         *inner.legacy_remote.lock_recover() =
             legacy_remote(&env, &inner, legacy_routes, legacy_fetch)?;
