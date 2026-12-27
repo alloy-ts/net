@@ -1,8 +1,8 @@
 # Adversarial review opinion — PR #5 graceful-drain timeout
 
-**Implementation review target:** PR #5 code at head `a8c831ee11996052dce474c2e85a7befc591a74572c638a26e4091f5da5616af`; native behavior tests were added afterward on the same PR branch.
+**Implementation review target:** PR #5 branch `fix/remaining-review-findings-pr5`; N-API behavior-test commit `9583e9d8bbe96262ba5ef8bd6f901c199d0987e652e20faa8560da898559c13f`.
 
-**Verdict: do not merge until adapter behavior is tested and exact-head CI passes.** The configuration implementation is materially improved from the earlier review snapshot. The remaining gap is behavioral evidence, not the previously identified N-API type-conversion defect.
+**Verdict: do not merge until the new adapter tests execute successfully and exact-head CI passes.** The implementation and test coverage are now materially improved. The remaining gap is execution evidence, not the previously identified N-API type-conversion defect.
 
 ## Findings
 
@@ -14,10 +14,10 @@
 
 ### Still open
 
-1. **N-API adapter behavior is untested.** The TypeScript tests prove option validation and reload immutability, not that `stop()` allows an active request to finish within the grace period, force-closes a stuck request at the deadline, or treats zero as immediate termination.
+1. **N-API adapter behavior coverage has now been added.** `src/serve-overlay.test.ts` exercises completion within the grace period, forced close at the configured deadline, and zero-duration termination through the public N-API-backed `Server` surface. These tests are committed but have not yet been executed.
 2. **Native Rust adapter behavior was also untested.** This PR adds real-listener integration tests for (a) graceful completion of an in-flight request before the deadline, (b) closing a stuck request at the configured deadline, and (c) zero-duration immediate cutoff. These tests are committed but have not been executed in this environment.
-3. **N-API zero-duration behavior remains untested.** The native Rust adapter now has a zero-duration integration assertion, but the N-API adapter still needs an equivalent test.
-4. **Exact-head CI is absent.** GitHub returned no workflow runs for PR #5 head `a8c831e`. No Cargo or TypeScript test execution is claimed here.
+3. **Execution remains unverified for both adapters.** The N-API suite now includes the zero-duration case; neither the N-API tests nor the native Rust integration tests have been run in this environment.
+4. **Exact-head CI is not yet verified.** No Cargo or TypeScript test execution is claimed here; check the latest pushed head for workflow runs and required status checks before sign-off.
 
 ## Code assessment
 
@@ -26,8 +26,8 @@
 - The native Rust API intentionally has a wider range than JavaScript; callers of the Rust builder own that policy.
 - The new option is immutable across reload, avoiding a live listener-policy mutation.
 
-No additional production-code change is justified by the reviewed diff alone. The actionable fix is deterministic adapter testing; this PR supplies native Rust coverage for positive drain, deadline expiry, and zero duration. N-API integration coverage remains a prerequisite for full sign-off.
+No additional production-code change is justified by the reviewed diff alone. The PR now supplies N-API and native Rust coverage for positive drain, deadline expiry, and zero duration. The tests must still compile and pass on the exact PR head.
 
 ## Disposition
 
-Keep PR #5 draft. Do not merge it until these native tests and N-API integration tests pass on the exact combined head, and the repository's normal TypeScript/Rust checks complete successfully. This verdict concerns PR #5 only; PR #1 retains its separate unresolved security, cancellation, specification, and integration findings.
+Keep PR #5 draft. Do not merge it until the N-API tests and native Rust integration tests pass on the exact combined head, and the repository's normal TypeScript/Rust checks complete successfully. This verdict concerns PR #5 only; PR #1 retains its separate unresolved security, cancellation, specification, and integration findings.
