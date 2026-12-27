@@ -301,6 +301,8 @@ describe("ActiveSlot + specificity conformance", () => {
     try {
       const port = await server.ready;
       expect(await (await fetch(`http://127.0.0.1:${port}/env`)).text()).toBe("true:network-before");
+      const inProcess = await server.fetch(new Request("http://localhost/env"));
+      expect(await inProcess.text()).toBe("true:network-before");
       bindings.token = "network-after";
       expect(await (await fetch(`http://127.0.0.1:${port}/env`)).text()).toBe("true:network-after");
     } finally {
