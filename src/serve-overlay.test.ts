@@ -316,10 +316,10 @@ describe("ActiveSlot + specificity conformance", () => {
       server.get("/late", (c) => c.text("late"));
       staleStack
         .get("/from-old-stack", (c) => c.text("old-stack-handle"))
-        .get("/from-old-stack-2", (c) => c.text("old-stack-handle-2"));
+        .get((c) => c.text("old-stack-handle-2"));
       staleBase
         .get("/from-old-base", (c) => c.text("old-base-handle"))
-        .get("/from-old-base-2", (c) => c.text("old-base-handle-2"));
+        .get((c) => c.text("old-base-handle-2"));
 
       for (const [path, expected] of [
         ["/current", "current"],
