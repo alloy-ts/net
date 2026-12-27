@@ -186,6 +186,7 @@ export class Server extends NativeServer {
   #options: ServeOptions;
   #direct: boolean;
   #imperative: Imperative[] = [];
+  #stackHandle: Stack | undefined;
   #state: Lifecycle = "idle";
   #starting: Promise<number> | undefined;
   #stopping: Promise<void> | undefined;
@@ -244,9 +245,78 @@ export class Server extends NativeServer {
     this.#ready.catch(() => undefined);
   }
 
-  /** Current stack snapshot builder; identity changes on reload. */
+  /** Stable Stack-compatible handle; old references delegate to this Server's current generation. */
+  #stackView(prefixes: string[]): Stack {
+    const basePathMethod = Object.getOwnPropertyDescriptor(
+      Object.getPrototypeOf(this.#current),
+      "basePath",
+    )?.value as (this: Stack, path: string) => Stack;
+    // Keep the builder itself undecorated. Each exposed handle is a
+    // real registration view sharing the builder's route table.
+    const target = prefixes.reduce(
+      (current, prefix) => basePathMethod.call(current, prefix),
+      basePathMethod.call(this.#current, "/"),
+    );
+    const server = this;
+    let lastPath = "/";
+    const routeMethods = new Set(["get", "post", "put", "delete", "patch", "head", "options", "query", "all"]);
+    const kinds: Record<string, ImperativeKind> = {
+      get: "route", post: "route", put: "route", delete: "route",
+      patch: "route", head: "route", options: "route", query: "route",
+      all: "route", on: "route", route: "route", mount: "route",
+      use: "middleware", notFound: "notFound", onError: "error",
+    };
+    // Decorate a real N-API Stack instance rather than returning a Proxy:
+    // native ClassInstance arguments (for route/mount) must remain unwrap-able.
+    const prototype = Object.getPrototypeOf(target) as object;
+    for (const name of Object.getOwnPropertyNames(prototype)) {
+      if (name === "constructor") continue;
+      const descriptor = Object.getOwnPropertyDescriptor(prototype, name);
+      if (typeof descriptor?.value !== "function") continue;
+      Object.defineProperty(target, name, {
+        configurable: true,
+        writable: true,
+        value: (...args: unknown[]) => {
+          if (name === "basePath") {
+            return server.#stackView([...prefixes, String(args[0])]);
+          }
+          const kind = kinds[name];
+          if (kind !== undefined) {
+            const previousPath = lastPath;
+            const nextPath =
+              routeMethods.has(name) && typeof args[0] === "string"
+                ? args[0]
+                : name === "use"
+                  ? typeof args[0] === "string" ? args[0] : "*"
+                  : name === "on"
+                    ? Array.isArray(args[1]) ? String(args[1][args[1].length - 1] ?? previousPath) : String(args[1] ?? previousPath)
+                    : previousPath;
+            server.#record(kind, (stack) => {
+              const scoped = prefixes.reduce((current, prefix) => current.basePath(prefix), stack);
+              const method = (scoped as unknown as Record<string, (...values: unknown[]) => unknown>)[name];
+              // Rehydrate the view-local implicit path when a chained
+              // registration omits its path after a generation swap.
+              if (routeMethods.has(name) && typeof args[0] !== "string") {
+                (scoped as unknown as { get(path: string): Stack }).get(previousPath);
+              }
+              method.apply(scoped, args);
+            });
+            lastPath = nextPath;
+            return target;
+          }
+          const scoped = prefixes.reduce((current, prefix) => current.basePath(prefix), server.#current);
+          const method = (scoped as unknown as Record<string, (...values: unknown[]) => unknown>)[name];
+          const result = method.apply(scoped, args);
+          return result === scoped ? target : result;
+        },
+      });
+    }
+    return target;
+  }
+
+  /** Stable delegating handle; registrations always target the latest generation. */
   get stack(): Stack {
-    return this.#current;
+    return (this.#stackHandle ??= this.#stackView([]));
   }
 
   override get version(): bigint {
@@ -254,8 +324,11 @@ export class Server extends NativeServer {
   }
 
   #record(kind: ImperativeKind, apply: (stack: Stack) => void): this {
-    this.#imperative.push({ kind, apply });
     apply(this.#current);
+    // The native listener owns a distinct ActiveSlot. Publish every
+    // imperative registration into that slot, not only into this builder.
+    (this as unknown as { replaceStack(stack: Stack): number }).replaceStack(this.#current);
+    this.#imperative.push({ kind, apply });
     return this;
   }
 
@@ -296,29 +369,9 @@ export class Server extends NativeServer {
     return this.#record("route", (stack) => stack.route(path, sub));
   }
 
-  /** Prefixed Stack view, not a Server: no listener is manufactured.
-   * Registrations on the view are imperative entries of this server
-   * and survive reload on Keep. */
+  /** Prefixed stable Stack view; captured views survive reload. */
   basePath(path: string): Stack {
-    const view = this.#current.basePath(path);
-    const kinds: Record<string, ImperativeKind> = {
-      get: "route", post: "route", put: "route", delete: "route",
-      patch: "route", head: "route", options: "route", query: "route",
-      all: "route", on: "route", route: "route",
-      use: "middleware", notFound: "notFound", onError: "error",
-    };
-    for (const [method, kind] of Object.entries(kinds)) {
-      const original = (view as unknown as Record<string, Function>)[method]!.bind(view);
-      (view as unknown as Record<string, Function>)[method] = (...args: unknown[]) => {
-        this.#imperative.push({
-          kind,
-          apply: (stack) =>
-            (stack.basePath(path) as unknown as Record<string, Function>)[method]!(...args),
-        });
-        return original(...args);
-      };
-    }
-    return view;
+    return this.#stackView([path]);
   }
 
   notFound(...args: Parameters<Stack["notFound"]>): this {
