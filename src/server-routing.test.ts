@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vite-plus/test";
-import { RegExpRouter, Response, Stack } from "./main.ts";
+import { RegExpRouter, Response, SmartRouter, Stack } from "./main.ts";
 
 describe("Stack routing", () => {
   test("text, json, params, query, headers, and a returned Response", async () => {
@@ -66,6 +66,19 @@ describe("Stack routing", () => {
     );
     expect(await (await stack.request("/ja/hello")).text()).toBe("Hello");
     expect(await (await stack.request("/en/hello")).text()).toBe("Hello");
+  });
+
+  test("SmartRouter fallback preserves matching and repeated-slash boundaries", async () => {
+    const stack = new Stack({ router: new SmartRouter() });
+    stack.get("/users/:id{[0-9]+}", (c) => c.text("numeric"));
+    stack.get("/users/:slug{[a-z]+}", (c) => c.text("alpha"));
+    stack.get("/admin", (c) => c.text("admin"));
+    stack.get("/:page", (c) => c.text("parameter"));
+
+    expect(await (await stack.request("/users/42")).text()).toBe("numeric");
+    expect(await (await stack.request("/users/ada")).text()).toBe("alpha");
+    expect(await (await stack.request("/admin")).text()).toBe("admin");
+    expect((await stack.request("//admin")).status).toBe(404);
   });
 
   test("HEAD fallback compares route specificity before method fallback", async () => {
