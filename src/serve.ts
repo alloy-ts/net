@@ -380,14 +380,14 @@ export class Server extends NativeServer {
     return this.#record("error", (stack) => stack.onError(...args));
   }
 
-  /** In-process dispatch, no socket. Serverless entry shape. */
-  fetch(request: Request, env?: unknown, ctx?: unknown): Promise<Response> {
-    return this.#current.fetch(request, env, ctx) as Promise<Response>;
+  /** In-process dispatch through the listener's canonical ActiveSlot. */
+  override fetch(request: Request, env?: unknown, ctx?: unknown): Promise<Response> {
+    return super.fetch(request, env, ctx) as Promise<Response>;
   }
 
-  /** In-process dispatch by path or request, no socket. */
-  request(...args: Parameters<Stack["request"]>): Promise<Response> {
-    return this.#current.request(...args) as Promise<Response>;
+  /** In-process dispatch by path or request through the same ActiveSlot. */
+  override request(...args: Parameters<Stack["request"]>): Promise<Response> {
+    return super.request(...args) as Promise<Response>;
   }
 
   get url(): string {
