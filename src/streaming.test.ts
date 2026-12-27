@@ -67,22 +67,44 @@ describe("streamSSE", () => {
   test("rejects a capacity-blocked write when the reader cancels", async () => {
     let responseBody: ReadableStream<Uint8Array> | undefined;
     let secondWriteRejected = false;
+    let secondWriteStarted!: () => void;
+    const started = new Promise<void>((resolve) => { secondWriteStarted = resolve; });
     streamSSE(
       { body: (body) => ((responseBody = body as ReadableStream<Uint8Array>), body) },
       async (stream) => {
         await stream.writeSSE({ data: "first" });
+        const pending = stream.writeSSE({ data: "second" });
+        secondWriteStarted();
         try {
-          await stream.writeSSE({ data: "second" });
+          await pending;
         } catch {
           secondWriteRejected = true;
         }
       },
     );
-    const reader = responseBody!.getReader();
-    await reader.read();
-    await reader.cancel();
+    await started;
+    await responseBody!.cancel();
     await Promise.resolve();
     expect(secondWriteRejected).toBe(true);
+  });
+
+
+  test("rejects oversized frames before they enter the stream queue", async () => {
+    let responseBody: ReadableStream<Uint8Array> | undefined;
+    let writeError: unknown;
+    streamSSE(
+      { body: (body) => ((responseBody = body as ReadableStream<Uint8Array>), body) },
+      async (stream) => {
+        try {
+          await stream.writeSSE({ data: "x".repeat(20 * 1024) });
+        } catch (error) {
+          writeError = error;
+        }
+      },
+    );
+    await Promise.resolve();
+    expect(writeError).toBeInstanceOf(RangeError);
+    await responseBody!.cancel().catch(() => undefined);
   });
 
 });
