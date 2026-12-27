@@ -166,6 +166,14 @@ describe("Server application surface", () => {
     server.get("/boom", () => {
       throw new Error("boom");
     });
+    server
+      .get("/after-middleware", async (_c, next) => {
+        await next();
+      })
+      .use(async (_c, next) => {
+        await next();
+      })
+      .get((c) => c.text("implicit-path-kept"));
     const api = server.basePath("/v2");
     api.get("/ping", (c) => c.text("pong-v2"));
 
@@ -183,6 +191,7 @@ describe("Server application surface", () => {
     expect(await (await server.request("/all")).text()).toBe("all");
     expect(await (await server.request("/purge", { method: "PURGE" })).text()).toBe("purge");
     expect(await (await server.request("/api/sub")).text()).toBe("sub");
+    expect(await (await server.request("/after-middleware")).text()).toBe("implicit-path-kept");
     expect(await (await server.request("/v2/ping")).text()).toBe("pong-v2");
     const missing = await server.request("/nowhere");
     expect(missing.status).toBe(404);
