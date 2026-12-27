@@ -533,23 +533,23 @@ fn until(
         move |(mut stream, stopped)| {
             let cancellation = cancellation.clone();
             async move {
-            if stopped {
-                return None;
-            }
-            let next = tokio::time::timeout_at(deadline, stream.next()).await;
-            match next {
-                Ok(Some(chunk)) => Some((chunk, (stream, false))),
-                Ok(None) => None,
-                Err(_) => {
-                    cancellation.store(true, Ordering::SeqCst);
-                    Some((
-                        Err(StreamError::new(
-                            "response stream exceeded the handler timeout",
-                        )),
-                        (stream, true),
-                    ))
+                if stopped {
+                    return None;
                 }
-            }
+                let next = tokio::time::timeout_at(deadline, stream.next()).await;
+                match next {
+                    Ok(Some(chunk)) => Some((chunk, (stream, false))),
+                    Ok(None) => None,
+                    Err(_) => {
+                        cancellation.store(true, Ordering::SeqCst);
+                        Some((
+                            Err(StreamError::new(
+                                "response stream exceeded the handler timeout",
+                            )),
+                            (stream, true),
+                        ))
+                    }
+                }
             }
         },
     ))
