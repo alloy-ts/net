@@ -1856,7 +1856,7 @@ fn build_context(env: &Env, ctx: &NetContext<JsEnv>) -> Result<Object<'static>> 
     attach_body_method(env, &mut req_object, "formData")?;
     object.set_named_property("req", req_object)?;
     let bindings = match &ctx.env.env_value {
-        Some(reference) => reference.get(env)?,
+        Some(reference) => own(reference.get(env)?),
         None => undefined(env)?,
     };
     object.set_named_property("env", bindings)?;
