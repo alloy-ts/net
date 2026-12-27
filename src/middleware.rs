@@ -196,19 +196,17 @@ pub fn cors<E: Send + Sync + 'static>(options: CorsOptions) -> Middleware<E> {
         async move {
             let request_origin = ctx.req.header("origin").map(str::to_owned);
             let allowed_origin = match (&options.origin, &request_origin) {
-                (None, _) if options.allow_credentials => request_origin.clone(),
+                // Credentialed CORS must be tied to an explicit origin
+                // allow-list. Never reflect an arbitrary request Origin.
+                (None, _) if options.allow_credentials => None,
                 (None, _) => Some("*".to_owned()),
                 (Some(list), Some(origin)) if list.iter().any(|allowed| allowed == origin) => {
                     Some(origin.clone())
                 }
-                // "*" is invalid with credentials: reflect the
-                // request origin instead (Vary: Origin is set below).
-                (Some(list), _) if list.iter().any(|allowed| allowed == "*") => {
-                    if options.allow_credentials {
-                        request_origin.clone()
-                    } else {
-                        Some("*".to_owned())
-                    }
+                // A wildcard is safe only without credentials. With
+                // credentials it grants no origin; it is never reflected.
+                (Some(list), _) if list.iter().any(|allowed| allowed == "*") && !options.allow_credentials => {
+                    Some("*".to_owned())
                 }
                 _ => None,
             };
