@@ -393,7 +393,7 @@ struct Inner {
     timeout: StdMutex<Option<Duration>>,
     /// Optional server-wide bindings object, retained by reference for
     /// network dispatch just like the per-fetch bindings argument.
-    env: Option<JsRef>,
+    env: StdMutex<Option<JsRef>>,
 }
 
 struct LegacyTable {
@@ -738,7 +738,7 @@ impl Stack {
             running: Mutex::new(None),
             timer: StdMutex::new(None),
             timeout: StdMutex::new(timeout),
-            env: None,
+            env: StdMutex::new(None),
         });
         *inner.legacy_remote.lock_recover() =
             legacy_remote(&env, &inner, legacy_routes, legacy_fetch)?;
@@ -1118,7 +1118,7 @@ impl Stack {
 
     /// Wrap this stack in a server (listener). Does not start it:
     /// `await stack.serve({ port: 0 }).start()`.
-    #[napi(ts_args_type = "options?: { port?: number; host?: string }", ts_return_type = "Server")]
+    #[napi(ts_args_type = "options?: { port?: number; host?: string; env?: unknown }", ts_return_type = "Server")]
     pub fn serve(&self, env: Env, options: Option<Object>) -> Result<Server> {
         Server::from_stack(&env, self, options)
     }
@@ -1128,7 +1128,7 @@ impl Stack {
 impl Server {
     #[napi(
         constructor,
-        ts_args_type = "stack: Stack, options?: { port?: number; host?: string }"
+        ts_args_type = "stack: Stack, options?: { port?: number; host?: string; env?: unknown }"
     )]
     pub fn new(env: Env, stack: ClassInstance<Stack>, options: Option<Object>) -> Result<Self> {
         Self::from_stack(&env, &stack, options)
@@ -1278,7 +1278,7 @@ impl Server {
             running: Mutex::new(None),
             timer: StdMutex::new(None),
             timeout: StdMutex::new(*source.timeout.lock_recover()),
-            env: env_bindings,
+            env: StdMutex::new(env_bindings),
         });
         Ok(Self {
             view: View {
@@ -3299,7 +3299,7 @@ async fn axum_dispatch(
             MAX_BODY_BYTES as usize,
         )),
     };
-    let wire = match dispatch_inner(inner.clone(), prepared, inner.env.clone(), None).await {
+    let wire = match dispatch_inner(inner.clone(), prepared, inner.env.lock_recover().clone(), None).await {
         Ok(wire) => wire,
         Err(_) => return axum_error(StatusCode::INTERNAL_SERVER_ERROR),
     };
