@@ -979,11 +979,32 @@ impl<E> Stack<E> {
         }
         middleware.sort_by_key(|(index, _)| *index);
         // matched_all is already specificity-ordered; keep that order.
-        let explicit_head = routes.iter().any(|(_, _, method, _)| method == "HEAD");
+        // For HEAD, compare the best explicit HEAD path with the best GET
+        // path. An explicit HEAD parameter must not shadow a more-specific
+        // static GET route; at equal specificity, explicit HEAD wins.
+        let prefer_explicit_head = if head {
+            let best_head = routes
+                .iter()
+                .filter(|(_, _, method, _)| method == "HEAD")
+                .map(|(specificity, _, _, _)| specificity);
+            let best_get = routes
+                .iter()
+                .filter(|(_, _, method, _)| method == "GET")
+                .map(|(specificity, _, _, _)| specificity);
+            match (best_head.min(), best_get.min()) {
+                (Some(head_specificity), Some(get_specificity)) => {
+                    head_specificity <= get_specificity
+                }
+                (Some(_), None) => true,
+                _ => false,
+            }
+        } else {
+            false
+        };
         let method_matches = |method: &str| {
             method == "ALL"
                 || method == raw_method
-                || (head && !explicit_head && method == "GET")
+                || (head && !prefer_explicit_head && method == "GET")
         };
         let mut slots: Vec<Slot<E>> = middleware.into_iter().map(|(_, slot)| slot).collect();
         let path_matched = !routes.is_empty();
