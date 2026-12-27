@@ -64,7 +64,8 @@ describe("serve overlay", () => {
       expect(await (await fetch(`${base}/ping`)).text()).toBe("pong-2");
       expect((await fetch(`${base}/users/42`)).status).toBe(404);
       // null clears, undefined keeps: clear fetch fallback + error.
-      server.reload({ fetch: null, error: null, port: 0 });
+      server.reload({ fetch: null, error: null });
+      expect(() => server.reload({ port: 0 })).toThrow(/bound port/);
       expect(server.port).toBe(port);
       expect((await fetch(`${base}/nowhere`)).status).toBe(404);
     } finally {
@@ -234,6 +235,12 @@ describe("serve option contracts", () => {
     expect(new Server({ timeoutMs: 0, host: "127.0.0.1", hostname: "127.0.0.1" })).toBeInstanceOf(
       Server,
     );
+  });
+
+  test("reload normalizes host and hostname aliases across patches", () => {
+    const server = new Server({ host: "127.0.0.1" });
+    server.reload({ hostname: "localhost" });
+    expect(() => server.reload({ host: "127.0.0.1" })).not.toThrow();
   });
 
   test("port before ready is the configured port; url/address shape", async () => {
