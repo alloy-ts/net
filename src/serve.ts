@@ -56,6 +56,8 @@ export interface ServeOptions {
   host?: string;
   /** Alias for `host`. */
   hostname?: string;
+  /** Server-wide bindings object, shared by reference with network handlers. */
+  env?: unknown;
   routes?: Record<string, RouteValue>;
   /** Fallback handler for requests no route matches. */
   fetch?: ServeHandler;
@@ -92,6 +94,7 @@ const SERVE_OPTION_KEYS = new Set([
   "port",
   "host",
   "hostname",
+  "env",
   "routes",
   "fetch",
   "middleware",
@@ -227,6 +230,7 @@ export class Server extends NativeServer {
     super(current, {
       port: options.port,
       host: options.host ?? options.hostname,
+      env: options.env,
     });
     this.#current = current;
     this.#stackHandle = this.#makeStackHandle();
@@ -533,6 +537,9 @@ export class Server extends NativeServer {
       throw new Error("reload during bind/stop transition");
     }
     checkUnsupported(patch as ServeOptions);
+    if (patch.env !== undefined) {
+      throw new TypeError("reload cannot replace server env bindings; construct a new Server");
+    }
     const host = patch.host ?? patch.hostname;
     const bound = this.#state === "listening";
     if (bound) {
