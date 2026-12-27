@@ -1710,6 +1710,14 @@ fn signal_object(env: &Env, ctx: &NetContext<JsEnv>) -> Result<Unknown<'static>>
             .build()?,
     );
     *ctx.env.streams.abort.lock_recover() = Some(abort.clone());
+    // Cancellation may win before this callback is installed (for example,
+    // a peer disconnects while the JS invocation is still queued).
+    if terminal.load(Ordering::SeqCst) {
+        abort.call(
+            "HTTP request cancelled".to_owned(),
+            ThreadsafeFunctionCallMode::NonBlocking,
+        );
+    }
     if let Some(deadline) = ctx.env.deadline {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let timeout_abort = abort.clone();
