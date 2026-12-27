@@ -18,6 +18,8 @@ use regex::Regex;
 const MAX_ROUTE_PATTERN_BYTES: usize = 4096;
 const MAX_COMPILED_PATTERN_BYTES: usize = 16 * 1024;
 const MAX_COMPILED_ROUTES: usize = 8192;
+// Bound aggregate regexp source retained by one router, not just each route.
+const MAX_TOTAL_COMPILED_PATTERN_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug)]
 pub struct UnsupportedPath {
@@ -92,6 +94,7 @@ pub struct RegExpRouter<T> {
     routes: Vec<Compiled<T>>,
     validators: HashMap<String, ValidatorNode>,
     index: usize,
+    compiled_pattern_bytes: usize,
 }
 
 impl<T> Default for RegExpRouter<T> {
@@ -100,6 +103,7 @@ impl<T> Default for RegExpRouter<T> {
             routes: Vec::new(),
             validators: HashMap::new(),
             index: 0,
+            compiled_pattern_bytes: 0,
         }
     }
 }
@@ -119,11 +123,18 @@ impl<T: Clone> Router<T> for RegExpRouter<T> {
         }
         let verb = method.to_ascii_uppercase();
         for pattern in patterns {
-            let validator = self.validators.entry(verb.clone()).or_default();
-            validator.insert(&pattern)?;
             let compiled = compile(&pattern).map_err(|_| UnsupportedPath {
                 path: path.to_owned(),
             })?;
+            let compiled_bytes = compiled.expression.as_str().len();
+            if self.compiled_pattern_bytes.saturating_add(compiled_bytes)
+                > MAX_TOTAL_COMPILED_PATTERN_BYTES
+            {
+                return Err(UnsupportedPath { path: path.to_owned() });
+            }
+            let validator = self.validators.entry(verb.clone()).or_default();
+            validator.insert(&pattern)?;
+            self.compiled_pattern_bytes += compiled_bytes;
             self.routes.push(Compiled {
                 method: verb.clone(),
                 expression: compiled.expression,
@@ -134,6 +145,7 @@ impl<T: Clone> Router<T> for RegExpRouter<T> {
             });
             self.index += 1;
         }
+        self.compiled_pattern_bytes += added_pattern_bytes;
         Ok(())
     }
 
@@ -211,6 +223,7 @@ impl<T> Default for TrieNode<T> {
 pub struct TrieRouter<T> {
     root: TrieNode<T>,
     index: usize,
+    compiled_pattern_bytes: usize,
 }
 
 impl<T> Default for TrieRouter<T> {
@@ -218,6 +231,7 @@ impl<T> Default for TrieRouter<T> {
         Self {
             root: TrieNode::default(),
             index: 0,
+            compiled_pattern_bytes: 0,
         }
     }
 }
@@ -233,6 +247,17 @@ impl<T: Clone> Router<T> for TrieRouter<T> {
         }
         let patterns = expand_optional(path);
         if self.index.saturating_add(patterns.len()) > MAX_COMPILED_ROUTES {
+            return Err(UnsupportedPath { path: path.to_owned() });
+        }
+        let added_pattern_bytes = patterns.iter().map(|pattern| {
+            route_segments(pattern).iter().map(|segment| match segment {
+                Segment::Param { source, .. } => source.len().saturating_add(4),
+                _ => 0,
+            }).sum::<usize>()
+        }).sum::<usize>();
+        if self.compiled_pattern_bytes.saturating_add(added_pattern_bytes)
+            > MAX_TOTAL_COMPILED_PATTERN_BYTES
+        {
             return Err(UnsupportedPath { path: path.to_owned() });
         }
         let verb = method.to_ascii_uppercase();
