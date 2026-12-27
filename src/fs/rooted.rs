@@ -536,7 +536,10 @@ mod tests {
 
         for _ in 0..1000 {
             match root.read_file("victim") {
-                Ok(bytes) => assert_eq!(bytes, b"safe"),
+                // The writer opens with truncate before writing the new
+                // contents, so an empty read is a valid race outcome. The
+                // security invariant is that the outside secret is never read.
+                Ok(bytes) => assert!(bytes.is_empty() || bytes == b"safe"),
                 Err(error)
                     if error.kind() == io::ErrorKind::NotFound
                         || error.kind() == io::ErrorKind::PermissionDenied
