@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
@@ -394,6 +394,9 @@ struct Inner {
     /// Optional server-wide bindings object, retained by reference for
     /// network dispatch just like the per-fetch bindings argument.
     env: StdMutex<Option<JsRef>>,
+    /// Weak handles to in-flight dispatches so shutdown can signal them
+    /// at the bounded drain deadline without extending their lifetime.
+    active: StdMutex<Vec<Weak<StreamRegistry>>>,
 }
 
 struct LegacyTable {
@@ -739,6 +742,7 @@ impl Stack {
             timer: StdMutex::new(None),
             timeout: StdMutex::new(timeout),
             env: StdMutex::new(None),
+            active: StdMutex::new(Vec::new()),
         });
         *inner.legacy_remote.lock_recover() =
             legacy_remote(&env, &inner, legacy_routes, legacy_fetch)?;
@@ -1279,6 +1283,7 @@ impl Server {
             timer: StdMutex::new(None),
             timeout: StdMutex::new(*source.timeout.lock_recover()),
             env: StdMutex::new(env_bindings),
+            active: StdMutex::new(Vec::new()),
         });
         Ok(Self {
             view: View {
@@ -2691,6 +2696,11 @@ async fn dispatch_inner(
         ..JsState::default()
     }));
     let streams = Arc::new(StreamRegistry::for_request(head, deadline.is_some()));
+    {
+        let mut active = inner.active.lock_recover();
+        active.retain(|entry| entry.strong_count() > 0);
+        active.push(Arc::downgrade(&streams));
+    }
     let env = Arc::new(JsEnv {
         env_value,
         state: state.clone(),
@@ -3349,14 +3359,24 @@ async fn axum_stop(inner: Arc<Inner>) -> Result<()> {
     let mut running = inner.running.lock().await;
     if let Some(mut server) = running.take() {
         let _ = server.shutdown.send(());
-        if tokio::time::timeout(std::time::Duration::from_secs(2), &mut server.task)
+        if tokio::time::timeout(std::time::Duration::from_secs(30), &mut server.task)
             .await
             .is_err()
         {
+            // The graceful deadline is bounded. Signal every live
+            // request before aborting the listener task so cooperative
+            // handlers can stop and all response connections are dropped.
+            let active = inner.active.lock_recover().clone();
+            for entry in active {
+                if let Some(streams) = entry.upgrade() {
+                    streams.abort_once("Server shutdown deadline");
+                }
+            }
             server.task.abort();
             let _ = server.task.await;
         }
     }
+    inner.active.lock_recover().retain(|entry| entry.strong_count() > 0);
     inner.listening.store(false, Ordering::SeqCst);
     inner.bound_port.store(0, Ordering::SeqCst);
     Ok(())
