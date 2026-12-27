@@ -368,14 +368,14 @@ Rules: every spawned promise is either joined or explicitly detached; no fire-an
 
 ## 8. Verdict and required closure work
 
-### Opinion
+### Opinion (initial review; superseded in part by §9)
 
-The implementation changes already pushed are useful defensive hardening, but the boundary remains **not yet proven conformant**. The most material residual risks are:
+The initial implementation was not proven conformant. The original cancellation, timeout, and stream-bound findings below describe the state before the adversarial follow-up; §9 records the later implementation and its remaining verification requirements.
 
 1. Remaining `to_static` lifetime widenings must be reviewed individually and replaced with scoped borrows or rooted handles whose ownership is explicit.
-2. The HTTP client-disconnect path must be shown to reach the source's cancellation signal. Dropping a Rust/N-API reader is not proof that JS `ReadableStream.cancel()` ran.
-3. Timeout, disconnect, reader cancel, and source completion need one shared terminal-state arbiter and deterministic race fixtures.
-4. Streaming byte limits must account for both queued and in-flight chunks. A count-based HWM is not a byte bound.
+2. HTTP disconnect and HEAD cancellation require runtime evidence that the source's `ReadableStream.cancel()` ran; the follow-up now wires these paths, but its integration tests remain unexecuted.
+3. Timeout, disconnect, and HEAD abort notification use a shared terminal arbiter; deterministic race/stress fixtures are still required.
+4. Streaming byte limits must account for queued and in-flight chunks, not only chunk count. The SSE adapter now imposes a per-frame cap, but producer-owned payloads and transport/runtime buffering remain outside that bound.
 5. Off-thread final Drop must be tested through environment shutdown and cleanup-queue drain, not just normal worker-thread release.
 6. GC tests must prove both sides: rooted values survive; unrooted values become collectible without stale Rust handles being dereferenced.
 
@@ -402,7 +402,7 @@ This follow-up inspected the implementation files on the feature branch, not jus
 
 | Area | Defect | Change |
 |---|---|---|
-| `JsRef::unref` | On an N-API unref/delete error, ordinary scope exit would run `JsRefInner::drop` and attempt to release the same reference again. | Wrap the uniquely owned inner value in `ManuallyDrop` before the first release attempt. This prevents a second release attempt on an ambiguous error path. The error path intentionally leaks the Rust wrapper rather than risking double-unref. |
+| `JsRef::unref` | On an N-API unref/delete error, ordinary scope exit would run `JsRefInner::drop` and attempt to release the same reference again. The original `ManuallyDrop` fix also leaked the queue `Arc` on successful explicit release. | Suppress `Drop` during the N-API release attempt; on success mark the inner as released and drop its Rust fields normally. If either N-API operation fails, intentionally leak the wrapper rather than risk a second release. |
 | Typed-array copying | `copy_bytes` silently clamped an invalid `byteOffset + byteLength` to the backing buffer and returned truncated data. | Use checked addition and reject views outside the backing ArrayBuffer. Valid views still copy exactly the view window. |
 | SSE terminal error | A producer error could error the ReadableStream while a writer was asleep on the capacity waiter; the writer then remained pending forever. | Store terminal error, abort the producer signal, wake the waiter, and make the blocked write reject. |
 | SSE cancellation | A blocked writer needed a deterministic wakeup when the consumer cancelled. | Centralize capacity-waiter wakeup and invoke it on cancellation. |
@@ -414,7 +414,8 @@ This follow-up inspected the implementation files on the feature branch, not jus
 2. **HEAD source cancellation is now explicit, but requires runtime verification.** The response reader is created without issuing a read, then cancelled through `ReaderCancelHandle`; the HEAD path returns an empty body. A regression test asserts zero pulls and one cancellation, but has not yet been executed.
 3. **Timeout cleanup is now scheduled on the JS owner thread after dispatch completion.** A threadsafe cleanup callback calls `clearTimeout` and releases the rooted timer. A regression test asserts that a successful request's signal remains un-aborted after the former deadline, but has not yet been executed.
 4. **Timeout, disconnect, and HEAD now share a per-dispatch atomic terminal arbiter.** The first terminal event wins and only it aborts `c.signal`; transport teardown separately cancels the reader so the source is released. Runtime race stress is still required to prove the behavior under load.
-5. **`to_static` remains.** The helper still transmutes N-API handles to `'static` in `server.rs`. Several inspected paths use the widened values immediately in the same callback, but this is not a complete lifetime audit and must not be described as eliminated. Each remaining call needs proof that it cannot escape the current N-API handle scope.
+5. **`to_static` remains.** The helper still transmutes N-API handles to `'static` in `server.rs`. Several inspected paths use the widened values immediately in the same callback, but this is not a complete lifetime audit and must not be described as eliminated.
+9. **Explicit `JsRef::unref` previously leaked one `CleanupQueue` `Arc` on every successful unique release.** The first hardening prevented a double N-API release but never dropped the Rust wrapper after a successful unref. The latest patch adds a released flag, skips the second N-API release, and drops the queue Arc on success. Error paths intentionally retain the wrapper because the N-API reference state may be ambiguous. Each remaining call needs proof that it cannot escape the current N-API handle scope.
 6. **Off-thread cleanup failure accounting remains weak.** A failed nonblocking TSFN enqueue abandons the `napi_ref`; this avoids an illegal cross-thread release but is not instrumented. The cleanup-hook registration failure path was hardened in this follow-up to release the TSFN and fail `JsRef` construction instead of retaining a stale environment key. The TSFN enqueue-failure path still needs metrics and a tested shutdown policy.
 7. **Abandoned-promise sink is not a general task supervisor.** SSE write promises now get a synchronous rejection observer, but the implementation cannot determine whether a caller will later await a returned promise. A general explicit `join`/`detach` ownership API is still needed for arbitrary handler-created promises.
 8. **Strict process-wide memory bound is not claimed.** The SSE adapter bounds its own queued and in-flight encoded frames. It cannot bound producer-owned event payloads, arbitrary promises, or transport/runtime buffering outside this adapter.
@@ -423,4 +424,4 @@ This follow-up inspected the implementation files on the feature branch, not jus
 
 The follow-up now wires response-reader cancellation for HTTP disconnect and HEAD, clears deadline timers on the JS owner thread, and gives timeout/disconnect/HEAD a shared terminal arbiter. Timeout settlement also aborts `c.signal` directly from the timeout path, so cleanup cannot race ahead of the signal notification. These changes are still **unverified at runtime** because the repository checks and new integration tests have not been run. The scoped N-API lifetime audit and other Gate A/B/C evidence remain open; status is **not yet Gate A/B/C conformant**. The highest-priority remaining work is the scoped N-API handle audit, cleanup-queue failure instrumentation, explicit promise join/detach ownership, and deterministic cross-runtime/stress conformance tests.
 
-No Rust, TypeScript, native-addon, or stress test command was executed during this follow-up. The new tests are committed but remain unverified until CI runs.
+No Rust, TypeScript, native-addon, or stress test command was executed during this follow-up. The attempted shallow clone was blocked because the execution environment could not resolve `github.com`; therefore `npm ci`, `npm run check`, and `npm test` could not start. This is a blocked verification result, not a passing test result. See [the committed verification run record](active-slot-test-results.md). The new tests are committed but remain unverified until CI runs.

@@ -6,11 +6,11 @@
 //! call-js callback unrefs on the JS thread), so normal operation does
 //! not leak. The queue is unref'd so it never keeps the event loop alive.
 //!
-//! Teardown caveat: an env cleanup hook marks the queue dead and releases
-//! the threadsafe function. References dropped after that (or still queued
-//! when the env dies) are leaked rather than touched — the env and its
-//! references are being destroyed anyway, so touching them would be
-//! use-after-free. That is the only leak path.
+//! Teardown/error caveat: an env cleanup hook marks the queue dead and
+//! releases the threadsafe function. References dropped after that (or still
+//! queued when the env dies) are leaked rather than touched. If an explicit
+//! N-API unref/delete operation fails, its Rust wrapper is also intentionally
+//! leaked because retrying could double-release an ambiguously changed handle.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -138,6 +138,8 @@ struct JsRefInner {
     env: sys::napi_env,
     owner: std::thread::ThreadId,
     queue: Arc<CleanupQueue>,
+    /// Explicit `unref` already released the N-API reference.
+    released: bool,
 }
 
 unsafe impl Send for JsRefInner {}
@@ -161,6 +163,7 @@ impl JsRef {
             env: env.raw(),
             owner: std::thread::current().id(),
             queue,
+            released: false,
         })))
     }
 
@@ -205,12 +208,21 @@ impl JsRef {
         if count == 0 {
             check_status!(unsafe { sys::napi_delete_reference(env.raw(), inner.inner) })?;
         }
+        // Release the Rust-side queue Arc without running the N-API Drop
+        // path a second time. On either N-API error above, ManuallyDrop
+        // intentionally leaks the wrapper rather than risking double-unref.
+        let mut inner = std::mem::ManuallyDrop::into_inner(inner);
+        inner.released = true;
+        drop(inner);
         Ok(())
     }
 }
 
 impl Drop for JsRefInner {
     fn drop(&mut self) {
+        if self.released {
+            return;
+        }
         if std::thread::current().id() == self.owner {
             // `env_cleanup` also runs on the JS thread, so checking `alive`
             // and releasing the lock before calling into N-API is race-free
