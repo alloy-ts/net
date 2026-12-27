@@ -66,7 +66,8 @@ impl Drop for DispatchCancellationGuard {
 }
 
 /// Keeps the same request cancellation token alive through response
-/// streaming. Dropping the HTTP body before EOF means the peer went away.
+/// streaming. Dropping the HTTP body before EOF abandons the response; this can
+/// mean a peer disconnect, server shutdown, or adapter-side teardown.
 struct CancelOnDropBody {
     source: BoxByteStream,
     token: Arc<AtomicBool>,
@@ -486,7 +487,7 @@ async fn dispatch<E: Send + Sync + 'static>(
                 completed: false,
             }) as BoxByteStream;
             match deadline {
-                Some(deadline) => AxumBody::from_stream(until(source, deadline)),
+                Some(deadline) => AxumBody::from_stream(until(source, deadline, cancellation.clone())),
                 None => AxumBody::from_stream(source),
             }
         }
@@ -521,11 +522,17 @@ fn declared_too_large(headers: &axum::http::HeaderMap) -> bool {
 /// The handler timeout covers stream production too: a body that is
 /// still producing chunks when the budget runs out fails the stream
 /// instead of running forever.
-fn until(stream: BoxByteStream, deadline: tokio::time::Instant) -> BoxByteStream {
+fn until(
+    stream: BoxByteStream,
+    deadline: tokio::time::Instant,
+    cancellation: Arc<AtomicBool>,
+) -> BoxByteStream {
     let stream = stream;
     Box::pin(futures_util::stream::unfold(
         (stream, false),
-        move |(mut stream, stopped)| async move {
+        move |(mut stream, stopped)| {
+            let cancellation = cancellation.clone();
+            async move {
             if stopped {
                 return None;
             }
@@ -533,12 +540,16 @@ fn until(stream: BoxByteStream, deadline: tokio::time::Instant) -> BoxByteStream
             match next {
                 Ok(Some(chunk)) => Some((chunk, (stream, false))),
                 Ok(None) => None,
-                Err(_) => Some((
-                    Err(StreamError::new(
-                        "response stream exceeded the handler timeout",
-                    )),
-                    (stream, true),
-                )),
+                Err(_) => {
+                    cancellation.store(true, Ordering::SeqCst);
+                    Some((
+                        Err(StreamError::new(
+                            "response stream exceeded the handler timeout",
+                        )),
+                        (stream, true),
+                    ))
+                }
+            }
             }
         },
     ))
