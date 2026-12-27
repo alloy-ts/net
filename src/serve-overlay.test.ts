@@ -142,6 +142,14 @@ describe("Server application surface", () => {
     server.get("/boom", () => {
       throw new Error("boom");
     });
+    server
+      .get("/after-middleware", async (_c, next) => {
+        await next();
+      })
+      .use(async (_c, next) => {
+        await next();
+      })
+      .get((c) => c.text("implicit-path-kept"));
     const api = server.basePath("/v2");
     api.get("/ping", (c) => c.text("pong-v2"));
 
@@ -159,6 +167,7 @@ describe("Server application surface", () => {
     expect(await (await server.request("/all")).text()).toBe("all");
     expect(await (await server.request("/purge", { method: "PURGE" })).text()).toBe("purge");
     expect(await (await server.request("/api/sub")).text()).toBe("sub");
+    expect(await (await server.request("/after-middleware")).text()).toBe("implicit-path-kept");
     expect(await (await server.request("/v2/ping")).text()).toBe("pong-v2");
     const missing = await server.request("/nowhere");
     expect(missing.status).toBe(404);
@@ -288,6 +297,29 @@ describe("ActiveSlot + specificity conformance", () => {
     expect(head.status).toBe(200);
     expect(await head.text()).toBe("");
     expect(() => new Server({ routes: { "/x": new Response("body") } })).toThrow(/factory/);
+  });
+
+  test("method-map keys are HTTP methods, not Stack method names", async () => {
+    const server = new Server({
+      routes: {
+        "/custom": {
+          fire: (c) => c.text("fire"),
+          use: (c) => c.text("use"),
+        },
+      },
+    });
+    const fire = await server.request("/custom", { method: "FIRE" });
+    expect(fire.status).toBe(200);
+    expect(await fire.text()).toBe("fire");
+    const use = await server.request("/custom", { method: "USE" });
+    expect(use.status).toBe(200);
+    expect(await use.text()).toBe("use");
+  });
+
+  test("failed registration is not replayed by a later reload", () => {
+    const server = new Server();
+    expect(() => server.get("/invalid", null as never)).toThrow();
+    expect(() => server.reload({ timeoutMs: 1000 })).not.toThrow();
   });
 
   test("imperative survives reload Keep; failed reload keeps live; direct throws", async () => {
