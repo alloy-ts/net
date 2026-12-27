@@ -419,7 +419,7 @@ struct Inner {
     timer: StdMutex<Option<JsRef>>,
     /// Handler timeout budget from `timeoutMs` (alias `timeout`).
     timeout: StdMutex<Option<Duration>>,
-    /// Graceful listener drain bound. Defaults to two seconds.
+    /// Graceful listener drain bound. Defaults to the 30-second maximum.
     drain_timeout: StdMutex<Duration>,
 }
 
@@ -1290,9 +1290,9 @@ impl Server {
             // absent would bypass the public option's fail-fast validation.
             if options.has_named_property("drainTimeoutMs")? {
                 let value = options.get_named_property::<f64>("drainTimeoutMs")?;
-                if !value.is_finite() || !(0.0..=60_000.0).contains(&value) {
+                if !value.is_finite() || !(0.0..=30_000.0).contains(&value) {
                     return Err(Error::from_reason(
-                        "drainTimeoutMs must be a finite number from 0 to 60000",
+                        "drainTimeoutMs must be a finite number from 0 to 30000",
                     ));
                 }
                 drain_timeout = Duration::from_secs_f64(value / 1000.0);
