@@ -104,6 +104,24 @@ describe("streamSSE", () => {
     await reader.cancel();
   });
 
+  test("enforces the frame cap using UTF-8 bytes, not UTF-16 units", async () => {
+    let responseBody: ReadableStream<Uint8Array> | undefined;
+    let writeError: unknown;
+    streamSSE(
+      { body: (body) => ((responseBody = body as ReadableStream<Uint8Array>), body) },
+      async (stream) => {
+        try {
+          await stream.writeSSE({ data: "😀".repeat(4096) });
+        } catch (error) {
+          writeError = error;
+        }
+      },
+    );
+    await Promise.resolve();
+    expect(writeError).toBeInstanceOf(RangeError);
+    await responseBody!.cancel().catch(() => undefined);
+  });
+
   test("rejects oversized frames before they enter the stream queue", async () => {
     let responseBody: ReadableStream<Uint8Array> | undefined;
     let writeError: unknown;
