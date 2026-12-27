@@ -365,40 +365,52 @@ export class Server extends NativeServer {
   }
 
   get(...args: Parameters<Stack["get"]>): this {
-    return this.#record("route", (stack) => stack.get(...args));
+    this.stack.get(...args);
+    return this;
   }
   post(...args: Parameters<Stack["post"]>): this {
-    return this.#record("route", (stack) => stack.post(...args));
+    this.stack.post(...args);
+    return this;
   }
   put(...args: Parameters<Stack["put"]>): this {
-    return this.#record("route", (stack) => stack.put(...args));
+    this.stack.put(...args);
+    return this;
   }
   delete(...args: Parameters<Stack["delete"]>): this {
-    return this.#record("route", (stack) => stack.delete(...args));
+    this.stack.delete(...args);
+    return this;
   }
   patch(...args: Parameters<Stack["patch"]>): this {
-    return this.#record("route", (stack) => stack.patch(...args));
+    this.stack.patch(...args);
+    return this;
   }
   head(...args: Parameters<Stack["head"]>): this {
-    return this.#record("route", (stack) => stack.head(...args));
+    this.stack.head(...args);
+    return this;
   }
   options(...args: Parameters<Stack["options"]>): this {
-    return this.#record("route", (stack) => stack.options(...args));
+    this.stack.options(...args);
+    return this;
   }
   query(...args: Parameters<Stack["query"]>): this {
-    return this.#record("route", (stack) => stack.query(...args));
+    this.stack.query(...args);
+    return this;
   }
   all(...args: Parameters<Stack["all"]>): this {
-    return this.#record("route", (stack) => stack.all(...args));
+    this.stack.all(...args);
+    return this;
   }
   on(...args: Parameters<Stack["on"]>): this {
-    return this.#record("route", (stack) => stack.on(...args));
+    this.stack.on(...args);
+    return this;
   }
   use(...args: Parameters<Stack["use"]>): this {
-    return this.#record("middleware", (stack) => stack.use(...args));
+    this.stack.use(...args);
+    return this;
   }
   route(path: string, sub: Stack): this {
-    return this.#record("route", (stack) => stack.route(path, sub));
+    this.stack.route(path, sub);
+    return this;
   }
 
   /** Prefixed stable Stack view; every write is recorded on this Server. */
@@ -407,10 +419,12 @@ export class Server extends NativeServer {
   }
 
   notFound(...args: Parameters<Stack["notFound"]>): this {
-    return this.#record("notFound", (stack) => stack.notFound(...args));
+    this.stack.notFound(...args);
+    return this;
   }
   onError(...args: Parameters<Stack["onError"]>): this {
-    return this.#record("error", (stack) => stack.onError(...args));
+    this.stack.onError(...args);
+    return this;
   }
 
   /** In-process dispatch, no socket. Serverless entry shape. */
