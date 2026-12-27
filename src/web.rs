@@ -155,7 +155,7 @@ fn set_prototype_of(env: &Env, object: Js, prototype: Js) -> Result<()> {
     Ok(())
 }
 
-fn define_property(env: &Env, object: Js, key: Js, descriptor: Object<'_>) -> Result<()> {
+fn define_property<'env>(env: &'env Env, object: Js, key: Js, descriptor: Object<'env>) -> Result<()> {
     let object_ctor = global(env, "Object")?;
     let define = get(env, object_ctor, "defineProperty")?;
     call(
