@@ -314,14 +314,20 @@ describe("ActiveSlot + specificity conformance", () => {
 
       server.reload({ routes: { "/current": (c) => c.text("current") } });
       server.get("/late", (c) => c.text("late"));
-      staleStack.get("/from-old-stack", (c) => c.text("old-stack-handle"));
-      staleBase.get("/from-old-base", (c) => c.text("old-base-handle"));
+      staleStack
+        .get("/from-old-stack", (c) => c.text("old-stack-handle"))
+        .get("/from-old-stack-2", (c) => c.text("old-stack-handle-2"));
+      staleBase
+        .get("/from-old-base", (c) => c.text("old-base-handle"))
+        .get("/from-old-base-2", (c) => c.text("old-base-handle-2"));
 
       for (const [path, expected] of [
         ["/current", "current"],
         ["/late", "late"],
         ["/from-old-stack", "old-stack-handle"],
+        ["/from-old-stack-2", "old-stack-handle-2"],
         ["/v1/from-old-base", "old-base-handle"],
+        ["/v1/from-old-base-2", "old-base-handle-2"],
       ] as const) {
         const network = await fetch(`${base}${path}`);
         const inProcess = await server.request(path);
