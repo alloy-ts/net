@@ -10,9 +10,25 @@ use napi::Status;
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use std::fs;
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 
 use crate::request::RequestOpts;
+
+/// Return the file length. A missing path is a valid zero-length File
+/// target (the constructor intentionally permits paths that do not yet
+/// exist); other metadata failures must remain observable to callers.
+fn file_size(path: &Path) -> io::Result<f64> {
+    file_size_from_metadata(fs::metadata(path))
+}
+
+fn file_size_from_metadata(metadata: io::Result<fs::Metadata>) -> io::Result<f64> {
+    match metadata {
+        Ok(metadata) => Ok(metadata.len() as f64),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(0.0),
+        Err(error) => Err(error),
+    }
+}
 
 /// Options for file deletion.
 #[napi(object, namespace = "net")]
@@ -78,16 +94,12 @@ impl File {
 
     #[napi(getter)]
     pub fn size(&self) -> napi::Result<f64> {
-        match fs::metadata(&self.path) {
-            Ok(metadata) => Ok(metadata.len() as f64),
-            // A not-yet-created File is a supported state; preserve its
-            // zero-size behavior without hiding permission/I/O failures.
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0.0),
-            Err(error) => Err(napi::Error::new(
+        file_size(&self.path).map_err(|error| {
+            napi::Error::new(
                 Status::GenericFailure,
                 format!("failed to read file metadata: {error}"),
-            )),
-        }
+            )
+        })
     }
 
     #[napi(getter, js_name = "type")]
@@ -205,18 +217,38 @@ impl File {
 
 #[cfg(test)]
 mod tests {
-    use super::File;
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_path() -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "alloy-net-file-size-{}-{}",
+            std::process::id(),
+            NEXT_FILE.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
 
     #[test]
-    fn size_preserves_missing_file_semantics() {
-        let path = std::env::temp_dir().join(format!(
-            "alloy-net-file-size-missing-{}",
-            std::process::id()
-        ));
-        let file = File {
-            path,
-            mime_type: "text/plain".to_owned(),
-        };
-        assert_eq!(file.size().unwrap(), 0.0);
+    fn missing_file_has_zero_size() {
+        let path = temp_path();
+        assert_eq!(file_size(&path).unwrap(), 0.0);
+    }
+
+    #[test]
+    fn existing_file_reports_its_size() {
+        let path = temp_path();
+        fs::write(&path, b"abc").unwrap();
+        let result = file_size(&path);
+        fs::remove_file(&path).unwrap();
+        assert_eq!(result.unwrap(), 3.0);
+    }
+
+    #[test]
+    fn metadata_failures_other_than_not_found_are_preserved() {
+        let error = io::Error::new(io::ErrorKind::PermissionDenied, "denied");
+        let result = file_size_from_metadata(Err(error));
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
     }
 }
