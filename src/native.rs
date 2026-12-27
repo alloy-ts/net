@@ -252,18 +252,23 @@ impl<E: Send + Sync + 'static> Server<E> {
                 core: self.core.clone(),
                 env: self.env.clone(),
             }));
-        let serve = axum::serve(listener, app).with_graceful_shutdown(shutdown);
-        tokio::pin!(serve);
-        // Match the N-API adapter's two-second graceful-drain bound.
-        // If requests have not drained by then, dropping the serve
-        // future closes remaining connections rather than hanging stop.
-        let drain_deadline = async move {
-            let _ = stopping_rx.await;
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        };
-        let result = tokio::select! {
-            result = &mut serve => result,
-            _ = drain_deadline => Ok(()),
+        // Scope the serve future so it is dropped before lifecycle
+        // returns to Idle. Otherwise a concurrent start could observe
+        // Idle while the old listener future still owns the socket.
+        let result = {
+            let serve = axum::serve(listener, app).with_graceful_shutdown(shutdown);
+            tokio::pin!(serve);
+            // Match the N-API adapter's two-second graceful-drain bound.
+            // If requests have not drained by then, dropping the serve
+            // future closes remaining connections rather than hanging stop.
+            let drain_deadline = async move {
+                let _ = stopping_rx.await;
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            };
+            tokio::select! {
+                result = &mut serve => result,
+                _ = drain_deadline => Ok(()),
+            }
         };
         let mut guard = self
             .core
