@@ -284,7 +284,7 @@ describe("ActiveSlot + specificity conformance", () => {
       server.get("/imperative", (c) => c.text("kept"));
       const before = server.stack;
       server.reload({ timeoutMs: 5000 });
-      expect(server.stack).not.toBe(before);
+      expect(server.stack).toBe(before); // stable facade, not a generation-bound Stack
       expect(await (await fetch(`${base}/imperative`)).text()).toBe("kept");
       expect(() => server.reload({ routes: { "/x": new Response("body") } })).toThrow(/factory/);
       expect(await (await fetch(`${base}/ping`)).text()).toBe("pong");
@@ -297,6 +297,54 @@ describe("ActiveSlot + specificity conformance", () => {
     }
     const direct = new Server(new Stack());
     expect(() => direct.reload({ timeoutMs: 1 })).toThrow(/overlay config base/);
+  });
+
+  test("saved Stack and basePath handles remain live across reload", async () => {
+    const server = serve({
+      port: 0,
+      host: "127.0.0.1",
+      routes: { "/initial": (c) => c.text("initial") },
+    });
+    try {
+      const port = await server.ready;
+      const base = `http://127.0.0.1:${port}`;
+      const savedStack = server.stack;
+      const savedBase = server.basePath("/v1");
+
+      server.reload({ routes: { "/fresh": (c) => c.text("fresh") } });
+
+      // Both handles were captured before the generation swap. They
+      // must register against the current builder, not resurrect an old
+      // route table or publish a stale snapshot.
+      savedStack.get("/after", (c) => c.text("after"));
+      savedBase.get("/a", (c) => c.text("a")).get("/b", (c) => c.text("b"));
+      savedStack.use("/guarded/*", async (c, next) => {
+        c.header("x-live-builder", "yes");
+        await next();
+      });
+      savedStack.notFound((c) => c.text("custom missing", 404));
+      savedStack.onError((_error, c) => c.text("custom error", 500));
+
+      const cases = [
+        ["/fresh", 200, "fresh"],
+        ["/after", 200, "after"],
+        ["/v1/a", 200, "a"],
+        ["/v1/b", 200, "b"],
+        ["/guarded/no-route", 404, "custom missing"],
+      ] as const;
+      for (const [path, status, body] of cases) {
+        const inProcess = await server.fetch(new Request(`http://localhost${path}`));
+        const network = await fetch(`${base}${path}`);
+        expect(inProcess.status).toBe(status);
+        expect(network.status).toBe(status);
+        expect(await inProcess.text()).toBe(body);
+        expect(await network.text()).toBe(body);
+      }
+      const guarded = await fetch(`${base}/guarded/no-route`);
+      expect(guarded.headers.get("x-live-builder")).toBe("yes");
+    } finally {
+      await server.stop();
+    }
   });
 
   test("in-flight request drains on old generation incl. stream", async () => {
