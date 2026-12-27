@@ -389,6 +389,9 @@ impl RootedFs {
     pub async fn size(&self, path: String) -> napi::Result<f64> {
         let root = self.root.clone();
         let size = tokio::task::spawn_blocking(move || root.size(&path)).await.map_err(napi_error)?.map_err(napi_error)?;
+        if size > 9_007_199_254_740_991 {
+            return Err(napi::Error::from_reason("file size exceeds JavaScript safe integer range"));
+        }
         Ok(size as f64)
     }
     #[napi]
