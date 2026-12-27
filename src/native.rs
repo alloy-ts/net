@@ -24,9 +24,8 @@ use futures_util::StreamExt;
 
 use crate::active_slot::{CoreServer, LifecycleState, ReloadError, guard_response};
 use crate::body::{Body, BoxByteStream, StreamError};
-use crate::context::Context;
 use crate::middleware::Middleware;
-use crate::net::{Handler, Next, Request, Stack};
+use crate::net::{Handler, Request, Stack};
 use crate::overlay::{ServeOptions, ServePatch};
 
 /// The largest request body the adapter accepts.
