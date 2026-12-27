@@ -24,7 +24,7 @@ mod imp {
     use std::sync::Arc;
 
     const DIR_FLAGS: i32 = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW;
-    const FILE_FLAGS: i32 = libc::O_CLOEXEC | libc::O_NOFOLLOW;
+    const FILE_FLAGS: i32 = libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
 
     /// A cloneable capability rooted at one already-open directory.
     ///
@@ -305,5 +305,72 @@ pub struct RootDir;
 impl RootDir {
     pub fn open(_: impl AsRef<Path>) -> io::Result<Self> {
         Err(io::Error::new(io::ErrorKind::Unsupported, "rooted filesystem capability is not implemented on this platform"))
+    }
+}
+
+
+/// JavaScript-facing rooted filesystem capability. Unlike the legacy
+/// `File`, every operation is relative to the configured directory handle.
+#[napi(namespace = "net")]
+pub struct FileRoot {
+    inner: RootDir,
+}
+
+#[napi(namespace = "net")]
+impl FileRoot {
+    #[napi(constructor)]
+    pub fn new(root_path: String) -> napi::Result<Self> {
+        RootDir::open(root_path)
+            .map(|inner| Self { inner })
+            .map_err(|error| napi::Error::from_reason(format!("cannot open filesystem root: {error}")))
+    }
+
+    /// Read a regular file beneath the root. Symlink traversal is rejected.
+    #[napi]
+    pub async fn read(&self, relative_path: String) -> napi::Result<Buffer> {
+        let root = self.inner.clone();
+        tokio::task::spawn_blocking(move || root.read(relative_path))
+            .await
+            .map_err(|error| napi::Error::from_reason(format!("filesystem task failed: {error}")))?
+            .map(Buffer::from)
+            .map_err(|error| napi::Error::from_reason(format!("rooted read failed: {error}")))
+    }
+
+    /// Create or truncate a regular file beneath the root.
+    #[napi]
+    pub async fn write(&self, relative_path: String, data: Either<String, Buffer>) -> napi::Result<u32> {
+        let bytes = match data {
+            Either::A(value) => value.into_bytes(),
+            Either::B(value) => value.to_vec(),
+        };
+        let length = u32::try_from(bytes.len())
+            .map_err(|_| napi::Error::from_reason("write exceeds the supported return length"))?;
+        let root = self.inner.clone();
+        tokio::task::spawn_blocking(move || root.write(relative_path, &bytes))
+            .await
+            .map_err(|error| napi::Error::from_reason(format!("filesystem task failed: {error}")))?
+            .map_err(|error| napi::Error::from_reason(format!("rooted write failed: {error}")))?;
+        Ok(length)
+    }
+
+    /// Create missing directories beneath the root without following links.
+    #[napi(js_name = "createDirAll")]
+    pub async fn create_dir_all(&self, relative_path: String) -> napi::Result<()> {
+        let root = self.inner.clone();
+        tokio::task::spawn_blocking(move || root.create_dir_all(relative_path))
+            .await
+            .map_err(|error| napi::Error::from_reason(format!("filesystem task failed: {error}")))?
+            .map_err(|error| napi::Error::from_reason(format!("rooted mkdir failed: {error}")))
+    }
+
+    /// Remove one file entry. Directories and recursive deletion are not
+    /// supported by this capability API.
+    #[napi(js_name = "removeFile")]
+    pub async fn remove_file(&self, relative_path: String) -> napi::Result<()> {
+        let root = self.inner.clone();
+        tokio::task::spawn_blocking(move || root.remove_file(relative_path))
+            .await
+            .map_err(|error| napi::Error::from_reason(format!("filesystem task failed: {error}")))?
+            .map_err(|error| napi::Error::from_reason(format!("rooted remove failed: {error}")))
     }
 }
