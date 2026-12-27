@@ -68,7 +68,9 @@ describe("streamSSE", () => {
     let responseBody: ReadableStream<Uint8Array> | undefined;
     let secondWriteRejected = false;
     let secondWriteStarted!: () => void;
-    const started = new Promise<void>((resolve) => { secondWriteStarted = resolve; });
+    const started = new Promise<void>((resolve) => {
+      secondWriteStarted = resolve;
+    });
     streamSSE(
       { body: (body) => ((responseBody = body as ReadableStream<Uint8Array>), body) },
       async (stream) => {
@@ -88,7 +90,6 @@ describe("streamSSE", () => {
     expect(secondWriteRejected).toBe(true);
   });
 
-
   test("rejects oversized frames before they enter the stream queue", async () => {
     let responseBody: ReadableStream<Uint8Array> | undefined;
     let writeError: unknown;
@@ -106,5 +107,4 @@ describe("streamSSE", () => {
     expect(writeError).toBeInstanceOf(RangeError);
     await responseBody!.cancel().catch(() => undefined);
   });
-
 });

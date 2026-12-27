@@ -17,9 +17,7 @@ describe("built-in middleware (net namespace)", () => {
       },
     });
     expect(preflight.status).toBe(204);
-    expect(preflight.headers.get("access-control-allow-origin")).toBe(
-      "https://example.com",
-    );
+    expect(preflight.headers.get("access-control-allow-origin")).toBe("https://example.com");
     expect(preflight.headers.get("access-control-max-age")).toBe("600");
 
     const actual = await stack.request("/hello", {
@@ -27,9 +25,7 @@ describe("built-in middleware (net namespace)", () => {
     });
     expect(actual.status).toBe(200);
     expect(await actual.text()).toBe("hello");
-    expect(actual.headers.get("access-control-allow-origin")).toBe(
-      "https://example.com",
-    );
+    expect(actual.headers.get("access-control-allow-origin")).toBe("https://example.com");
     expect(actual.headers.get("x-content-type-options")).toBe("nosniff");
     expect(actual.headers.get("x-request-id")).toMatch(/^req-\d+$/);
   });

@@ -27,7 +27,9 @@ describe("RootedFs-backed LazyFile", () => {
     expect(await new Response(file.slice(3, 6).stream()).text()).toBe("def");
     await io.close();
     await expect(file.text()).rejects.toThrow(/Io is closed/);
-    await expect(Promise.resolve().then(() => io.file(pathToFileURL(join(dir, "payload.txt"))))).rejects.toThrow(/Io is closed/);
+    await expect(
+      Promise.resolve().then(() => io.file(pathToFileURL(join(dir, "payload.txt")))),
+    ).rejects.toThrow(/Io is closed/);
   });
 
   test("rejects file URIs outside the granted root and non-file schemes", async () => {
@@ -36,8 +38,12 @@ describe("RootedFs-backed LazyFile", () => {
     const outside = await mkdtemp(join(tmpdir(), "alloy-lazy-outside-"));
     try {
       await writeFile(join(outside, "secret.txt"), "secret");
-      expect(() => io.file(pathToFileURL(join(outside, "secret.txt")))).toThrow(/outside the granted/);
-      expect(() => io.file("https://example.com/data")).toThrow(/only has a rooted file capability/);
+      expect(() => io.file(pathToFileURL(join(outside, "secret.txt")))).toThrow(
+        /outside the granted/,
+      );
+      expect(() => io.file("https://example.com/data")).toThrow(
+        /only has a rooted file capability/,
+      );
     } finally {
       await rm(outside, { recursive: true, force: true });
       await io.close();

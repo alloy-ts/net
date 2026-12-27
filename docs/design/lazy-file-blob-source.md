@@ -46,10 +46,7 @@ export interface BlobSource {
    * an unrelated/full representation, if the requested range cannot be
    * honored under the source's consistency contract.
    */
-  slice(
-    range: ByteRange,
-    options?: { signal?: AbortSignal },
-  ): ReadableStream<Uint8Array>;
+  slice(range: ByteRange, options?: { signal?: AbortSignal }): ReadableStream<Uint8Array>;
 
   /** Lazily stream the complete representation. */
   stream(options?: { signal?: AbortSignal }): ReadableStream<Uint8Array>;
@@ -83,16 +80,22 @@ export interface FileCapability {
 }
 
 export interface HttpsCapability {
-  open(uri: URL, options?: {
-    signal?: AbortSignal;
-    headers?: HeadersInit;
-  }): Promise<BlobSource>;
+  open(
+    uri: URL,
+    options?: {
+      signal?: AbortSignal;
+      headers?: HeadersInit;
+    },
+  ): Promise<BlobSource>;
 }
 
 export interface GitHttpsCapability {
-  open(uri: ParsedGitHttpsSource, options?: {
-    signal?: AbortSignal;
-  }): Promise<BlobSource>;
+  open(
+    uri: ParsedGitHttpsSource,
+    options?: {
+      signal?: AbortSignal;
+    },
+  ): Promise<BlobSource>;
 }
 
 export interface IoOptions {
@@ -106,11 +109,14 @@ export interface IoOptions {
 
 export interface Io {
   /** Parses and constructs a lazy handle; must not read resource bytes. */
-  file(uri: FileUri, hints?: {
-    name?: string;
-    type?: string;
-    lastModified?: number;
-  }): LazyFile;
+  file(
+    uri: FileUri,
+    hints?: {
+      name?: string;
+      type?: string;
+      lastModified?: number;
+    },
+  ): LazyFile;
 
   /** Stops new opens and releases Io-owned resources. Idempotent. */
   close(): Promise<void>;
@@ -339,15 +345,15 @@ Adapters must not silently fall back across schemes. A failed local open does no
 
 ## Decisions, costs, and reversibility
 
-| Decision | Alternative | Recommendation | Cost / reversibility |
-|---|---|---|---|
-| Public type | Native `Blob`/`File` subclass | Net-owned Blob-like type | Requires explicit conversion for APIs demanding native Blob; public type change later is disruptive. |
-| Open timing | Open in `io.file()` | Lazy on first stat/read | More state/error paths; prevents construction from causing I/O. |
-| Git identity | Floating branch/tag | Pin immutable commit | One ref-resolution step; reverting to floating identity weakens consistency. |
-| Authority | Scheme grants access | Injected capability | More setup; preserves least privilege and testability. |
-| Ranges | Buffer whole source | Native range reads | Adapter complexity; essential for large/remote objects. |
-| Metadata | Synchronous size only | Async `stat()`, optional cached hint | Async call-site cost; supports all source schemes honestly. |
-| Cache | Implicit global cache | Bounded `Io`-owned cache | Requires eviction/validator policy; can evolve without public API changes. |
+| Decision     | Alternative                   | Recommendation                       | Cost / reversibility                                                                                 |
+| ------------ | ----------------------------- | ------------------------------------ | ---------------------------------------------------------------------------------------------------- |
+| Public type  | Native `Blob`/`File` subclass | Net-owned Blob-like type             | Requires explicit conversion for APIs demanding native Blob; public type change later is disruptive. |
+| Open timing  | Open in `io.file()`           | Lazy on first stat/read              | More state/error paths; prevents construction from causing I/O.                                      |
+| Git identity | Floating branch/tag           | Pin immutable commit                 | One ref-resolution step; reverting to floating identity weakens consistency.                         |
+| Authority    | Scheme grants access          | Injected capability                  | More setup; preserves least privilege and testability.                                               |
+| Ranges       | Buffer whole source           | Native range reads                   | Adapter complexity; essential for large/remote objects.                                              |
+| Metadata     | Synchronous size only         | Async `stat()`, optional cached hint | Async call-site cost; supports all source schemes honestly.                                          |
+| Cache        | Implicit global cache         | Bounded `Io`-owned cache             | Requires eviction/validator policy; can evolve without public API changes.                           |
 
 ## Acceptance fixtures
 

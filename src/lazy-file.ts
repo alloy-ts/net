@@ -34,7 +34,10 @@ export interface LazyFileLike extends LazyBlobLike {
   stat(): Promise<FileStat>;
 }
 export interface Io {
-  file(uri: string | URL, hints?: { name?: string; type?: string; lastModified?: number }): LazyFileLike;
+  file(
+    uri: string | URL,
+    hints?: { name?: string; type?: string; lastModified?: number },
+  ): LazyFileLike;
   close(): Promise<void>;
 }
 export interface IoOptions {
@@ -81,7 +84,9 @@ class RootedBlobSource implements BlobSource {
   async size(): Promise<number> {
     return (await this.stat()).size;
   }
-  get cachedSize(): number | undefined { return this.cachedStat?.size; }
+  get cachedSize(): number | undefined {
+    return this.cachedStat?.size;
+  }
   async close(): Promise<void> {
     this.closed = true;
     if (this.handlePromise) {
@@ -99,10 +104,18 @@ export class LazyBlob implements LazyBlobLike {
     protected readonly maxBytes: number,
     protected readonly canOpen: () => boolean,
   ) {}
-  get size(): number | undefined { return undefined; }
+  get size(): number | undefined {
+    return undefined;
+  }
 
   slice(start?: number, end?: number, contentType = ""): LazyBlob {
-    return new LazyBlob(this.source, [...this.steps, { start, end }], contentType, this.maxBytes, this.canOpen);
+    return new LazyBlob(
+      this.source,
+      [...this.steps, { start, end }],
+      contentType,
+      this.maxBytes,
+      this.canOpen,
+    );
   }
 
   protected async range(): Promise<{ start: number; end: number }> {
@@ -119,12 +132,19 @@ export class LazyBlob implements LazyBlobLike {
       pull: async (controller) => {
         try {
           if (!this.canOpen()) throw new Error("Io is closed");
-          opening ??= this.range().then((value) => { range = value; offset = value.start; });
+          opening ??= this.range().then((value) => {
+            range = value;
+            offset = value.start;
+          });
           await opening;
-          if (!range || offset >= range.end) { controller.close(); return; }
+          if (!range || offset >= range.end) {
+            controller.close();
+            return;
+          }
           const end = Math.min(range.end, offset + CHUNK_SIZE);
           const bytes = await this.source.read({ start: offset, end });
-          if (bytes.byteLength === 0) throw new Error("unexpected EOF while reading rooted file range");
+          if (bytes.byteLength === 0)
+            throw new Error("unexpected EOF while reading rooted file range");
           offset += bytes.byteLength;
           controller.enqueue(bytes);
         } catch (error) {
@@ -154,7 +174,10 @@ export class LazyBlob implements LazyBlobLike {
     }
     const joined = new Uint8Array(total);
     let offset = 0;
-    for (const chunk of chunks) { joined.set(chunk, offset); offset += chunk.byteLength; }
+    for (const chunk of chunks) {
+      joined.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
     return joined.buffer;
   }
 
@@ -175,20 +198,29 @@ export class LazyFile extends LazyBlob implements LazyFileLike {
   ) {
     super(source, [], typeHint, maxBytes, canOpen);
   }
-  async stat(): Promise<FileStat> { return this.source.stat(); }
-  override get size(): number | undefined { return this.source.cachedSize; }
+  async stat(): Promise<FileStat> {
+    return this.source.stat();
+  }
+  override get size(): number | undefined {
+    return this.source.cachedSize;
+  }
 }
 
 export function createIo(options: IoOptions): Io {
   const maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
-  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) throw new RangeError("maxBytes must be a non-negative safe integer");
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0)
+    throw new RangeError("maxBytes must be a non-negative safe integer");
   let closed = false;
   const sources = new Set<RootedBlobSource>();
   return Object.freeze({
-    file(uri: string | URL, hints: { name?: string; type?: string; lastModified?: number } = {}): LazyFile {
+    file(
+      uri: string | URL,
+      hints: { name?: string; type?: string; lastModified?: number } = {},
+    ): LazyFile {
       if (closed) throw new Error("Io is closed");
       const parsed = parseSourceUri(uri);
-      if (parsed.scheme !== "file") throw new TypeError("this Io instance has only a rooted file capability");
+      if (parsed.scheme !== "file")
+        throw new TypeError("this Io instance has only a rooted file capability");
       const path = relativeFilePath(options.file.rootPath, parsed.url);
       const source = new RootedBlobSource(options.file, path, () => !closed);
       sources.add(source);
@@ -211,5 +243,3 @@ export function createIo(options: IoOptions): Io {
     },
   });
 }
-
-

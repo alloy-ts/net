@@ -86,7 +86,6 @@ test("native File and Blob return real Web streams", async () => {
   expect(await new globalThis.Response(blob.stream()).text()).toBe("native blob");
 });
 
-
 describe("RootedFs capability", () => {
   test("keeps reads, atomic writes, and deletes beneath the granted directory", async () => {
     const rootPath = join(dir, "root");

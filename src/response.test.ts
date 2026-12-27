@@ -372,7 +372,9 @@ describe("MDN Response conformance — native NAPI class", () => {
   test("statusText validates to HTTP token/obsolete-text bytes", () => {
     expect(new native.net.Response(null, { status: 200, statusText: "OK" }).statusText).toBe("OK");
     // bytes >= 0x80 (UTF-8 'é' = 0xc3 0xa9) are allowed
-    expect(new native.net.Response(null, { status: 200, statusText: "café" }).statusText).toBe("café");
+    expect(new native.net.Response(null, { status: 200, statusText: "café" }).statusText).toBe(
+      "café",
+    );
     // control characters (0x00, 0x0a, 0x7f) are rejected
     expect(() => new native.net.Response(null, { status: 200, statusText: "bad\n" })).toThrow();
     expect(() => new native.net.Response(null, { status: 200, statusText: "bad\x00" })).toThrow();

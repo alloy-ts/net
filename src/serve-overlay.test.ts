@@ -110,9 +110,7 @@ describe("new Server(stackOrHandler)", () => {
     expect(server.listening).toBe(false);
     const port = await server.listen({ port: 0 });
     try {
-      expect(await (await fetch(`http://127.0.0.1:${port}/anything`)).text()).toBe(
-        "GET /anything",
-      );
+      expect(await (await fetch(`http://127.0.0.1:${port}/anything`)).text()).toBe("GET /anything");
     } finally {
       await server.stop();
     }
@@ -151,7 +149,9 @@ describe("Server application surface", () => {
     expect(await ping.text()).toBe("pong");
     expect(ping.headers.get("x-app")).toBe("1");
     expect(
-      await (await server.fetch(new Request("http://localhost/echo", { method: "POST", body: "hi" }))).text(),
+      await (
+        await server.fetch(new Request("http://localhost/echo", { method: "POST", body: "hi" }))
+      ).text(),
     ).toBe("hi");
     expect(await (await server.request("/put", { method: "PUT" })).text()).toBe("put");
     expect(await (await server.request("/del", { method: "DELETE" })).text()).toBe("del");
@@ -199,8 +199,12 @@ describe("Server application surface", () => {
 describe("serve option contracts", () => {
   test("unknown keys, host/hostname conflict, bad timeoutMs/port throw", () => {
     expect(() => serve({ nope: 1 } as never)).toThrow(/unknown serve option/);
-    expect(() => new Server({ routes: { "/unsafe": { constructor: () => new Response("bad") } } })).toThrow(/invalid HTTP method token|unsupported method/i);
-    expect(() => new Server({ routes: { "/unsafe": { "bad method": () => new Response("bad") } } })).toThrow(/invalid HTTP method token/);
+    expect(
+      () => new Server({ routes: { "/unsafe": { constructor: () => new Response("bad") } } }),
+    ).toThrow(/invalid HTTP method token|unsupported method/i);
+    expect(
+      () => new Server({ routes: { "/unsafe": { "bad method": () => new Response("bad") } } }),
+    ).toThrow(/invalid HTTP method token/);
     expect(() => new Server({ host: "a", hostname: "b" })).toThrow(/conflict/);
     expect(() => new Server({ timeoutMs: -1 })).toThrow(RangeError);
     expect(() => new Server({ timeoutMs: Number.NaN })).toThrow(RangeError);
@@ -218,7 +222,9 @@ describe("serve option contracts", () => {
       }),
     ).toBeInstanceOf(Server);
     const fixedDrain = new Server({ drainTimeoutMs: 125 });
-    expect(() => fixedDrain.reload({ drainTimeoutMs: 250 })).toThrow(/fixed when the Server is constructed/);
+    expect(() => fixedDrain.reload({ drainTimeoutMs: 250 })).toThrow(
+      /fixed when the Server is constructed/,
+    );
     fixedDrain.reload({ drainTimeoutMs: 125 });
   });
 
@@ -402,9 +408,7 @@ describe("ActiveSlot + specificity conformance", () => {
     // proof dispatch did not buffer the whole body first.
     const res = await Promise.race([
       response,
-      new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error("buffered")), 2000),
-      ),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("buffered")), 2000)),
     ]);
     expect(await res.text()).toBe("chunk-1");
     controller.close();
@@ -494,18 +498,26 @@ describe("ActiveSlot + specificity conformance", () => {
   test("aborts c.signal when the HTTP client disconnects before the handler responds", async () => {
     let entered!: () => void;
     let aborted!: () => void;
-    const handlerEntered = new Promise<void>((resolve) => { entered = resolve; });
-    const signalAborted = new Promise<void>((resolve) => { aborted = resolve; });
+    const handlerEntered = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const signalAborted = new Promise<void>((resolve) => {
+      aborted = resolve;
+    });
     let observedAbort = false;
     const server = new Server({
       port: 0,
       host: "127.0.0.1",
       routes: {
         "/wait": async (c) => {
-          c.signal.addEventListener("abort", () => {
-            observedAbort = true;
-            aborted();
-          }, { once: true });
+          c.signal.addEventListener(
+            "abort",
+            () => {
+              observedAbort = true;
+              aborted();
+            },
+            { once: true },
+          );
           entered();
           await new Promise<void>((resolve) => {
             c.signal.addEventListener("abort", () => resolve(), { once: true });
@@ -534,5 +546,4 @@ describe("ActiveSlot + specificity conformance", () => {
       await running;
     }
   });
-
 });

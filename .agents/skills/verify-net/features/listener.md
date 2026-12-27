@@ -1,4 +1,5 @@
 # listener — verified
+
 Drive: `stack.serve({port:0,host:"127.0.0.1"})` (Server listener), get /ping on stack, `const port = await server.listen()`,
 fetch http://127.0.0.1:<port>/ping, `await stop()`. Blocking form:
 `const running = server.start(); await server.ready;` … `await stop(); await running`.

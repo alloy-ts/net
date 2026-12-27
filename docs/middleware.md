@@ -61,17 +61,17 @@ let timing = wrap(|c: Context<Env>, inner: HandlerFn<Env>| async move {
 All built-ins except `serve_static` are platform-free: the same
 code runs under Node, native Rust, and Workers.
 
-| Rust | JavaScript | Notes |
-| --- | --- | --- |
-| `cors(CorsOptions)` | `net.cors(options)` | Preflight `OPTIONS` short-circuits with 204. With credentials, the allowed origin is reflected explicitly — never `*` — with `Vary: Origin`. |
-| `logger(sink)` | `net.logger(sink?)` | `<-- METHOD path` / `--> METHOD path status` lines to a callback; no I/O in core. JS default sink is stderr. |
-| `etag(EtagOptions)` | `net.etag(weak?)` | Weak/strong validators, `If-None-Match` weak comparison → 304. Applies to 200 GET/HEAD; skipped when `Range` is present, and skipped for a streamed response: a validator covers the whole body. |
-| `secure_headers(SecureHeadersOptions)` | `net.secureHeaders()` | Hono's default header set; each field can be omitted. |
-| `basic_auth(user, pass)` | `net.basicAuth(user, pass)` | Constant-time credential comparison. `basic_auth_with` takes a verifier closure. |
-| `bearer_auth(token)` | `net.bearerAuth(token)` | Constant-time token comparison. `bearer_auth_with` takes a verifier closure. |
-| `request_id()` | `net.requestId()` | Echoes or generates `x-request-id`; also stored as a typed context variable in Rust. |
-| `body_limit(bytes)` | `net.bodyLimit(bytes)` | `413` when the declared or buffered body exceeds the limit. A streamed body with no declared length is skipped: the adapter's cap covers it. |
-| `serve_static(root)` | — | Native only (filesystem). Canonicalizes and confines paths to `root`; directory requests serve `index.html`; misses fall through. |
+| Rust                                   | JavaScript                  | Notes                                                                                                                                                                                            |
+| -------------------------------------- | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `cors(CorsOptions)`                    | `net.cors(options)`         | Preflight `OPTIONS` short-circuits with 204. With credentials, the allowed origin is reflected explicitly — never `*` — with `Vary: Origin`.                                                     |
+| `logger(sink)`                         | `net.logger(sink?)`         | `<-- METHOD path` / `--> METHOD path status` lines to a callback; no I/O in core. JS default sink is stderr.                                                                                     |
+| `etag(EtagOptions)`                    | `net.etag(weak?)`           | Weak/strong validators, `If-None-Match` weak comparison → 304. Applies to 200 GET/HEAD; skipped when `Range` is present, and skipped for a streamed response: a validator covers the whole body. |
+| `secure_headers(SecureHeadersOptions)` | `net.secureHeaders()`       | Hono's default header set; each field can be omitted.                                                                                                                                            |
+| `basic_auth(user, pass)`               | `net.basicAuth(user, pass)` | Constant-time credential comparison. `basic_auth_with` takes a verifier closure.                                                                                                                 |
+| `bearer_auth(token)`                   | `net.bearerAuth(token)`     | Constant-time token comparison. `bearer_auth_with` takes a verifier closure.                                                                                                                     |
+| `request_id()`                         | `net.requestId()`           | Echoes or generates `x-request-id`; also stored as a typed context variable in Rust.                                                                                                             |
+| `body_limit(bytes)`                    | `net.bodyLimit(bytes)`      | `413` when the declared or buffered body exceeds the limit. A streamed body with no declared length is skipped: the adapter's cap covers it.                                                     |
+| `serve_static(root)`                   | —                           | Native only (filesystem). Canonicalizes and confines paths to `root`; directory requests serve `index.html`; misses fall through.                                                                |
 
 JavaScript factories return middleware values usable directly:
 

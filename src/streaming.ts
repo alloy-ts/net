@@ -102,9 +102,9 @@ export function streamSSE(
       return observeWrite(Promise.reject(new Error("SSE stream is closed")));
     }
     if (writePending) {
-      return observeWrite(Promise.reject(
-        new Error("await each SSE write before writing the next frame"),
-      ));
+      return observeWrite(
+        Promise.reject(new Error("await each SSE write before writing the next frame")),
+      );
     }
     writePending = true;
     inFlight = (async () => {
@@ -153,9 +153,7 @@ export function streamSSE(
         // SSE line prefixes/UTF-8 expansion are conservatively budgeted at
         // eight output bytes per UTF-16 code unit plus fixed framing.
         const inputUnits =
-          (event.data?.length ?? 0) +
-          (event.event?.length ?? 0) +
-          (event.id?.length ?? 0);
+          (event.data?.length ?? 0) + (event.event?.length ?? 0) + (event.id?.length ?? 0);
         if (inputUnits > Math.floor((MAX_SSE_FRAME_BYTES - 256) / 8)) {
           throw new RangeError("SSE event fields exceed the frame input budget");
         }

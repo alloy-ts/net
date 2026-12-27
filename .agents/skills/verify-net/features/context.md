@@ -1,4 +1,5 @@
 # context — verified
+
 Drive: handlers returning c.text/c.json(body,201)/c.html; middleware
 `await next(); c.header("x-after","1")`; c.set/c.get.
 Observe: json content-type application/json and body {"ok":true}; html
