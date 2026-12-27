@@ -65,7 +65,7 @@ function sseFrameWithinLimit(event: SSEEventInit): Uint8Array {
   if (size > MAX_SSE_FRAME_BYTES) {
     throw new RangeError("SSE frame exceeds MAX_SSE_FRAME_BYTES");
   }
-  return net.sseFrame(event);
+  return new Uint8Array(net.sseFrame(event));
 }
 
 /** One Server-Sent Event. */
@@ -214,7 +214,7 @@ export function streamSSE(
       });
     },
     heartbeat() {
-      return write(() => net.sseFrame({ comment: "heartbeat" }));
+      return write(() => new Uint8Array(net.sseFrame({ comment: "heartbeat" })));
     },
     close,
   };
