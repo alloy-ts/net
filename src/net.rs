@@ -1002,9 +1002,18 @@ impl<E> Stack<E> {
             false
         };
         let method_matches = |method: &str| {
-            method == "ALL"
-                || method == raw_method
-                || (head && !prefer_explicit_head && method == "GET")
+            if method == "ALL" {
+                return true;
+            }
+            if head {
+                if prefer_explicit_head {
+                    method == "HEAD"
+                } else {
+                    method == "GET"
+                }
+            } else {
+                method == raw_method
+            }
         };
         let mut slots: Vec<Slot<E>> = middleware.into_iter().map(|(_, slot)| slot).collect();
         let path_matched = !routes.is_empty();
