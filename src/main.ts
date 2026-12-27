@@ -16,6 +16,7 @@ export type { SSEEventInit, SSEStream, SSECContext } from "./streaming.ts";
 export const Stack = net.Stack;
 export const { RegExpRouter, TrieRouter, SmartRouter, AbortFlag, FileRoot } = net;
 export type Stack = net.Stack;
+export type FileRoot = InstanceType<typeof net.FileRoot>;
 export { Client } from "./client.ts";
 export type { ClientOptions } from "./client.ts";
 // Declarative overlay: serve(options) compiles routes into a Stack
