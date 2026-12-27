@@ -317,6 +317,12 @@ mod imp {
             symlink(&outside, temp.0.join("escape")).unwrap();
             let root = RootDir::open(&temp.0).unwrap();
             assert!(root.read("escape/secret").is_err());
+            use std::os::windows::fs::symlink_file;
+            if symlink_file(outside.join("secret"), temp.0.join("escape-file")).is_ok() {
+                assert!(root.read("escape-file").is_err());
+                root.write("escape-file", b"safe").unwrap();
+                assert_eq!(fs::read(outside.join("secret")).unwrap(), b"outside");
+            }
             let _ = fs::remove_dir_all(outside);
         }
 
@@ -891,9 +897,7 @@ impl FileRootSource {
                 let file_for_read = file.clone();
                 let (bytes, count) = tokio::task::spawn_blocking(move || {
                     use std::io::{Read, Seek, SeekFrom};
-                    let mut guard = file_for_read.lock().map_err(|_| std::io::Error::new(
-                        std::io::ErrorKind::Other, "rooted source lock poisoned"
-                    ))?;
+                    let mut guard = file_for_read.lock().map_err(|_| std::io::Error::other("rooted source lock poisoned"))?;
                     let handle = guard.as_mut().ok_or_else(|| std::io::Error::new(
                         std::io::ErrorKind::BrokenPipe, "rooted source is closed"
                     ))?;
