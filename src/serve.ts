@@ -317,11 +317,9 @@ export class Server extends NativeServer {
             const nextPath =
               routeMethods.has(name) && typeof args[0] === "string"
                 ? args[0]
-                : name === "use"
-                  ? typeof args[0] === "string" ? args[0] : "*"
-                  : name === "on"
-                    ? Array.isArray(args[1]) ? String(args[1][args[1].length - 1] ?? previousPath) : String(args[1] ?? previousPath)
-                    : previousPath;
+                : name === "on"
+                  ? Array.isArray(args[1]) ? String(args[1][args[1].length - 1] ?? previousPath) : String(args[1] ?? previousPath)
+                  : previousPath;
             server.#record(kind, (stack) => {
               const scoped = prefixes.reduce((current, prefix) => current.basePath(prefix), stack);
               const method = (scoped as unknown as Record<string, (...values: unknown[]) => unknown>)[name];
@@ -331,6 +329,10 @@ export class Server extends NativeServer {
                 (scoped as unknown as { get(path: string): Stack }).get(previousPath);
               }
               method.apply(scoped, args);
+              // Middleware scope is independent of the implicit route path.
+              if (name === "use") {
+                (scoped as unknown as { use(path: string): Stack }).use(previousPath);
+              }
             });
             lastPath = nextPath;
             return target;
@@ -364,40 +366,52 @@ export class Server extends NativeServer {
   }
 
   get(...args: Parameters<Stack["get"]>): this {
-    return this.#record("route", (stack) => stack.get(...args));
+    this.stack.get(...args);
+    return this;
   }
   post(...args: Parameters<Stack["post"]>): this {
-    return this.#record("route", (stack) => stack.post(...args));
+    this.stack.post(...args);
+    return this;
   }
   put(...args: Parameters<Stack["put"]>): this {
-    return this.#record("route", (stack) => stack.put(...args));
+    this.stack.put(...args);
+    return this;
   }
   delete(...args: Parameters<Stack["delete"]>): this {
-    return this.#record("route", (stack) => stack.delete(...args));
+    this.stack.delete(...args);
+    return this;
   }
   patch(...args: Parameters<Stack["patch"]>): this {
-    return this.#record("route", (stack) => stack.patch(...args));
+    this.stack.patch(...args);
+    return this;
   }
   head(...args: Parameters<Stack["head"]>): this {
-    return this.#record("route", (stack) => stack.head(...args));
+    this.stack.head(...args);
+    return this;
   }
   options(...args: Parameters<Stack["options"]>): this {
-    return this.#record("route", (stack) => stack.options(...args));
+    this.stack.options(...args);
+    return this;
   }
   query(...args: Parameters<Stack["query"]>): this {
-    return this.#record("route", (stack) => stack.query(...args));
+    this.stack.query(...args);
+    return this;
   }
   all(...args: Parameters<Stack["all"]>): this {
-    return this.#record("route", (stack) => stack.all(...args));
+    this.stack.all(...args);
+    return this;
   }
   on(...args: Parameters<Stack["on"]>): this {
-    return this.#record("route", (stack) => stack.on(...args));
+    this.stack.on(...args);
+    return this;
   }
   use(...args: Parameters<Stack["use"]>): this {
-    return this.#record("middleware", (stack) => stack.use(...args));
+    this.stack.use(...args);
+    return this;
   }
   route(path: string, sub: Stack): this {
-    return this.#record("route", (stack) => stack.route(path, sub));
+    this.stack.route(path, sub);
+    return this;
   }
 
   /** Prefixed stable Stack view; captured views survive reload. */
@@ -406,10 +420,12 @@ export class Server extends NativeServer {
   }
 
   notFound(...args: Parameters<Stack["notFound"]>): this {
-    return this.#record("notFound", (stack) => stack.notFound(...args));
+    this.stack.notFound(...args);
+    return this;
   }
   onError(...args: Parameters<Stack["onError"]>): this {
-    return this.#record("error", (stack) => stack.onError(...args));
+    this.stack.onError(...args);
+    return this;
   }
 
   /** In-process dispatch, no socket. Serverless entry shape. */
@@ -602,7 +618,6 @@ export class Server extends NativeServer {
       if (
         (patch.port !== undefined &&
           patch.port !== null &&
-          patch.port !== 0 &&
           patch.port !== this.port) ||
         (host !== undefined && host !== null && host !== this.host)
       ) {
@@ -613,8 +628,18 @@ export class Server extends NativeServer {
       throw new TypeError("reload cannot clear port or host");
     }
     const merged: ServeOptions = { ...this.#options };
+    // Retain a single canonical host field; otherwise a hostname-only
+    // patch conflicts with the old host during the next compile/reload.
+    if (merged.host === undefined && merged.hostname !== undefined) {
+      merged.host = merged.hostname;
+    }
+    delete merged.hostname;
     for (const [key, value] of Object.entries(patch)) {
       if (value === undefined) continue;
+      if (key === "hostname") {
+        if (value !== null) merged.host = value as string;
+        continue;
+      }
       if (value === null) {
         delete (merged as Record<string, unknown>)[key];
       } else {
