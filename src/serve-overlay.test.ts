@@ -350,9 +350,9 @@ describe("ActiveSlot + specificity conformance", () => {
       ] as const) {
         const network = await fetch(`${base}${path}`);
         const inProcess = await server.request(path);
-        expect(network.status).toBe(200);
+        expect(network.status, path).toBe(200);
         expect(await network.text()).toBe(expected);
-        expect(inProcess.status).toBe(200);
+        expect(inProcess.status, path).toBe(200);
         expect(await inProcess.text()).toBe(expected);
       }
       expect((await fetch(`${base}/initial`)).status).toBe(404);
