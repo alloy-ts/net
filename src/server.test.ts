@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vite-plus/test";
-import { Stack, Response, File } from "./main.ts";
+import { Stack, Response, File, Server } from "./main.ts";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { spawn } from "node:child_process";
