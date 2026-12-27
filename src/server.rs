@@ -418,6 +418,31 @@ struct Inner {
     timeout: StdMutex<Option<Duration>>,
     /// Graceful listener drain bound. Defaults to two seconds.
     drain_timeout: StdMutex<Duration>,
+    /// Broadcasts the forced-drain deadline to active dispatch and body streams.
+    drain: StdMutex<Arc<DrainSignal>>,
+}
+
+struct DrainSignal {
+    sender: tokio::sync::watch::Sender<bool>,
+}
+
+impl DrainSignal {
+    fn new() -> Self {
+        let (sender, _) = tokio::sync::watch::channel(false);
+        Self { sender }
+    }
+
+    fn cancel(&self) {
+        self.sender.send_replace(true);
+    }
+
+    async fn cancelled(&self) {
+        let mut receiver = self.sender.subscribe();
+        if *receiver.borrow() {
+            return;
+        }
+        let _ = receiver.changed().await;
+    }
 }
 
 struct LegacyTable {
@@ -763,6 +788,7 @@ impl Stack {
             timer: StdMutex::new(None),
             timeout: StdMutex::new(timeout),
             drain_timeout: StdMutex::new(Duration::from_secs(2)),
+            drain: StdMutex::new(Arc::new(DrainSignal::new())),
         });
         *inner.legacy_remote.lock_recover() =
             legacy_remote(&env, &inner, legacy_routes, legacy_fetch)?;
@@ -1300,6 +1326,7 @@ impl Server {
             timer: StdMutex::new(None),
             timeout: StdMutex::new(*source.timeout.lock_recover()),
             drain_timeout: StdMutex::new(drain_timeout),
+            drain: StdMutex::new(Arc::new(DrainSignal::new())),
         });
         Ok(Self {
             view: View {
@@ -3230,6 +3257,7 @@ async fn axum_start(inner: Arc<Inner>, extra: Router) -> Result<u16> {
         .map_err(|error| Error::from_reason(error.to_string()))?
         .port();
     inner.bound_port.store(bound, Ordering::SeqCst);
+    *inner.drain.lock_recover() = Arc::new(DrainSignal::new());
     let app = axum_router(inner.clone()).merge(extra);
     let (shutdown, done) = oneshot::channel();
     let active = inner.clone();
@@ -3324,9 +3352,13 @@ async fn axum_dispatch(
             MAX_BODY_BYTES as usize,
         )),
     };
-    let wire = match dispatch_inner(inner, prepared, Value::Null, None).await {
-        Ok(wire) => wire,
-        Err(_) => return axum_error(StatusCode::INTERNAL_SERVER_ERROR),
+    let drain = inner.drain.lock_recover().clone();
+    let wire = tokio::select! {
+        result = dispatch_inner(inner, prepared, Value::Null, None) => match result {
+            Ok(wire) => wire,
+            Err(_) => return axum_error(StatusCode::INTERNAL_SERVER_ERROR),
+        },
+        _ = drain.cancelled() => return axum_error(StatusCode::SERVICE_UNAVAILABLE),
     };
     let status = StatusCode::from_u16(wire.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut response = HttpResponse::builder().status(status);
@@ -3369,13 +3401,42 @@ async fn axum_dispatch(
                 net::Body::Buffered(bytes) => AxumBody::from(bytes),
                 net::Body::Stream(stream) => {
                     let source = stream.take().unwrap_or_else(crate::body::empty_stream);
-                    AxumBody::from_stream(source)
+                    AxumBody::from_stream(until_drain(source, drain))
                 }
             }
         };
     response
         .body(body)
         .unwrap_or_else(|_| axum_error(StatusCode::INTERNAL_SERVER_ERROR))
+}
+
+fn until_drain(stream: BoxByteStream, drain: Arc<DrainSignal>) -> BoxByteStream {
+    use futures_util::StreamExt;
+
+    Box::pin(futures_util::stream::unfold(
+        (stream, false),
+        move |(mut stream, stopped)| {
+            let drain = drain.clone();
+            async move {
+                if stopped {
+                    return None;
+                }
+                tokio::select! {
+                    _ = drain.cancelled() => {
+                        // Dropping the source triggers its cancellation guard
+                        // before the transport observes the stream error.
+                        drop(stream);
+                        let empty = crate::body::empty_stream();
+                        Some((
+                            Err(StreamError::new("server drain deadline exceeded")),
+                            (empty, true),
+                        ))
+                    }
+                    next = stream.next() => next.map(|chunk| (chunk, (stream, false))),
+                }
+            }
+        },
+    ))
 }
 
 async fn axum_stop(inner: Arc<Inner>) -> Result<()> {
@@ -3387,6 +3448,10 @@ async fn axum_stop(inner: Arc<Inner>) -> Result<()> {
             .await
             .is_err()
         {
+            // Axum serves each connection independently of the accept loop.
+            // Broadcast before aborting the listener task so in-flight
+            // dispatch futures and response streams are dropped as well.
+            inner.drain.lock_recover().cancel();
             server.task.abort();
             let _ = server.task.await;
         }
