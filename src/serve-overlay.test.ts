@@ -343,6 +343,37 @@ describe("ActiveSlot + specificity conformance", () => {
     }
   });
 
+  test("middleware registration preserves the implicit route path on stable Stack handles", async () => {
+    const server = new Server();
+    const stack = server.stack;
+
+    stack
+      .get("/after-global-use", async (_c, next) => {
+        await next();
+      })
+      .use(async (_c, next) => {
+        await next();
+      })
+      .get((c) => c.text("global-use-kept-route"));
+
+    stack
+      .get("/after-path-use", async (_c, next) => {
+        await next();
+      })
+      .use("/middleware-only", async (_c, next) => {
+        await next();
+      })
+      .get((c) => c.text("path-use-kept-route"));
+
+    expect(await (await server.request("/after-global-use")).text()).toBe(
+      "global-use-kept-route",
+    );
+    expect(await (await server.request("/after-path-use")).text()).toBe(
+      "path-use-kept-route",
+    );
+    expect((await server.request("/middleware-only")).status).toBe(404);
+  });
+
   test("in-flight request drains on old generation incl. stream", async () => {
     let release!: () => void;
     const gate = new Promise<void>((res) => {
