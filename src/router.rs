@@ -15,6 +15,9 @@ use std::collections::HashMap;
 
 use regex::Regex;
 
+const MAX_ROUTE_PATTERN_BYTES: usize = 4096;
+const MAX_COMPILED_PATTERN_BYTES: usize = 16 * 1024;
+
 #[derive(Debug)]
 pub struct UnsupportedPath {
     pub path: String,
@@ -649,6 +652,9 @@ struct CompiledPattern {
 }
 
 fn compile(pattern: &str) -> Result<CompiledPattern, ()> {
+    if pattern.len() > MAX_ROUTE_PATTERN_BYTES {
+        return Err(());
+    }
     if pattern == "*" || pattern == "/*" {
         return Ok(CompiledPattern {
             expression: Regex::new(r"\A[\s\S]*\z").unwrap(),
@@ -676,6 +682,9 @@ fn compile(pattern: &str) -> Result<CompiledPattern, ()> {
             Token::Tail => source.push_str(r"(?:|/[\s\S]*)"),
         }
     }
+    if source.len() > MAX_COMPILED_PATTERN_BYTES {
+        return Err(());
+    }
     Regex::new(&format!(r"\A{source}\z"))
         .map(|expression| CompiledPattern { expression, keys })
         .map_err(|_| ())
@@ -693,6 +702,9 @@ enum Token {
 }
 
 fn tokenize(pattern: &str) -> Result<Vec<Token>, ()> {
+    if pattern.len() > MAX_ROUTE_PATTERN_BYTES {
+        return Err(());
+    }
     let (marked, groups) = mask_groups(pattern);
     let chars: Vec<char> = marked.chars().collect();
     let mut tokens = Vec::new();
@@ -1026,6 +1038,13 @@ mod tests {
             ["later", "wild", "star"]
         );
     }
+    #[test]
+    fn rejects_oversized_route_patterns() {
+        let mut router = SmartRouter::default();
+        let oversized = format!("/x/{}", "a".repeat(super::MAX_ROUTE_PATTERN_BYTES));
+        assert!(router.add("GET", &oversized, "too-large").is_err());
+    }
+
     #[test]
     fn specificity_matrix_static_regex_param_optional_wildcard() {
         let mut router = SmartRouter::default();
