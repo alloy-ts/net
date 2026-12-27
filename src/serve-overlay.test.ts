@@ -285,6 +285,29 @@ describe("ActiveSlot + specificity conformance", () => {
     expect(() => new Server({ routes: { "/x": new Response("body") } })).toThrow(/factory/);
   });
 
+  test("server env bindings reach network handlers by reference", async () => {
+    const bindings = {
+      token: "network-before",
+      read() { return this.token; },
+    };
+    const server = serve({
+      port: 0,
+      host: "127.0.0.1",
+      env: bindings,
+      routes: {
+        "/env": (c) => c.text(`${(c.env as typeof bindings) === bindings}:${(c.env as typeof bindings).read()}`),
+      },
+    });
+    try {
+      const port = await server.ready;
+      expect(await (await fetch(`http://127.0.0.1:${port}/env`)).text()).toBe("true:network-before");
+      bindings.token = "network-after";
+      expect(await (await fetch(`http://127.0.0.1:${port}/env`)).text()).toBe("true:network-after");
+    } finally {
+      await server.stop();
+    }
+  });
+
   test("route method maps reject Stack API names instead of invoking them", () => {
     const handler = () => new Response("unexpected");
     expect(() => new Server({
