@@ -743,12 +743,6 @@ impl<E> Stack<E> {
         self.clone()
     }
 
-    /// Register a composable layer. This is an alias for middleware
-    /// registration and keeps the Rust application-builder vocabulary.
-    pub fn layer(&self, path: &str, handler: impl Handler<E> + 'static) -> Self {
-        self.use_(path, handler)
-    }
-
     pub fn all(&self, path: &str, handler: impl Handler<E> + 'static) -> Self {
         self.add("ALL", path, Arc::new(handler))
     }
