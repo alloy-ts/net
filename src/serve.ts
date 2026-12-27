@@ -142,11 +142,27 @@ export function compileServeOptions(options: ServeOptions): Stack {
     } else {
       for (const [method, handler] of Object.entries(value)) {
         if (handler === undefined) continue;
+        // Never index the Stack prototype with an untrusted method key:
+        // values such as "constructor" and "toString" are callable but
+        // are not HTTP verb registration methods.
+        if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(method)) {
+          throw new TypeError(`invalid HTTP method token: ${method}`);
+        }
         const verb = method.toUpperCase();
         const fn = adaptValue(handler) as never;
-        const lower = verb.toLowerCase() as keyof Stack;
-        if (typeof stack[lower] === "function") {
-          (stack[lower] as (path: string, handler: never) => void).call(stack, path, fn);
+        const stackMethods: Record<string, (path: string, handler: never) => unknown> = {
+          GET: stack.get.bind(stack),
+          POST: stack.post.bind(stack),
+          PUT: stack.put.bind(stack),
+          DELETE: stack.delete.bind(stack),
+          PATCH: stack.patch.bind(stack),
+          HEAD: stack.head.bind(stack),
+          OPTIONS: stack.options.bind(stack),
+          QUERY: stack.query.bind(stack),
+        };
+        const register = stackMethods[verb];
+        if (register !== undefined) {
+          register(path, fn);
         } else {
           stack.on(verb as never, path as never, fn);
         }
