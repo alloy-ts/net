@@ -186,21 +186,25 @@ mod imp {
     }
 
     fn checked_components(path: &Path) -> io::Result<Vec<&std::ffi::OsStr>> {
-        use std::path::Component;
-        if path.as_os_str().is_empty() || path.is_absolute() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::ffi::OsStr;
+        let raw = path.as_os_str().as_bytes();
+        if raw.is_empty()
+            || raw[0] == b'/'
+            || raw[raw.len() - 1] == b'/'
+            || raw.contains(&0)
+            || raw.contains(&b'\\\\')
+        {
             return Err(invalid_path());
         }
         let mut result = Vec::new();
-        for component in path.components() {
-            match component {
-                Component::Normal(value) if !value.is_empty() => result.push(value),
-                // Reject rather than normalize dot, dot-dot, prefixes, roots,
-                // or repeated separators. Authorization must not depend on
-                // platform-specific path normalization.
-                _ => return Err(invalid_path()),
+        for part in raw.split(|byte| *byte == b'/') {
+            if part.is_empty() || part == b"." || part == b".." {
+                return Err(invalid_path());
             }
+            result.push(OsStr::from_bytes(part));
         }
-        if result.is_empty() { Err(invalid_path()) } else { Ok(result) }
+        Ok(result)
     }
 
     fn c_name(name: &std::ffi::OsStr) -> io::Result<CString> {
