@@ -173,7 +173,7 @@ where
     descriptor.set_named_property("get", function)?;
     descriptor.set_named_property("configurable", true)?;
     descriptor.set_named_property("enumerable", false)?;
-    define_property(env, object, js_string(env, name)?, descriptor)
+    define_property(env, object, js_string(env, name)?, own(descriptor.to_unknown()))
 }
 
 fn define_method<F>(env: &Env, object: Js, name: &str, method: F) -> Result<()>
