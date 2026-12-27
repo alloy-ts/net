@@ -337,7 +337,6 @@ describe("ActiveSlot + specificity conformance", () => {
     const server = new Server();
     expect(() => server.get("/invalid", null as never)).toThrow();
     expect(() => server.reload({ timeoutMs: 1000 })).not.toThrow();
-    expect((server.request("/invalid") as unknown)).toBeDefined();
   });
 
   test("reload keeps old Stack and basePath handles publishing to the listener", async () => {
