@@ -931,7 +931,9 @@ impl Stack {
             .inner
             .net
             .set_not_found(Arc::new(JsNotFoundHandler(handler)));
-        publish_generation(&self.view.inner);
+        publish_generation_with(&self.view.inner, |config| {
+            config.not_found = Some(handler.clone());
+        });
         Ok(self.clone_view())
     }
 
@@ -1239,13 +1241,25 @@ impl Server {
 }
 
 fn publish_generation(inner: &Arc<Inner>) {
+    publish_generation_with(inner, |_| {});
+}
+
+/// Publish a builder snapshot while preserving the latest committed
+/// generation config. Only explicit config mutations replace fields;
+/// ordinary route/middleware registration must not resurrect stale
+/// per-Server copies when multiple direct servers share one slot.
+fn publish_generation_with(
+    inner: &Arc<Inner>,
+    update: impl FnOnce(&mut JsGeneration),
+) {
     let builder = inner.net.clone();
-    let config = Arc::new(JsGeneration {
-        not_found: inner.not_found_js.lock_recover().clone(),
-        timeout: *inner.timeout.lock_recover(),
-    });
-    let _ = inner.slot.transact(|_generation| {
-        Ok::<_, crate::active_slot::ReloadError>((builder.snapshot(), Some(config)))
+    let _ = inner.slot.transact(|generation| {
+        let mut config = generation.config.as_deref().cloned().unwrap_or_default();
+        update(&mut config);
+        Ok::<_, crate::active_slot::ReloadError>((
+            builder.snapshot(),
+            Some(Arc::new(config)),
+        ))
     });
 }
 
