@@ -64,7 +64,7 @@ describe("serve overlay", () => {
       expect(await (await fetch(`${base}/ping`)).text()).toBe("pong-2");
       expect((await fetch(`${base}/users/42`)).status).toBe(404);
       // null clears, undefined keeps: clear fetch fallback + error.
-      server.reload({ fetch: null, error: null, port: 0 });
+      server.reload({ fetch: null, error: null });
       expect(server.port).toBe(port);
       expect((await fetch(`${base}/nowhere`)).status).toBe(404);
     } finally {
@@ -197,6 +197,19 @@ describe("Server application surface", () => {
 });
 
 describe("serve option contracts", () => {
+  test("reload normalizes host aliases and rejects port zero after bind", async () => {
+    const unbound = new Server({ host: "127.0.0.1" });
+    expect(() => unbound.reload({ hostname: "127.0.0.1" })).not.toThrow();
+
+    const bound = serve({ port: 0, host: "127.0.0.1" });
+    try {
+      await bound.ready;
+      expect(() => bound.reload({ port: 0 })).toThrow(/cannot change bound port or host/);
+    } finally {
+      await bound.stop();
+    }
+  });
+
   test("unknown keys, host/hostname conflict, bad timeoutMs/port throw", () => {
     expect(() => serve({ nope: 1 } as never)).toThrow(/unknown serve option/);
     expect(() => new Server({ host: "a", hostname: "b" })).toThrow(/conflict/);
