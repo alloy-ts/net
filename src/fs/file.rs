@@ -78,13 +78,16 @@ impl File {
 
     #[napi(getter)]
     pub fn size(&self) -> napi::Result<f64> {
-        let metadata = fs::metadata(&self.path).map_err(|error| {
-            napi::Error::new(
+        match fs::metadata(&self.path) {
+            Ok(metadata) => Ok(metadata.len() as f64),
+            // A not-yet-created File is a supported state; preserve its
+            // zero-size behavior without hiding permission/I/O failures.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0.0),
+            Err(error) => Err(napi::Error::new(
                 Status::GenericFailure,
                 format!("failed to read file metadata: {error}"),
-            )
-        })?;
-        Ok(metadata.len() as f64)
+            )),
+        }
     }
 
     #[napi(getter, js_name = "type")]
@@ -179,7 +182,7 @@ impl File {
 
     #[cfg(test)]
     #[test]
-    fn size_reports_missing_metadata_instead_of_empty_file() {
+    fn size_preserves_missing_file_semantics() {
         let path = std::env::temp_dir().join(format!(
             "alloy-net-file-size-missing-{}",
             std::process::id()
@@ -188,7 +191,7 @@ impl File {
             path,
             mime_type: "text/plain".to_owned(),
         };
-        assert!(file.size().is_err());
+        assert_eq!(file.size().unwrap(), 0.0);
     }
 
     /// Delete file or directory.
