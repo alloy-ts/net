@@ -1053,38 +1053,15 @@ impl Stack {
         bindings: Option<Unknown>,
         execution: Option<Unknown>,
     ) -> Result<Unknown<'static>> {
-        let mut prepared = read_request(&env, &request)?;
+        let prepared = prepare_request(&env, &request)?;
         // Keep the original bindings object alive and pass it through by
-        // reference. JSON conversion drops functions, live handles, and
-        // non-plain objects commonly used by serverless runtimes.
+        // reference. Functions, live handles, and non-plain objects survive.
         let env_value = bindings
             .map(|value| create_js_ref(&env, &value))
             .transpose()?;
         let execution = execution
             .map(|value| create_js_ref(&env, &value))
             .transpose()?;
-        if !prepared.method.eq_ignore_ascii_case("GET")
-            && !prepared.method.eq_ignore_ascii_case("HEAD")
-        {
-            // Adopt the request body stream as-is: never buffered as
-            // a whole before dispatch. The 16 MiB cap fails the
-            // stream past the limit while the handler reads.
-            let request_object: Object =
-                unsafe { Object::from_napi_value(env.raw(), request.raw())? };
-            if let Ok(body) = request_object.get_named_property::<Unknown>("body")
-                && !is_nullish(&body)
-                && is_readable_stream(&env, &body)?
-            {
-                let adopted = adopt_js_stream(&env, &body)?;
-                prepared.body = match adopted {
-                    net::Body::Stream(stream) => net::Body::stream(crate::body::limited(
-                        stream.take().unwrap_or_else(crate::body::empty_stream),
-                        MAX_BODY_BYTES as usize,
-                    )),
-                    other => other,
-                };
-            }
-        }
         dispatch_prepared(&env, self, prepared, env_value, execution)
     }
 
@@ -3024,6 +3001,31 @@ fn finish_wire(env: &Env, wire: Wire) -> Result<Unknown<'static>> {
         wire.body
     };
     web_response_body(env, wire.status, headers, body)
+}
+
+fn prepare_request(env: &Env, request: &Unknown) -> Result<Prepared> {
+    let mut prepared = read_request(env, request)?;
+    if !prepared.method.eq_ignore_ascii_case("GET")
+        && !prepared.method.eq_ignore_ascii_case("HEAD")
+    {
+        // Adopt the request body stream as-is: never buffer the complete
+        // request before dispatch. Enforce the shared 16 MiB cap while read.
+        let request_object: Object = unsafe { Object::from_napi_value(env.raw(), request.raw())? };
+        if let Ok(body) = request_object.get_named_property::<Unknown>("body")
+            && !is_nullish(&body)
+            && is_readable_stream(env, &body)?
+        {
+            let adopted = adopt_js_stream(env, &body)?;
+            prepared.body = match adopted {
+                net::Body::Stream(stream) => net::Body::stream(crate::body::limited(
+                    stream.take().unwrap_or_else(crate::body::empty_stream),
+                    MAX_BODY_BYTES as usize,
+                )),
+                other => other,
+            };
+        }
+    }
+    Ok(prepared)
 }
 
 fn read_request(env: &Env, request: &Unknown) -> Result<Prepared> {
