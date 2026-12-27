@@ -1214,8 +1214,7 @@ impl Server {
             stack.view.inner.not_found_js.lock_recover().clone();
         *self.view.inner.timeout.lock_recover() =
             *stack.view.inner.timeout.lock_recover();
-        self.view.net.replace_from(&stack.view.inner.net);
-        let builder = self.view.net.clone();
+        let builder = stack.view.inner.net.clone();
         let config = Arc::new(JsGeneration {
             not_found: self.view.inner.not_found_js.lock_recover().clone(),
             timeout: *self.view.inner.timeout.lock_recover(),
@@ -2425,11 +2424,17 @@ fn adopt_js_response_stream(
     if registry.head {
         registry.abort_once("HEAD response body suppressed");
         drop(reader);
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
-                let _ = cancel.cancel(Some("HEAD response body suppressed".to_owned())).await;
-            });
-        }
+        let settled = cancel.cancel_on_js_thread(
+            env,
+            Some("HEAD response body suppressed".to_owned()),
+        )?;
+        let _ = env.spawn_future_with_callback(
+            async move {
+                let _ = settled.await;
+                Ok(())
+            },
+            |_env, ()| Ok(()),
+        )?;
         return Ok(net::Body::empty());
     }
     let chunks = reader.map(|chunk| {
