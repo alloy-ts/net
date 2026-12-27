@@ -417,15 +417,235 @@ mod imp {
 #[cfg(unix)]
 pub use imp::PublicRootDir as RootDir;
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+mod windows_impl {
+    use super::*;
+    use cap_std::ambient_authority;
+    use cap_std::fs::{Dir, OpenOptions};
+    use std::io::{Read, Write};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+    /// Windows directory capability backed by cap-std's open directory handle.
+    /// All descendant operations are resolved relative to this handle using
+    /// Windows handle-relative filesystem operations; cap-std rejects paths
+    /// and reparse-point resolutions that would escape the directory.
+    #[derive(Clone)]
+    pub struct RootDir {
+        root: Arc<Dir>,
+        display_path: Arc<PathBuf>,
+    }
+
+    impl RootDir {
+        pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
+            let canonical = std::fs::canonicalize(path)?;
+            let root = Dir::open_ambient_dir(&canonical, ambient_authority())?;
+            if !root.dir_metadata()?.is_dir() {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "root is not a directory"));
+            }
+            Ok(Self { root: Arc::new(root), display_path: Arc::new(canonical) })
+        }
+
+        pub fn root_path(&self) -> &Path {
+            self.display_path.as_path()
+        }
+
+        pub fn read(&self, relative: impl AsRef<Path>) -> io::Result<Vec<u8>> {
+            let mut file = self.open_read(relative)?;
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        }
+
+        pub fn open_read(&self, relative: impl AsRef<Path>) -> io::Result<std::fs::File> {
+            let path = checked_windows_path(relative.as_ref())?;
+            let file = self.root.open(path)?.into_std();
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+            }
+            Ok(file)
+        }
+
+        pub fn exists(&self, relative: impl AsRef<Path>) -> io::Result<bool> {
+            let path = checked_windows_path(relative.as_ref())?;
+            if !self.root.try_exists(path)? { return Ok(false); }
+            match self.open_read(path) {
+                Ok(_) => Ok(true),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+                Err(error) => Err(error),
+            }
+        }
+
+        pub fn size(&self, relative: impl AsRef<Path>) -> io::Result<u64> {
+            Ok(self.open_read(relative)?.metadata()?.len())
+        }
+
+        /// Atomically replace a leaf using a temporary file and a rename
+        /// relative to the already-open directory capability.
+        pub fn write(&self, relative: impl AsRef<Path>, bytes: &[u8]) -> io::Result<()> {
+            let path = checked_windows_path(relative.as_ref())?;
+            let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            let leaf = path.file_name().ok_or_else(invalid_windows_path)?;
+            let mut last_error = None;
+            for _ in 0..32 {
+                let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+                let temp = parent.join(format!(".alloy-net-tmp-{}-{id}", std::process::id()));
+                let mut options = OpenOptions::new();
+                options.write(true).create_new(true);
+                match self.root.open_with(&temp, &options) {
+                    Ok(mut file) => {
+                        let result = file.write_all(bytes).and_then(|_| file.sync_all());
+                        drop(file);
+                        if let Err(error) = result {
+                            let _ = self.root.remove_file(&temp);
+                            return Err(error);
+                        }
+                        let destination = parent.join(leaf);
+                        if let Err(error) = self.root.rename(&temp, &self.root, &destination) {
+                            let _ = self.root.remove_file(&temp);
+                            return Err(error);
+                        }
+                        return Ok(());
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => last_error = Some(error),
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(last_error.unwrap_or_else(|| io::Error::new(
+                io::ErrorKind::AlreadyExists, "could not allocate a temporary file"
+            )))
+        }
+
+        pub fn create_dir_all(&self, relative: impl AsRef<Path>) -> io::Result<()> {
+            let path = checked_windows_path(relative.as_ref())?;
+            self.root.create_dir_all(path)
+        }
+
+        pub fn remove_file(&self, relative: impl AsRef<Path>) -> io::Result<()> {
+            let path = checked_windows_path(relative.as_ref())?;
+            self.root.remove_file(path)
+        }
+
+        pub fn metadata(&self, relative: impl AsRef<Path>) -> io::Result<std::fs::Metadata> {
+            self.open_read(relative)?.metadata()
+        }
+    }
+
+    fn checked_windows_path(path: &Path) -> io::Result<&Path> {
+        let raw = path.to_str().ok_or_else(invalid_windows_path)?;
+        if raw.is_empty() || raw.starts_with('/') || raw.ends_with('/')
+            || raw.contains('\\') || raw.contains(':') || raw.contains('\0')
+            || raw.chars().any(|c| c.is_control())
+        {
+            return Err(invalid_windows_path());
+        }
+        for part in raw.split('/') {
+            let trimmed = part.trim_end_matches(['.', ' ']);
+            let stem = trimmed.split('.').next().unwrap_or("").to_ascii_uppercase();
+            if part.is_empty() || part == "." || part == ".." || trimmed != part
+                || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9" | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9")
+            {
+                return Err(invalid_windows_path());
+            }
+        }
+        Ok(path)
+    }
+
+    fn invalid_windows_path() -> io::Error {
+        io::Error::new(io::ErrorKind::InvalidInput,
+            "path must be a non-empty relative Windows path without traversal, prefixes, ADS, or reserved names")
+    }
+
+    pub use RootDir as PublicRootDir;
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::fs;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+
+        struct Temp(PathBuf);
+        impl Temp {
+            fn new() -> Self {
+                let path = std::env::temp_dir().join(format!(
+                    "alloy-root-win-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)
+                ));
+                fs::create_dir(&path).unwrap();
+                Self(path)
+            }
+        }
+        impl Drop for Temp { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+
+        #[test]
+        fn rejects_windows_prefix_ads_and_ambiguous_names() {
+            let temp = Temp::new();
+            let root = RootDir::open(&temp.0).unwrap();
+            for path in ["../outside", "/absolute", "C:/outside", "dir\\file", "file:stream", "NUL", "trailing."] {
+                assert_eq!(root.read(path).unwrap_err().kind(), io::ErrorKind::InvalidInput, "{path}");
+            }
+        }
+
+        #[test]
+        fn atomic_write_and_remove_use_the_root_capability() {
+            let temp = Temp::new();
+            let root = RootDir::open(&temp.0).unwrap();
+            root.create_dir_all("nested/child").unwrap();
+            root.write("nested/child/data.bin", b"inside").unwrap();
+            assert_eq!(root.read("nested/child/data.bin").unwrap(), b"inside");
+            assert_eq!(root.size("nested/child/data.bin").unwrap(), 6);
+            root.remove_file("nested/child/data.bin").unwrap();
+            assert!(!root.exists("nested/child/data.bin").unwrap());
+        }
+
+        #[test]
+        fn directory_reparse_point_cannot_escape_root() {
+            use std::os::windows::fs::symlink_dir;
+            let temp = Temp::new();
+            let outside = temp.0.with_extension("outside");
+            fs::create_dir(&outside).unwrap();
+            fs::write(outside.join("secret"), b"outside").unwrap();
+            if symlink_dir(&outside, temp.0.join("escape")).is_err() {
+                let _ = fs::remove_dir_all(outside);
+                return; // Windows CI may not grant symbolic-link privilege.
+            }
+            let root = RootDir::open(&temp.0).unwrap();
+            assert!(root.read("escape/secret").is_err());
+            let _ = fs::remove_dir_all(outside);
+        }
+
+        #[test]
+        fn root_handle_remains_bound_after_root_rename() {
+            let temp = Temp::new();
+            let root = RootDir::open(&temp.0).unwrap();
+            let moved = temp.0.with_extension("moved");
+            fs::rename(&temp.0, &moved).unwrap();
+            fs::create_dir(&temp.0).unwrap();
+            root.write("still-here", b"bound").unwrap();
+            assert_eq!(fs::read(moved.join("still-here")).unwrap(), b"bound");
+            assert!(!temp.0.join("still-here").exists());
+            let _ = fs::remove_dir_all(&moved);
+        }
+    }
+}
+
+#[cfg(windows)]
+pub use windows_impl::PublicRootDir as RootDir;
+
+#[cfg(all(not(unix), not(windows)))]
 #[derive(Clone, Debug)]
 pub struct RootDir;
 
-#[cfg(not(unix))]
+#[cfg(all(not(unix), not(windows)))]
 impl RootDir {
     pub fn open(_: impl AsRef<Path>) -> io::Result<Self> {
         Err(unsupported())
     }
+
+    pub fn root_path(&self) -> &Path { Path::new("") }
 
     pub fn read(&self, _: impl AsRef<Path>) -> io::Result<Vec<u8>> {
         Err(unsupported())
@@ -456,7 +676,7 @@ impl RootDir {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(all(not(unix), not(windows)))]
 fn unsupported() -> io::Error {
     io::Error::new(
         io::ErrorKind::Unsupported,
