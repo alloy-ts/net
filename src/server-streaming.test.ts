@@ -1,7 +1,7 @@
 import { describe, expect, test } from "vite-plus/test";
 import { connect } from "node:net";
 import { once } from "node:events";
-import { Stack, streamSSE } from "./main.ts";
+import { Server, Stack, streamSSE } from "./main.ts";
 
 /** A body that arrives in pieces. */
 function pieces(count: number, text: string): ReadableStream<Uint8Array> {
@@ -170,6 +170,27 @@ describe("streamed bodies", () => {
     } finally {
       await server.stop();
     }
+  });
+
+  test("stop aborts in-flight handlers when the drain deadline expires", async () => {
+    let signal: AbortSignal | undefined;
+    let markStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    const server = new Server({ port: 0, host: "127.0.0.1", drainTimeoutMs: 100 });
+    server.get("/long-running", async (c) => {
+      signal = c.signal;
+      markStarted();
+      await new Promise((resolve) => setTimeout(resolve, 5000));
+      return c.text("late");
+    });
+    const port = await server.listen();
+    const pending = fetch(`http://127.0.0.1:${port}/long-running`).catch(() => undefined);
+    await started;
+    await server.stop();
+    expect(signal?.aborted).toBe(true);
+    await pending;
   });
 
   test("HTTP client disconnect before response headers aborts c.signal", async () => {
