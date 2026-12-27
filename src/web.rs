@@ -458,7 +458,8 @@ fn this_file_state(ctx: &FunctionCallContext<'_>, shared: &Shared) -> Result<(Js
 fn build_file(env: &Env, shared: &Arc<Shared>) -> Result<Js> {
     let ctor_shared = shared.clone();
     let ctor = make_subclass(env, "File", "File", 2, &shared.file, move |ctx: FunctionCallContext<'_>| {
-        let env: &Env = ctx.env;
+        let owned_env = Env::from_raw(ctx.env.raw());
+            let env: &Env = &owned_env;
         let input: Js = ctx.get(0)?;
         let options: Js = if ctx.length() > 1 {
             ctx.get(1)?
@@ -867,7 +868,8 @@ fn web_fetch_inner(env: &Env, shared: &Arc<Shared>, args: Vec<Js>) -> Result<Js>
     let then_shared = shared.clone();
     let on_body: Function<Args, Js> =
         env.create_function_from_closure("fetchBody", move |ctx: FunctionCallContext<'_>| {
-            let env: &Env = ctx.env;
+            let owned_env = Env::from_raw(ctx.env.raw());
+            let env: &Env = &owned_env;
             let signal = signal_ref.get(env)?;
             call_method(env, signal, "throwIfAborted", Vec::new())?;
             let request = request_ref.get(env)?;
@@ -966,7 +968,8 @@ fn web_fetch_inner(env: &Env, shared: &Arc<Shared>, args: Vec<Js>) -> Result<Js>
     let outer_signal_ref = JsRef::new(env, &signal.to_unknown())?;
     let executor: Function<Args, Js> =
         env.create_function_from_closure("fetchExecutor", move |ctx: FunctionCallContext<'_>| {
-            let env: &Env = ctx.env;
+            let owned_env = Env::from_raw(ctx.env.raw());
+            let env: &Env = &owned_env;
             let resolve: Js = ctx.get(0)?;
             let reject: Js = ctx.get(1)?;
             let signal = outer_signal_ref.get(env)?;
@@ -976,10 +979,12 @@ fn web_fetch_inner(env: &Env, shared: &Arc<Shared>, args: Vec<Js>) -> Result<Js>
             let reject_ref = JsRef::new(env, &reject.to_unknown())?;
             let abort: Function<Args, Js> =
                 env.create_function_from_closure("abort", move |ctx: FunctionCallContext<'_>| {
-                    let signal = abort_signal_ref.get(ctx.env)?;
-                    let reason = get(ctx.env, signal, "reason")?;
-                    let reject = reject_ref.get(ctx.env)?;
-                    call(ctx.env, reject, undefined(ctx.env)?, vec![reason])
+                    let owned_env = Env::from_raw(ctx.env.raw());
+                    let env: &Env = &owned_env;
+                    let signal = abort_signal_ref.get(env)?;
+                    let reason = get(env, signal, "reason")?;
+                    let reject = reject_ref.get(env)?;
+                    call(env, reject, undefined(env)?, vec![reason])
                 })?;
             let abort_js = own(abort.to_unknown());
             let mut options = Object::new(env)?;
@@ -1001,24 +1006,26 @@ fn web_fetch_inner(env: &Env, shared: &Arc<Shared>, args: Vec<Js>) -> Result<Js>
             let flag_listener = flag_listener_ref.clone();
             let cleanup: Function<Args, Js> =
                 env.create_function_from_closure("cleanup", move |ctx: FunctionCallContext<'_>| {
-                    let signal = cleanup_signal_ref.get(ctx.env)?;
-                    let abort = abort_ref.get(ctx.env)?;
+                    let owned_env = Env::from_raw(ctx.env.raw());
+                    let env: &Env = &owned_env;
+                    let signal = cleanup_signal_ref.get(env)?;
+                    let abort = abort_ref.get(env)?;
                     call_method(
-                        ctx.env,
+                        env,
                         signal,
                         "removeEventListener",
-                        vec![js_string(ctx.env, "abort")?, abort],
+                        vec![js_string(env, "abort")?, abort],
                     )?;
                     if let Some(listener_ref) = &flag_listener {
-                        let listener = listener_ref.get(ctx.env)?;
+                        let listener = listener_ref.get(env)?;
                         call_method(
-                            ctx.env,
+                            env,
                             signal,
                             "removeEventListener",
-                            vec![js_string(ctx.env, "abort")?, listener],
+                            vec![js_string(env, "abort")?, listener],
                         )?;
                     }
-                    undefined(ctx.env)
+                    undefined(env)
                 })?;
             call_method(env, settled, "finally", vec![own(cleanup.to_unknown())])?;
 
