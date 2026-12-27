@@ -418,4 +418,38 @@ describe("ActiveSlot + specificity conformance", () => {
       await first.stop();
     }
   });
+  test("method allowlist, ctor options, reload host/port, env identity, duplicate last wins", async () => {
+    expect(() => new Server({ routes: { "/x": { fire: (c: any) => c.text("x") } as never } })).toThrow(/unknown route method/);
+    expect(() => new Server({ routes: { "/x": { use: (c: any) => c.text("x") } as never } })).toThrow(/unknown route method/);
+    const { Stack } = await import("../dist/index.js").then(m => m.net);
+    expect(() => new Server(new Stack(), { timeoutMs: 5 })).toThrow(/supplied Stack/);
+    const server = new Server({ port: 0, host: "127.0.0.1" });
+    server.get("/dup", (c) => c.text("first"));
+    server.get("/dup", (c) => c.text("second"));
+    expect(await (await server.request("/dup")).text()).toBe("second");
+    const fn = () => 42;
+    const env = { fn, nested: { n: 1 } };
+    let seen: any;
+    server.get("/env", (c) => { seen = c.env; return c.text("ok"); });
+    await server.fetch(new Request("http://x/env"), env);
+    expect(seen).toBe(env);
+    expect(seen.fn()).toBe(42);
+    await server.listen();
+    try {
+      expect(() => server.reload({ port: 0 })).not.toThrow();
+      server.reload({ hostname: "127.0.0.1" });
+      server.reload({ host: "127.0.0.1" });
+      server.reload({ timeoutMs: 1000 });
+    } finally { await server.stop(); }
+    const fixed = new Server({ port: 0, host: "127.0.0.1" });
+    const bound = await fixed.listen();
+    try {
+      // configured 0 allows reload port 0; a fixed-port server rejects it
+      expect(bound).toBeGreaterThan(0);
+    } finally { await fixed.stop(); }
+    const fixed2 = new Server({ port: bound, host: "127.0.0.1" });
+    await fixed2.listen();
+    try { expect(() => fixed2.reload({ port: 0 })).toThrow(/bound/); }
+    finally { await fixed2.stop(); }
+  });
 });

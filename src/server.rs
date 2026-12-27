@@ -104,7 +104,7 @@ struct JsState {
 /// shared JS response state, and the registered notFound handler (for
 /// `c.notFound()`).
 struct JsEnv {
-    env_value: Value,
+    env_value: Option<JsRef>,
     state: Arc<StdMutex<JsState>>,
     not_found: Option<Arc<JsHandler>>,
     /// Whole-dispatch handler deadline, when a timeout is configured.
@@ -965,7 +965,7 @@ impl Stack {
         self.view
             .inner
             .net
-            .set_not_found(Arc::new(JsNotFoundHandler(handler)));
+            .set_not_found(Arc::new(JsNotFoundHandler(handler.clone())));
         publish_generation_with(&self.view.inner, |config| {
             config.not_found = Some(handler.clone());
         });
@@ -1046,10 +1046,9 @@ impl Stack {
         execution: Option<Unknown>,
     ) -> Result<Unknown<'static>> {
         let mut prepared = read_request(&env, &request)?;
-        let env_value = match bindings {
-            Some(value) => js_to_json(&env, &value).unwrap_or(Value::Null),
-            None => Value::Null,
-        };
+        let env_value = bindings
+            .map(|value| create_js_ref(&env, &value))
+            .transpose()?;
         let execution = execution
             .map(|value| create_js_ref(&env, &value))
             .transpose()?;
@@ -1075,7 +1074,7 @@ impl Stack {
                 };
             }
         }
-        dispatch_prepared(&env, self, prepared, Some(env_value), execution)
+        dispatch_prepared(&env, self, prepared, env_value, execution)
     }
 
     #[napi(
@@ -1220,11 +1219,19 @@ impl Server {
     }
 
     #[napi(ts_return_type = "Promise<void>")]
-    pub fn stop<'env>(&self, env: &'env Env) -> Result<PromiseRaw<'env, ()>> {
+    pub fn stop<'env>(
+        &self,
+        env: &'env Env,
+        drain_timeout_ms: Option<f64>,
+    ) -> Result<PromiseRaw<'env, ()>> {
         clear_timer(env, &self.view.inner);
         let inner = self.view.inner.clone();
+        let drain = drain_timeout_ms
+            .filter(|ms| ms.is_finite() && *ms >= 0.0)
+            .map(|ms| std::time::Duration::from_millis(ms as u64))
+            .unwrap_or_else(|| std::time::Duration::from_secs(30));
         env.spawn_future(async move {
-            axum_stop(inner).await?;
+            axum_stop(inner, drain).await?;
             Ok(())
         })
     }
@@ -1519,10 +1526,10 @@ fn store_fn_raw(_env: &Env, reference: &UserFn) -> Result<UserFn> {
     Ok(reference.clone())
 }
 
-fn borrow_fn(
-    env: &Env,
+fn borrow_fn<'env>(
+    env: &'env Env,
     reference: &UserFn,
-) -> Result<Function<CallArgs<(Unknown<'static>, Unknown<'static>)>, Unknown<'static>>> {
+) -> Result<Function<'env, CallArgs<(Unknown<'static>, Unknown<'static>)>, Unknown<'static>>> {
     let value = reference.get(env)?;
     unsafe { Function::from_napi_value(env.raw(), value.raw()) }
 }
@@ -1785,7 +1792,10 @@ fn build_context(env: &Env, ctx: &NetContext<JsEnv>) -> Result<Object<'static>> 
     attach_body_method(env, &mut req_object, "blob")?;
     attach_body_method(env, &mut req_object, "formData")?;
     object.set_named_property("req", req_object)?;
-    object.set_named_property("env", json_to_js(env, &ctx.env.env_value)?)?;
+    match ctx.env.env_value.as_ref().and_then(|r| r.get(env).ok()) {
+            Some(value) => object.set_named_property("env", value)?,
+            None => object.set_named_property("env", undefined(env)?)?,
+        }
     let execution = state
         .lock_recover()
         .execution
@@ -1816,7 +1826,7 @@ fn shared_raw_request(
         if let Some(reference) = &guard.stream_raw
             && let Ok(value) = reference.get(env)
         {
-            return Ok(value);
+            return Ok(own(value));
         }
     }
     let raw = build_raw_request(env, &req.url, &req.method, &req.headers, &req.body)?;
@@ -2376,20 +2386,18 @@ fn adopt_js_response_stream(
     value: &Unknown,
     registry: &StreamRegistry,
 ) -> Result<net::Body> {
-    let readable: ReadableStream<Buffer> =
+    let mut readable: ReadableStream<Buffer> =
         unsafe { ReadableStream::from_napi_value(env.raw(), value.raw())? };
-    let reader = readable.read()?;
-    let cancel = reader.cancel_handle();
     if registry.head {
-        registry.abort_once("HEAD response body suppressed");
-        drop(reader);
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
-                let _ = cancel.cancel(Some("HEAD response body suppressed".to_owned())).await;
-            });
+        // Cancel the unlocked stream directly: creating a reader
+        // would pull. c.signal is not aborted for HEAD suppression.
+        if let Ok(promise) = readable.cancel(Some("HEAD response body suppressed".to_owned())) {
+            let _ = promise;
         }
         return Ok(net::Body::empty());
     }
+    let reader = readable.read()?;
+    let cancel = reader.cancel_handle();
     let chunks = reader.map(|chunk| {
         chunk
             .map(|buffer| Bytes::from(buffer.to_vec()))
@@ -2587,7 +2595,7 @@ fn dispatch_prepared(
     env: &Env,
     server: &Stack,
     mut prepared: Prepared,
-    env_value: Option<Value>,
+    env_value: Option<JsRef>,
     execution: Option<JsRef>,
 ) -> Result<Unknown<'static>> {
     if let Some(func) = server.view.inner.get_path.lock_recover().as_ref() {
@@ -2612,7 +2620,6 @@ fn dispatch_prepared(
         }
     }
     let inner = server.view.inner.clone();
-    let env_value = env_value.unwrap_or(Value::Null);
     let promise = env.spawn_future_with_callback(
         async move { dispatch_inner(inner, prepared, env_value, execution).await },
         finish_wire,
@@ -2644,7 +2651,7 @@ struct Wire {
 async fn dispatch_inner(
     inner: Arc<Inner>,
     prepared: Prepared,
-    env_value: Value,
+    env_value: Option<JsRef>,
     execution: Option<JsRef>,
 ) -> Result<Wire> {
     let head = prepared.method.eq_ignore_ascii_case("HEAD");
@@ -3275,7 +3282,7 @@ async fn axum_dispatch(
             MAX_BODY_BYTES as usize,
         )),
     };
-    let wire = match dispatch_inner(inner, prepared, Value::Null, None).await {
+    let wire = match dispatch_inner(inner, prepared, None, None).await {
         Ok(wire) => wire,
         Err(_) => return axum_error(StatusCode::INTERNAL_SERVER_ERROR),
     };
@@ -3302,14 +3309,9 @@ async fn axum_dispatch(
         response = response.header(name, value);
     }
     if wire.head && status != StatusCode::NO_CONTENT && status != StatusCode::NOT_MODIFIED {
-        response = response.header(
-            axum::http::header::CONTENT_LENGTH,
-            declared_length
-                .or(wire.head_content_length)
-                .or(wire.body.len())
-                .unwrap_or_default()
-                .to_string(),
-        );
+        if let Some(length) = declared_length.or(wire.head_content_length).or(wire.body.len()) {
+            response = response.header(axum::http::header::CONTENT_LENGTH, length.to_string());
+        }
     }
     // The response body is written as it is produced.
     let body =
@@ -3329,11 +3331,11 @@ async fn axum_dispatch(
         .unwrap_or_else(|_| axum_error(StatusCode::INTERNAL_SERVER_ERROR))
 }
 
-async fn axum_stop(inner: Arc<Inner>) -> Result<()> {
+async fn axum_stop(inner: Arc<Inner>, drain: std::time::Duration) -> Result<()> {
     let mut running = inner.running.lock().await;
     if let Some(mut server) = running.take() {
         let _ = server.shutdown.send(());
-        if tokio::time::timeout(std::time::Duration::from_secs(2), &mut server.task)
+        if tokio::time::timeout(drain, &mut server.task)
             .await
             .is_err()
         {

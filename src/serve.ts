@@ -65,6 +65,8 @@ export interface ServeOptions {
   error?: ServeErrorHandler;
   /** Handler timeout budget in milliseconds (stack timeout). */
   timeoutMs?: number;
+  /** Graceful drain bound for stop(), ms. Default 30000; 0 = immediate abort. */
+  drainTimeoutMs?: number;
 }
 
 function adaptValue(value: ServeHandler | Response): ServeHandler {
@@ -92,6 +94,7 @@ const SERVE_OPTION_KEYS = new Set([
   "middleware",
   "error",
   "timeoutMs",
+  "drainTimeoutMs",
 ]);
 
 function checkUnsupported(options: ServeOptions): void {
@@ -114,6 +117,11 @@ function checkUnsupported(options: ServeOptions): void {
   if (options.timeoutMs !== undefined && options.timeoutMs !== null) {
     if (!Number.isFinite(options.timeoutMs) || options.timeoutMs < 0) {
       throw new RangeError("serve option timeoutMs must be a finite number >= 0");
+    }
+  }
+  if (options.drainTimeoutMs !== undefined && options.drainTimeoutMs !== null) {
+    if (!Number.isFinite(options.drainTimeoutMs) || options.drainTimeoutMs < 0) {
+      throw new RangeError("serve option drainTimeoutMs must be a finite number >= 0");
     }
   }
   if (options.port !== undefined && options.port !== null) {
@@ -143,13 +151,12 @@ export function compileServeOptions(options: ServeOptions): Stack {
       for (const [method, handler] of Object.entries(value)) {
         if (handler === undefined) continue;
         const verb = method.toUpperCase();
-        const fn = adaptValue(handler) as never;
-        const lower = verb.toLowerCase() as keyof Stack;
-        if (typeof stack[lower] === "function") {
-          (stack[lower] as (path: string, handler: never) => void).call(stack, path, fn);
-        } else {
-          stack.on(verb as never, path as never, fn);
+        if (!["GET","POST","PUT","DELETE","PATCH","HEAD","OPTIONS","QUERY","ALL"].includes(verb)) {
+          throw new TypeError(`unknown route method "${method}"`);
         }
+        const fn = adaptValue(handler) as never;
+        if (verb === "ALL") stack.all(path, fn);
+        else stack.on(verb as never, path as never, fn);
       }
     }
   }
@@ -194,6 +201,7 @@ export class Server extends NativeServer {
   #readyResolve!: (port: number) => void;
   #readyReject!: (error: unknown) => void;
   #readySettled = false;
+  #configuredPort: number | undefined;
 
   constructor(
     stackOrHandlerOrOptions?: Stack | ServeHandler | ServeOptions,
@@ -215,6 +223,13 @@ export class Server extends NativeServer {
       options = { ...stackOrHandlerOrOptions, ...options };
     }
     checkUnsupported(options);
+    if (isStack) {
+      for (const key of Object.keys(options)) {
+        if (!["port", "host", "hostname"].includes(key) && (options as Record<string, unknown>)[key] !== undefined) {
+          throw new TypeError(`serve option "${key}" cannot configure a supplied Stack; only port/host/hostname are listener options`);
+        }
+      }
+    }
     const current = isStack
       ? (stackOrHandlerOrOptions as Stack)
       : isHandler
@@ -228,7 +243,9 @@ export class Server extends NativeServer {
     this.#direct = isStack;
     this.#options = isHandler
       ? { ...options, fetch: stackOrHandlerOrOptions as ServeHandler }
-      : options;
+      : { ...options };
+    if (this.#options.host !== undefined) delete this.#options.hostname;
+    this.#configuredPort = options.port;
     this.#ready = Promise.resolve(0);
     this.#newReady();
   }
@@ -261,8 +278,8 @@ export class Server extends NativeServer {
   }
 
   #record(kind: ImperativeKind, apply: (stack: Stack) => void): this {
-    this.#imperative.push({ kind, apply });
     apply(this.#current);
+    this.#imperative.push({ kind, apply });
     this.#publish();
     return this;
   }
@@ -318,12 +335,12 @@ export class Server extends NativeServer {
     for (const [method, kind] of Object.entries(kinds)) {
       const original = (view as unknown as Record<string, Function>)[method]!.bind(view);
       (view as unknown as Record<string, Function>)[method] = (...args: unknown[]) => {
+        const result = original(...args);
         this.#imperative.push({
           kind,
           apply: (stack) =>
             (stack.basePath(path) as unknown as Record<string, Function>)[method]!(...args),
         });
-        const result = original(...args);
         this.#publish();
         return result;
       };
@@ -432,7 +449,7 @@ export class Server extends NativeServer {
           // Bind failed; nothing to stop.
         }
       }
-      await super.stop();
+      await (super.stop as unknown as (ms?: number) => Promise<void>)(this.#options.drainTimeoutMs);
       this.#state = "idle";
       const stopped = this.#stopped;
       this.#stopped = undefined;
@@ -511,8 +528,8 @@ export class Server extends NativeServer {
       if (
         (patch.port !== undefined &&
           patch.port !== null &&
-          patch.port !== 0 &&
-          patch.port !== this.port) ||
+          patch.port !== this.port &&
+          !(patch.port === 0 && this.#configuredPort === 0)) ||
         (host !== undefined && host !== null && host !== this.host)
       ) {
         throw new TypeError("reload cannot change bound port or host");
@@ -522,6 +539,8 @@ export class Server extends NativeServer {
       throw new TypeError("reload cannot clear port or host");
     }
     const merged: ServeOptions = { ...this.#options };
+    if (patch.host !== undefined) delete merged.hostname;
+    if (patch.hostname !== undefined) delete merged.host;
     for (const [key, value] of Object.entries(patch)) {
       if (value === undefined) continue;
       if (value === null) {
@@ -547,6 +566,7 @@ export class Server extends NativeServer {
         host ?? undefined,
       );
     }
+    if (patch.port !== undefined && patch.port !== null) this.#configuredPort = patch.port;
     this.#options = merged;
     this.#imperative = imperative;
     this.#current = compiled;

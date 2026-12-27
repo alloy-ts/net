@@ -386,6 +386,15 @@ impl<E> ServeOptions<E> {
     where
         E: Send + Sync + 'static,
     {
+        self.try_compile_ref()
+            .unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    /// Fallible compile: invalid routes return an error, never panic.
+    pub fn try_compile_ref(&self) -> Result<Stack<E>, String>
+    where
+        E: Send + Sync + 'static,
+    {
         let stack = Stack::new();
         if let Some(timeout) = self.timeout {
             stack.timeout(Some(timeout));
@@ -403,7 +412,7 @@ impl<E> ServeOptions<E> {
                 Route::Handler(handler) => {
                     stack
                         .try_add("ALL", path, handler.clone())
-                        .unwrap_or_else(|error| panic!("{error}"));
+                        .map_err(|e| e.to_string())?;
                 }
                 Route::Response {
                     status,
@@ -421,7 +430,7 @@ impl<E> ServeOptions<E> {
                     for (method, handler) in methods {
                         stack
                             .try_add(method, path, handler.clone())
-                            .unwrap_or_else(|error| panic!("{error}"));
+                            .map_err(|e| e.to_string())?;
                     }
                 }
             }
@@ -435,7 +444,7 @@ impl<E> ServeOptions<E> {
             {
                 stack
                     .try_add(method, path, handler.clone())
-                    .unwrap_or_else(|error| panic!("{error}"));
+                    .map_err(|e| e.to_string())?;
             }
         }
         let imperative_not_found = self.imperative.iter().rev().find_map(|entry| match entry {
@@ -458,7 +467,7 @@ impl<E> ServeOptions<E> {
                 }
             });
         }
-        stack.snapshot()
+        Ok(stack.snapshot())
     }
 
     /// The configured listener address.

@@ -14,12 +14,12 @@ describe("streamSSE", () => {
       },
     );
 
+    await Promise.resolve();
+    expect(secondWriteFinished).toBe(false);
     const reader = responseBody!.getReader();
     const first = await reader.read();
     expect(first.done).toBe(false);
     expect(new TextDecoder().decode(first.value)).toContain("first");
-    await Promise.resolve();
-    expect(secondWriteFinished).toBe(false);
 
     const second = await reader.read();
     expect(second.done).toBe(false);
@@ -60,6 +60,8 @@ describe("streamSSE", () => {
     const reader = responseBody!.getReader();
     const first = await reader.read();
     expect(first.done).toBe(false);
+    const second = await reader.read();
+    expect(new TextDecoder().decode(second.value)).toContain("second");
     await expect(reader.read()).rejects.toThrow("producer failed");
     await reader.cancel().catch(() => undefined);
   });
@@ -84,7 +86,7 @@ describe("streamSSE", () => {
     );
     await started;
     await responseBody!.cancel();
-    await Promise.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 10));
     expect(secondWriteRejected).toBe(true);
   });
 
@@ -107,4 +109,13 @@ describe("streamSSE", () => {
     await responseBody!.cancel().catch(() => undefined);
   });
 
+  test("accepts a 2017-char data frame under the 16 KiB limit", async () => {
+    let responseBody: ReadableStream<Uint8Array> | undefined;
+    streamSSE({ body: (body) => ((responseBody = body as ReadableStream<Uint8Array>), body) },
+      async (stream) => { await stream.writeSSE({ data: "x".repeat(2017) }); });
+    const reader = responseBody!.getReader();
+    const first = await reader.read();
+    expect(first.value!.byteLength).toBeGreaterThan(2017);
+    await reader.cancel();
+  });
 });

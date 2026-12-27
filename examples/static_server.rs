@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use alloy_net::net::{Context, Next, Response, Server};
+use alloy_net::net::{Context, Next, Response, Stack};
 
 struct Env {
     root: PathBuf,
@@ -54,7 +54,7 @@ async fn main() -> std::io::Result<()> {
         .canonicalize()
         .map_err(|error| std::io::Error::new(error.kind(), format!("static dir {dir}: {error}")))?;
 
-    let app = Server::new();
+    let app = Stack::new();
     app.get("/*", |c: Context<Env>, _next: Next<Env>| async move {
         Ok(serve_file(&c.env.root, &c.req.path).unwrap_or_else(|| c.text("missing", 404)))
     });

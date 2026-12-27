@@ -11,6 +11,7 @@
 //! with a 413 before dispatch, and a body that grows past the cap
 //! without declaring it fails the stream.
 
+use std::future::IntoFuture;
 use std::sync::Arc;
 
 use axum::Router;
@@ -53,6 +54,7 @@ pub fn router<E: Send + Sync + 'static>(stack: Stack<E>, env: E) -> Router {
 pub struct Server<E> {
     core: Arc<CoreServer<E, ServeOptions<E>>>,
     env: Arc<E>,
+    drain_timeout: std::time::Duration,
 }
 
 impl<E: Send + Sync + 'static> Server<E> {
@@ -60,7 +62,14 @@ impl<E: Send + Sync + 'static> Server<E> {
         Self {
             core: Arc::new(CoreServer::new(stack.snapshot(), None, host, port)),
             env: Arc::new(env),
+            drain_timeout: std::time::Duration::from_secs(30),
         }
+    }
+
+    /// Graceful drain bound after shutdown (default 30s).
+    pub fn drain_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.drain_timeout = timeout;
+        self
     }
 
     pub fn from_options(options: ServeOptions<E>, env: E) -> Self {
@@ -77,6 +86,7 @@ impl<E: Send + Sync + 'static> Server<E> {
                 port,
             )),
             env: Arc::new(env),
+            drain_timeout: std::time::Duration::from_secs(30),
         }
     }
 
@@ -114,7 +124,7 @@ impl<E: Send + Sync + 'static> Server<E> {
                 Some(config) => {
                     let mut next = config.as_ref().clone();
                     next.imperative_route(method.clone(), path.clone(), handler.clone());
-                    Ok((next.compile_ref(), Some(Arc::new(next))))
+                    Ok((next.try_compile_ref().map_err(ReloadError::Invalid)?, Some(Arc::new(next))))
                 }
                 None => {
                     let builder = generation.stack.snapshot();
@@ -148,7 +158,7 @@ impl<E: Send + Sync + 'static> Server<E> {
             Some(config) => {
                 let mut next = config.as_ref().clone();
                 next.register_middleware(middleware.clone());
-                Ok((next.compile_ref(), Some(Arc::new(next))))
+                Ok((next.try_compile_ref().map_err(ReloadError::Invalid)?, Some(Arc::new(next))))
             }
             None => {
                 let builder = generation.stack.snapshot();
@@ -171,7 +181,7 @@ impl<E: Send + Sync + 'static> Server<E> {
                 .as_ref()
                 .ok_or(ReloadError::NoOverlayBase)?;
             let next = config.merged(patch.clone());
-            Ok((next.compile_ref(), Some(Arc::new(next))))
+            Ok((next.try_compile_ref().map_err(ReloadError::Invalid)?, Some(Arc::new(next))))
         })
     }
 
@@ -247,9 +257,20 @@ impl<E: Send + Sync + 'static> Server<E> {
                 core: self.core.clone(),
                 env: self.env.clone(),
             }));
-        let result = axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown)
-            .await;
+        let (drain_tx, drain_rx) = tokio::sync::oneshot::channel::<()>();
+        let shutdown = async move {
+            shutdown.await;
+            let _ = drain_tx.send(());
+        };
+        let serve = axum::serve(listener, app).with_graceful_shutdown(shutdown).into_future();
+        tokio::pin!(serve);
+        let result = tokio::select! {
+            result = &mut serve => result,
+            _ = async {
+                let _ = drain_rx.await;
+                tokio::time::sleep(self.drain_timeout).await;
+            } => Ok(()),
+        };
         let mut guard = self
             .core
             .lifecycle

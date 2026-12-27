@@ -131,7 +131,7 @@ describe("streamed bodies", () => {
     );
     const stack = new Stack();
     stack.head("/head", () => new Response(source));
-    const response = await stack.request("/head");
+    const response = await stack.request("/head", { method: "HEAD" });
     expect(response.status).toBe(200);
     expect(response.body).toBeNull();
     await new Promise((resolve) => setTimeout(resolve, 20));

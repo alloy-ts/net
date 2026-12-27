@@ -52,7 +52,7 @@ export function streamSSE(
   let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
   let cancelled = false;
   let closing = false;
-  let writePending = false;
+  
   let terminalError: unknown;
   let capacityWaiter: (() => void) | undefined;
 
@@ -101,32 +101,27 @@ export function streamSSE(
     if (cancelled || closing) {
       return observeWrite(Promise.reject(new Error("SSE stream is closed")));
     }
-    if (writePending) {
-      return observeWrite(Promise.reject(
-        new Error("await each SSE write before writing the next frame"),
-      ));
-    }
-    writePending = true;
-    inFlight = (async () => {
-      try {
-        // Encoding happens only after the single-writer check above, so
-        // concurrent rejected writes cannot allocate unbounded frame buffers.
-        const bytes = encode();
-        if (bytes.byteLength > MAX_SSE_FRAME_BYTES) {
-          throw new RangeError("SSE frame exceeds MAX_SSE_FRAME_BYTES");
-        }
-        while (!cancelled && !terminalError && controller && (controller.desiredSize ?? 0) <= 0) {
-          await new Promise<void>((resolve) => {
-            capacityWaiter = resolve;
-          });
-        }
-        if (terminalError) throw terminalError;
-        if (cancelled || !controller) throw new Error("SSE stream is closed");
-        controller.enqueue(bytes);
-      } finally {
-        writePending = false;
+    let bytes: Uint8Array;
+    try {
+      bytes = encode();
+      if (bytes.byteLength > MAX_SSE_FRAME_BYTES) {
+        throw new RangeError("SSE frame exceeds MAX_SSE_FRAME_BYTES");
       }
-    })();
+    } catch (error) {
+      return observeWrite(Promise.reject(error));
+    }
+    const run = async (): Promise<void> => {
+      while (!cancelled && !terminalError && controller && (controller.desiredSize ?? 0) <= 0) {
+        await new Promise<void>((resolve) => { capacityWaiter = resolve; });
+        // Let a producer failure/cancel landing in the same tick win
+        // over enqueueing a queued frame.
+        await Promise.resolve();
+      }
+      if (terminalError) throw terminalError;
+      if (cancelled || !controller) throw new Error("SSE stream is closed");
+      controller.enqueue(bytes);
+    };
+    inFlight = inFlight.then(run, run);
     return observeWrite(inFlight);
   };
 
@@ -156,18 +151,18 @@ export function streamSSE(
           (event.data?.length ?? 0) +
           (event.event?.length ?? 0) +
           (event.id?.length ?? 0);
-        if (inputUnits > Math.floor((MAX_SSE_FRAME_BYTES - 256) / 8)) {
+        if (inputUnits > MAX_SSE_FRAME_BYTES) {
           throw new RangeError("SSE event fields exceed the frame input budget");
         }
         const frame = net.sseFrame(event);
         if (frame.length > MAX_SSE_FRAME_BYTES) {
           throw new RangeError("SSE frame exceeds MAX_SSE_FRAME_BYTES");
         }
-        return new TextEncoder().encode(frame);
+        return Uint8Array.from(frame as unknown as Uint8Array);
       });
     },
     heartbeat() {
-      return write(() => new TextEncoder().encode(net.sseFrame({ comment: "heartbeat" })));
+      return write(() => Uint8Array.from(net.sseFrame({ comment: "heartbeat" }) as unknown as Uint8Array));
     },
     close,
   };
