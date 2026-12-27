@@ -24,6 +24,9 @@ const FILE_LIST_DIRECTORY: u32 = 0x0001;
 const FILE_READ_DATA: u32 = 0x0001;
 const FILE_WRITE_DATA: u32 = 0x0002;
 const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+const FILE_ADD_FILE: u32 = 0x0002;
+const FILE_TRAVERSE: u32 = 0x0020;
+const FILE_DELETE_CHILD: u32 = 0x0040;
 const DELETE: u32 = 0x0001_0000;
 const SYNCHRONIZE: u32 = 0x0010_0000;
 const SHARE_ALL: u32 = 0x0000_0007;
@@ -232,7 +235,18 @@ impl Root {
         if !Path::new(path).is_absolute() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "filesystem root must be an absolute path"));
         }
-        let directory = OpenOptions::new().read(true)
+        // Retain the directory rights needed for safe relative opens and
+        // atomic child replacement. The handle is the authority boundary for
+        // every later NtCreateFile/NtSetInformationFile operation.
+        let directory = OpenOptions::new()
+            .access_mode(
+                FILE_LIST_DIRECTORY
+                    | FILE_TRAVERSE
+                    | FILE_ADD_FILE
+                    | FILE_DELETE_CHILD
+                    | FILE_READ_ATTRIBUTES
+                    | SYNCHRONIZE,
+            )
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
         let metadata = directory.metadata()?;
@@ -247,8 +261,17 @@ impl Root {
         let mut current = self.directory.try_clone()?;
         for component in &parts[..parts.len() - 1] {
             let next = open_relative(
-                &current, component, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                FILE_OPEN, FILE_DIRECTORY_FILE, 0,
+                &current,
+                component,
+                FILE_LIST_DIRECTORY
+                    | FILE_TRAVERSE
+                    | FILE_ADD_FILE
+                    | FILE_DELETE_CHILD
+                    | FILE_READ_ATTRIBUTES
+                    | SYNCHRONIZE,
+                FILE_OPEN,
+                FILE_DIRECTORY_FILE,
+                0,
             )?;
             let metadata = next.metadata()?;
             use std::os::windows::fs::MetadataExt;
@@ -575,6 +598,18 @@ mod tests {
         assert_eq!(std::fs::read(outside_path.join("secret")).unwrap(), b"secret");
         std::fs::remove_dir_all(root_path).unwrap();
         std::fs::remove_dir_all(outside_path).unwrap();
+    }
+
+    #[test]
+    fn writes_through_retained_nested_directory_handle() {
+        let root_path = temp_dir();
+        std::fs::create_dir(root_path.join("nested")).unwrap();
+        let root = Root::open(root_path.to_str().unwrap()).unwrap();
+
+        root.write_file("nested/value.txt", b"inside").unwrap();
+
+        assert_eq!(std::fs::read(root_path.join("nested/value.txt")).unwrap(), b"inside");
+        std::fs::remove_dir_all(root_path).unwrap();
     }
 
     #[test]
