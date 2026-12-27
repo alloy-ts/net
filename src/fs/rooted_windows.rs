@@ -569,4 +569,58 @@ mod tests {
         std::fs::remove_dir_all(root_path).unwrap();
         std::fs::remove_dir_all(outside_path).unwrap();
     }
+
+    #[test]
+    fn rejects_nested_parent_directory_reparse_escape() {
+        let root_path = temp_dir();
+        let outside_path = temp_dir();
+        std::fs::write(outside_path.join("secret"), b"secret").unwrap();
+        symlink_dir(&outside_path, root_path.join("parent-link")).unwrap();
+        let root = Root::open(root_path.to_str().unwrap()).unwrap();
+
+        assert!(root.read_file("parent-link/secret").is_err());
+        assert!(root.write_file("parent-link/overwrite", b"unsafe").is_err());
+        assert!(!outside_path.join("overwrite").exists());
+        assert_eq!(std::fs::read(outside_path.join("secret")).unwrap(), b"secret");
+
+        std::fs::remove_file(root_path.join("parent-link")).unwrap();
+        std::fs::remove_dir_all(root_path).unwrap();
+        std::fs::remove_dir_all(outside_path).unwrap();
+    }
+
+    #[test]
+    fn open_handle_stays_bound_during_concurrent_atomic_path_replacements() {
+        use std::os::windows::fs::FileExt;
+
+        let root_path = temp_dir();
+        std::fs::write(root_path.join("victim"), b"original").unwrap();
+        let root = Root::open(root_path.to_str().unwrap()).unwrap();
+        let pinned = root.open_read("victim").unwrap();
+        let writer_root = root.clone();
+
+        let writer = std::thread::spawn(move || {
+            for index in 0..100 {
+                let replacement = format!("replacement-{index}");
+                writer_root.write_file("victim", replacement.as_bytes()).unwrap();
+            }
+        });
+
+        for _ in 0..100 {
+            let mut bytes = [0u8; 8];
+            let count = pinned.seek_read(&mut bytes, 0).unwrap();
+            assert_eq!(count, 8);
+            assert_eq!(&bytes, b"original");
+            std::thread::yield_now();
+        }
+        writer.join().unwrap();
+
+        let mut bytes = [0u8; 8];
+        assert_eq!(pinned.seek_read(&mut bytes, 0).unwrap(), 8);
+        assert_eq!(&bytes, b"original");
+        assert_ne!(std::fs::read(root_path.join("victim")).unwrap(), b"original");
+
+        drop(pinned);
+        std::fs::remove_dir_all(root_path).unwrap();
+    }
+
 }
