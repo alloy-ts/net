@@ -89,6 +89,21 @@ describe("streamSSE", () => {
   });
 
 
+  test("accepts a 2017-byte event within the 16 KiB frame limit", async () => {
+    let responseBody: ReadableStream<Uint8Array> | undefined;
+    streamSSE(
+      { body: (body) => ((responseBody = body as ReadableStream<Uint8Array>), body) },
+      async (stream) => {
+        await stream.writeSSE({ data: "x".repeat(2017) });
+      },
+    );
+    const reader = responseBody!.getReader();
+    const frame = await reader.read();
+    expect(frame.done).toBe(false);
+    expect(new TextDecoder().decode(frame.value)).toBe(`data: ${"x".repeat(2017)}\n\n`);
+    await reader.cancel();
+  });
+
   test("rejects oversized frames before they enter the stream queue", async () => {
     let responseBody: ReadableStream<Uint8Array> | undefined;
     let writeError: unknown;
