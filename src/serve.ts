@@ -296,6 +296,9 @@ export class Server extends NativeServer {
       }
       const target = state.view as unknown as Record<string, (...values: unknown[]) => Stack>;
       state.view = target[method](...callArgs);
+      // The native Stack's use() updates its own implicit path. In the
+      // Server overlay, middleware scope is independent of route chaining.
+      if (method === "use") state.view = state.view.use(state.lastPath);
       replayViews.set(stack, state);
     };
     const proxy = new Proxy(live, {
@@ -326,6 +329,7 @@ export class Server extends NativeServer {
           }
           const targetView = live as unknown as Record<string, (...values: unknown[]) => Stack>;
           live = targetView[property](...callArgs);
+          if (property === "use") live = live.use(lastPath);
           const kind = kinds[property]!;
           const recordedArgs = [...args];
           this.#imperative.push({
