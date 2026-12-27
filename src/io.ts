@@ -170,7 +170,7 @@ class LazyBlobView implements LazyBlob {
         try {
           if (!reader) {
             const { source, range } = await view.resolvedSource(options?.signal);
-            reader = source.slice(range, options);
+            reader = source.slice(range, options).getReader();
           }
           const result = await reader.read();
           if (result.done) controller.close();
@@ -220,15 +220,16 @@ class LazyFileHandle extends LazyBlobView implements LazyFile {
     maxBytes: number,
   ) {
     super(state, getSource, [], maxBytes, hints.type ?? "");
-    this.name = hints.name ?? decodeURIComponent(parsed.scheme === "file"
-      ? parsed.path.split("/").pop() ?? ""
-      : parsed.scheme === "https" ? parsed.url.pathname.split("/").pop() ?? "" : parsed.path.split("/").pop() ?? "");
+    const rawName = parsed.scheme === "https"
+      ? parsed.url.pathname.split("/").pop() ?? ""
+      : parsed.path.split("/").pop() ?? "";
+    this.name = hints.name ?? (parsed.scheme === "https" ? decodeURIComponent(rawName) : rawName);
   }
   get lastModified(): number | undefined { return this.state.stat?.lastModified ?? this.hints.lastModified; }
   async stat(options?: { signal?: AbortSignal }): Promise<FileStat> {
-    const source = await this.getSource();
     const error = aborted(options?.signal);
     if (error) throw error;
+    const source = await this.getSource();
     const stat = this.state.stat ?? await source.stat(options?.signal);
     this.state.stat = stat;
     return stat;
@@ -266,7 +267,7 @@ export function createIo(options: IoOptions = {}): Io {
             return source;
           })();
         }
-        return state.source;
+        return state.source!;
       };
       return new LazyFileHandle(typeof uri === "string" ? uri : uri.href, parsed, hints, state, getSource, maxBytes);
     },
