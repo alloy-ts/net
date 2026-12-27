@@ -251,13 +251,14 @@ export class Server extends NativeServer {
     const kinds: Record<string, ImperativeKind> = {
       get: "route", post: "route", put: "route", delete: "route",
       patch: "route", head: "route", options: "route", query: "route",
-      all: "route", on: "route", route: "route",
+      all: "route", on: "route", route: "route", mount: "route",
       use: "middleware", notFound: "notFound", onError: "error",
     };
     let proxy: Stack;
     proxy = new Proxy(this.#current, {
       get(_target, property) {
         const key = String(property);
+        if (key === "constructor") return net.Stack;
         if (key === "basePath") {
           return (path: string) => server.#stackView([...prefixes, path]);
         }
