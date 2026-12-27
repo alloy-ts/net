@@ -65,6 +65,8 @@ export interface ServeOptions {
   error?: ServeErrorHandler;
   /** Handler timeout budget in milliseconds (stack timeout). */
   timeoutMs?: number;
+  /** Graceful listener drain bound in milliseconds; default 2000, zero aborts immediately. */
+  drainTimeoutMs?: number;
 }
 
 function adaptValue(value: ServeHandler | Response): ServeHandler {
@@ -92,6 +94,7 @@ const SERVE_OPTION_KEYS = new Set([
   "middleware",
   "error",
   "timeoutMs",
+  "drainTimeoutMs",
 ]);
 
 function checkUnsupported(options: ServeOptions): void {
@@ -115,6 +118,14 @@ function checkUnsupported(options: ServeOptions): void {
     if (!Number.isFinite(options.timeoutMs) || options.timeoutMs < 0) {
       throw new RangeError("serve option timeoutMs must be a finite number >= 0");
     }
+  }
+  if (
+    options.drainTimeoutMs !== undefined &&
+    (!Number.isFinite(options.drainTimeoutMs) ||
+      options.drainTimeoutMs < 0 ||
+      options.drainTimeoutMs > 60_000)
+  ) {
+    throw new RangeError("serve option drainTimeoutMs must be a finite number from 0 to 60000");
   }
   if (options.port !== undefined && options.port !== null) {
     if (!Number.isInteger(options.port) || options.port < 0 || options.port > 65535) {
@@ -243,6 +254,7 @@ export class Server extends NativeServer {
     super(current, {
       port: options.port,
       host: options.host ?? options.hostname,
+      drainTimeoutMs: options.drainTimeoutMs,
     });
     this.#current = current;
     this.#direct = isStack;
@@ -571,6 +583,12 @@ export class Server extends NativeServer {
       throw new Error("reload during bind/stop transition");
     }
     checkUnsupported(patch as ServeOptions);
+    if (
+      patch.drainTimeoutMs !== undefined &&
+      (patch.drainTimeoutMs ?? 2000) !== (this.#options.drainTimeoutMs ?? 2000)
+    ) {
+      throw new TypeError("drainTimeoutMs is fixed when the Server is constructed");
+    }
     const host = patch.host ?? patch.hostname;
     const bound = this.#state === "listening";
     if (bound) {

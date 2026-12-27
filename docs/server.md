@@ -73,7 +73,7 @@ node --import @oxc-node/core/register examples/server-static.ts
 
 Stack constructor options include `strict`, `router`
 (`RegExpRouter`/`TrieRouter`/`SmartRouter`), `getPath`, and
-`timeoutMs`. `app.serve({port, host})` (or `new Server(app, {port, host})`)
+`timeoutMs`. `app.serve({port, host, drainTimeoutMs})` (or `new Server(app, {port, host, drainTimeoutMs})`)
 returns the listener; `await server.start()` binds and blocks
 until stopped (the main loop), `server.ready` resolves with the
 bound port, `server.listen(port, host)` binds without blocking,
@@ -115,6 +115,7 @@ const server = serve({
   fetch: (c) => c.text("not found", 404),
   error: (error) => new Response("handled", { status: 500 }),
   timeoutMs: 5000,            // handler timeout budget
+  drainTimeoutMs: 2000,       // graceful stop bound; 0 means no extra grace period
 });
 await server.ready;           // resolves with the bound port
 server.listening; server.port; server.host; server.url;
@@ -171,6 +172,13 @@ Semantics:
   detached `next()` rejects. `c.signal` is the framework-owned
   cancellation signal (deadline/disconnect), never the caller's
   request signal.
+- `drainTimeoutMs` controls how long `stop()` waits for graceful
+  shutdown before aborting remaining connections. It defaults to
+  2000 ms, accepts 0–60000 ms (zero means no extra grace period), and is fixed at Server construction
+  (reload cannot change listener lifecycle policy). The native Rust
+  adapter exposes `Server::drain_timeout(Duration)` with the same
+  default, but the Rust builder accepts any `Duration`; the 60-second
+  maximum is specific to the JavaScript option.
 - Option validation is fail-fast: unknown keys throw, deferred
   keys (`websocket`/`idleTimeout`/`tls`/`unix`) throw,
   `host`+`hostname` conflict throws, `timeoutMs` must be finite
