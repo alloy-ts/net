@@ -596,14 +596,18 @@ export class Server extends NativeServer {
       throw new TypeError("reload cannot clear port or host");
     }
     const merged: ServeOptions = { ...this.#options };
-    // host/hostname are aliases. Normalize a patch to the canonical
-    // host field instead of retaining two competing values in the snapshot.
-    if (patch.hostname !== undefined && patch.host === undefined) {
-      merged.host = patch.hostname ?? undefined;
-      delete merged.hostname;
+    // Keep one canonical host value in the retained snapshot. Otherwise a
+    // hostname-only patch can conflict with the old host on the next reload.
+    if (merged.host === undefined && merged.hostname !== undefined) {
+      merged.host = merged.hostname;
     }
+    delete merged.hostname;
     for (const [key, value] of Object.entries(patch)) {
       if (value === undefined) continue;
+      if (key === "hostname") {
+        if (value !== null) merged.host = value as string;
+        continue;
+      }
       if (value === null) {
         delete (merged as Record<string, unknown>)[key];
       } else {
