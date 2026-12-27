@@ -259,7 +259,11 @@ impl Root {
     }
     fn read_file(&self, path: &str) -> io::Result<Vec<u8>> {
         let mut file = self.open_read(path)?;
-        let mut bytes = Vec::new();
+        let size = file.metadata()?.len();
+        if size > 16 * 1024 * 1024 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "buffered RootedFs.read is limited to 16 MiB; use RootedFile range/stream access"));
+        }
+        let mut bytes = Vec::with_capacity(size as usize);
         file.read_to_end(&mut bytes)?;
         Ok(bytes)
     }
