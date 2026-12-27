@@ -3,7 +3,8 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { createIo, RootedFs } from "./main.ts";
+import { RootedFs } from "./main.ts";
+import { createIo } from "./lazy-file.ts";
 
 let dir: string;
 beforeEach(async () => {
