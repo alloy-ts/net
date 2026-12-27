@@ -20,6 +20,8 @@ export type FileRoot = InstanceType<typeof net.FileRoot>;
 export type FileRootSource = InstanceType<typeof net.FileRootSource>;
 export { createIo, RootedFileCapability } from "./io.ts";
 export type { FileUri, FileStat, ByteRange, BlobSource, LazyBlob, LazyFile, FileCapability, HttpsCapability, GitHttpsCapability, IoOptions, Io } from "./io.ts";
+export { parseSourceUri, resolveSliceSteps, SourceUriError } from "./source-uri.ts";
+export type { ParsedSourceUri, ParsedFileSource, ParsedHttpsSource, ParsedGitHttpsSource, SourceUriErrorCode, SliceStep, ResolvedByteRange } from "./source-uri.ts";
 export { Client } from "./client.ts";
 export type { ClientOptions } from "./client.ts";
 // Declarative overlay: serve(options) compiles routes into a Stack
