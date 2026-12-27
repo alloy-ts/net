@@ -405,8 +405,11 @@ struct Inner {
     configured_port: AtomicU16,
     bound_port: AtomicU16,
     listening: AtomicBool,
-    /// Builder stack registration mutates; dispatch reads slot.
-    net: net::Stack<JsEnv>,
+    /// Authoritative registration builder shared by every Stack/Server view
+    /// that shares this ActiveSlot. Replacing a generation swaps this builder
+    /// under the same lock used by registration publication, so retained views
+    /// cannot publish an obsolete builder snapshot.
+    net: Arc<StdMutex<net::Stack<JsEnv>>>,
     slot: Arc<ActiveSlot<JsEnv, JsGeneration>>,
     not_found_js: StdMutex<Option<Arc<JsHandler>>>,
     pending: Arc<PendingRegistry>,
@@ -754,7 +757,7 @@ impl Stack {
                 net_server.snapshot(),
                 Some(Arc::new(JsGeneration { not_found: None, timeout })),
             )),
-            net: net_server.clone(),
+            net: Arc::new(StdMutex::new(net_server.clone())),
             not_found_js: StdMutex::new(None),
             pending: Arc::new(PendingRegistry::default()),
             get_path: StdMutex::new(get_path),
@@ -993,6 +996,7 @@ impl Stack {
         self.view
             .inner
             .net
+            .lock_recover()
             .set_not_found(Arc::new(JsNotFoundHandler(handler.clone())));
         publish_generation_with(&self.view.inner, |config| {
             config.not_found = Some(handler.clone());
@@ -1009,6 +1013,7 @@ impl Stack {
         self.view
             .inner
             .net
+            .lock_recover()
             .set_on_error(Arc::new(JsErrorHandler(handler)));
         publish_generation(&self.view.inner);
         Ok(self.clone_view())
@@ -1214,18 +1219,25 @@ impl Server {
             stack.view.inner.not_found_js.lock_recover().clone();
         *self.view.inner.timeout.lock_recover() =
             *stack.view.inner.timeout.lock_recover();
-        let builder = stack.view.inner.net.clone();
+        // Read the replacement builder before taking the shared authority
+        // lock: source and destination may already share this same Arc.
+        let builder = stack.view.inner.net.lock_recover().clone();
         let config = Arc::new(JsGeneration {
             not_found: self.view.inner.not_found_js.lock_recover().clone(),
             timeout: *self.view.inner.timeout.lock_recover(),
         });
-        self.view
+        let mut authority = self.view.inner.net.lock_recover();
+        *authority = builder.clone();
+        let version = self
+            .view
             .inner
             .slot
             .transact(|_generation| {
                 Ok::<_, crate::active_slot::ReloadError>((builder.snapshot(), Some(config)))
             })
-            .unwrap_or(0)
+            .unwrap_or(0);
+        drop(authority);
+        version
     }
 
     #[napi(getter)]
@@ -1329,7 +1341,10 @@ fn publish_generation_with(
     inner: &Arc<Inner>,
     update: impl FnOnce(&mut JsGeneration),
 ) {
-    let builder = inner.net.clone();
+    // Keep the authority lock until publication completes. Otherwise a
+    // registration that captured the retired builder could race a replacement
+    // and publish that stale snapshot after the new generation.
+    let builder = inner.net.lock_recover();
     let _ = inner.slot.transact(|generation| {
         let mut config = generation.config.as_deref().cloned().unwrap_or_default();
         update(&mut config);
