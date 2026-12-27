@@ -106,6 +106,26 @@ test("drain timeout is capped at thirty seconds", () => {
   expect(() => new Server({ drainTimeoutMs: 30_000 })).not.toThrow();
 });
 
+test("request bindings preserve JavaScript object identity and prototypes", async () => {
+  class Bindings {
+    marker = Symbol("binding-marker");
+    read() {
+      return "same-object";
+    }
+  }
+  const bindings = new Bindings();
+  const stack = new Stack();
+  stack.get("/bindings", (context) => {
+    const env = context.env as Bindings;
+    return context.text(
+      String(env === bindings && env instanceof Bindings && env.marker === bindings.marker && env.read() === "same-object"),
+    );
+  });
+
+  const response = await stack.request("/bindings", undefined, bindings);
+  expect(await response.text()).toBe("true");
+});
+
 test("direct Stack empty reload is a no-op and undefined is not Keep", () => {
   const server = new Server(new Stack(), { port: 0 });
   expect(server.reload({})).toBe(server);
