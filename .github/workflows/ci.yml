@@ -25,6 +25,10 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@v4
+        with:
+          # Fetch the branch ref explicitly; some push events expose a commit SHA
+          # that the Git transport will not accept as a fetch refspec.
+          ref: ${{ github.ref }}
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
