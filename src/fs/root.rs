@@ -193,7 +193,7 @@ mod imp {
             || raw[0] == b'/'
             || raw[raw.len() - 1] == b'/'
             || raw.contains(&0)
-            || raw.contains(&b'\\\\')
+            || raw.contains(&b'\\')
         {
             return Err(invalid_path());
         }
