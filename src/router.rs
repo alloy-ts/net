@@ -50,9 +50,12 @@ pub fn specificity(pattern: &str) -> Vec<u8> {
         return vec![5];
     }
     let (marked, _groups) = mask_groups(pattern);
-    marked
+    let relative = marked.strip_prefix('/').unwrap_or(&marked);
+    if relative.is_empty() {
+        return Vec::new();
+    }
+    relative
         .split('/')
-        .filter(|part| !part.is_empty())
         .map(|part| {
             if part == "*" {
                 4
@@ -597,20 +600,19 @@ fn route_segments(pattern: &str) -> Vec<Segment> {
         rest = true;
         marked.truncate(marked.len() - 2);
     }
-    let trailing_slash = !rest && marked.len() > 1 && marked.ends_with('/');
-    let parts: Vec<String> = marked
-        .split('/')
-        .filter(|part| !part.is_empty())
-        .map(|part| restore(part, &groups))
-        .collect();
+    // Remove only the leading separator. Empty interior and trailing
+    // segments are meaningful: collapsing them makes //admin match /admin.
+    let relative = marked.strip_prefix('/').unwrap_or(&marked);
+    let parts: Vec<String> = if relative.is_empty() {
+        Vec::new()
+    } else {
+        relative.split('/').map(|part| restore(part, &groups)).collect()
+    };
     let count = parts.len();
     let mut segments: Vec<Segment> = parts
         .into_iter()
         .map(|part| classify_segment(&part, count))
         .collect();
-    if trailing_slash {
-        segments.push(Segment::Static(String::new()));
-    }
     if rest {
         segments.push(Segment::Rest);
     }
@@ -859,15 +861,12 @@ fn expand_optional(path: &str) -> Vec<String> {
 
 fn split_path(path: &str) -> Vec<String> {
     let bare = path.split(['?', '#']).next().unwrap_or(path);
-    let mut parts: Vec<String> = bare
-        .split('/')
-        .filter(|part| !part.is_empty())
-        .map(str::to_owned)
-        .collect();
-    if bare.len() > 1 && bare.ends_with('/') {
-        parts.push(String::new());
+    let relative = bare.strip_prefix('/').unwrap_or(bare);
+    if relative.is_empty() {
+        Vec::new()
+    } else {
+        relative.split('/').map(str::to_owned).collect()
     }
-    parts
 }
 
 fn anchored(source: &str) -> String {
