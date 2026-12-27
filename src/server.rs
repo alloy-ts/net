@@ -2405,7 +2405,8 @@ fn adopt_js_response_stream(
     let reader = readable.read()?;
     let cancel = reader.cancel_handle();
     if registry.head {
-        registry.abort_once("HEAD response body suppressed");
+        // Suppress/cancel the response stream without aborting c.signal:
+        // HEAD is a metadata request, not a disconnected client.
         drop(reader);
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
@@ -3005,11 +3006,8 @@ fn finish_wire(env: &Env, wire: Wire) -> Result<Unknown<'static>> {
         if !headers
             .iter()
             .any(|(key, _)| key.eq_ignore_ascii_case("content-length"))
+            && let Some(length) = wire.head_content_length.or(wire.body.len())
         {
-            let length = wire
-                .head_content_length
-                .or(wire.body.len())
-                .unwrap_or_default();
             headers.push(("content-length".into(), length.to_string()));
         }
         net::Body::empty()
@@ -3326,14 +3324,9 @@ async fn axum_dispatch(
         response = response.header(name, value);
     }
     if wire.head && status != StatusCode::NO_CONTENT && status != StatusCode::NOT_MODIFIED {
-        response = response.header(
-            axum::http::header::CONTENT_LENGTH,
-            declared_length
-                .or(wire.head_content_length)
-                .or(wire.body.len())
-                .unwrap_or_default()
-                .to_string(),
-        );
+        if let Some(length) = declared_length.or(wire.head_content_length).or(wire.body.len()) {
+            response = response.header(axum::http::header::CONTENT_LENGTH, length.to_string());
+        }
     }
     // The response body is written as it is produced.
     let body =
