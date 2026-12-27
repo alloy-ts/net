@@ -1,9 +1,8 @@
 // Server-Sent Events for JavaScript handlers: Hono `streamSSE` parity.
 //
-// The framing is the core's (`net.sseFrame`), so the bytes on the wire
-// are the same the Rust helper produces. The body is a stream: the
-// events reach the client as they are written, not as one buffered
-// blob.
+// Writes are demand-driven: await writeSSE()/heartbeat() before producing
+// another frame. The ReadableStream queue is bounded to one frame, and
+// cancellation aborts the producer's cooperative signal.
 
 import { net } from "../dist/index.js";
 
@@ -18,10 +17,12 @@ export interface SSEEventInit {
 
 /** The producer side of an SSE response. */
 export interface SSEStream {
-  /** Write one event. */
-  writeSSE(event: SSEEventInit): void;
-  /** Write a heartbeat: a comment frame the client ignores. */
-  heartbeat(): void;
+  /** Write one event, waiting until the consumer has capacity. */
+  writeSSE(event: SSEEventInit): Promise<void>;
+  /** Write a heartbeat, waiting until the consumer has capacity. */
+  heartbeat(): Promise<void>;
+  /** Signal producer cancellation when the response consumer disconnects. */
+  readonly signal: AbortSignal;
   /** End the stream. */
   close(): void;
 }
@@ -32,45 +33,112 @@ export interface SSECContext {
 }
 
 /**
- * Hono `streamSSE` parity: the callback writes events, the response
- * body is the framed stream.
+ * Hono `streamSSE` parity. Producers should await each write:
  *
- * The callback runs while the response is on the wire, so the events
- * arrive as they are written.
+ * ```ts
+ * await stream.writeSSE({ data: "hello" });
+ * ```
+ *
+ * At most one frame is queued for the reader. Cancellation aborts
+ * `stream.signal`; producers must observe it to stop their own work.
  */
 export function streamSSE(
   c: SSECContext,
   produce: (stream: SSEStream) => void | Promise<void>,
 ): unknown {
   let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
-  const body = new ReadableStream<Uint8Array>({
-    start(inner) {
-      controller = inner;
+  let cancelled = false;
+  let closing = false;
+  let writePending = false;
+  let capacityWaiter: (() => void) | undefined;
+  let inFlight: Promise<void> = Promise.resolve();
+  const aborter = new AbortController();
+
+  const body = new ReadableStream<Uint8Array>(
+    {
+      start(inner) {
+        controller = inner;
+      },
+      pull() {
+        const wake = capacityWaiter;
+        capacityWaiter = undefined;
+        wake?.();
+      },
+      cancel() {
+        cancelled = true;
+        aborter.abort();
+        const wake = capacityWaiter;
+        capacityWaiter = undefined;
+        wake?.();
+      },
     },
-  });
-  const close = () => {
-    try {
-      controller?.close();
-    } catch {
-      // Already closed: the producer and the response raced.
+    { highWaterMark: 1 },
+  );
+
+  const write = async (bytes: Uint8Array): Promise<void> => {
+    if (cancelled || closing) throw new Error("SSE stream is closed");
+    if (writePending) {
+      throw new Error("await each SSE write before writing the next frame");
     }
+    writePending = true;
+    inFlight = (async () => {
+      try {
+        while (!cancelled && controller && (controller.desiredSize ?? 0) <= 0) {
+          await new Promise<void>((resolve) => {
+            capacityWaiter = resolve;
+          });
+        }
+        if (cancelled || !controller) throw new Error("SSE stream is closed");
+        controller.enqueue(bytes);
+      } finally {
+        writePending = false;
+      }
+    })();
+    return inFlight;
   };
+
+  const close = (): void => {
+    if (closing || cancelled) return;
+    closing = true;
+    const finish = (): void => {
+      if (!cancelled) {
+        try {
+          controller?.close();
+        } catch {
+          // The consumer may have cancelled while the final write settled.
+        }
+      }
+    };
+    void inFlight.then(finish, finish);
+  };
+
   const stream: SSEStream = {
+    signal: aborter.signal,
     writeSSE(event) {
-      controller?.enqueue(new Uint8Array(net.sseFrame(event)));
+      return write(new Uint8Array(net.sseFrame(event)));
     },
     heartbeat() {
-      controller?.enqueue(new Uint8Array(net.sseFrame({ comment: "heartbeat" })));
+      return write(new Uint8Array(net.sseFrame({ comment: "heartbeat" })));
     },
     close,
   };
+
   void (async () => {
     try {
       await produce(stream);
+    } catch (error) {
+      if (!cancelled) {
+        try {
+          controller?.error(error);
+        } catch {
+          // Already closed or cancelled.
+        }
+      }
     } finally {
       close();
     }
   })();
+
   return c.body(body, undefined, {
     "content-type": "text/event-stream",
     "cache-control": "no-cache",
