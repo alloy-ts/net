@@ -20,8 +20,9 @@ All child paths are relative to the root selected at construction. The implement
 
 - Child paths must be non-empty, relative, and contain no empty, `.`, `..`, NUL, or backslash components. Absolute paths and ambiguous separators are rejected rather than normalized.
 - Directory components are opened as directories with symlink following disabled. A directory renamed or replaced after it has been opened does not retarget the held descriptor.
-- Reads and writes require regular files. Writes create files with mode `0600`; existing final symlinks are rejected. Directory creation is descriptor-relative and rejects symlinks.
-- `removeFile` removes one directory entry and does not recurse. Directory deletion is deliberately not exposed.
+- Reads require regular files. Writes create a fresh temporary regular file with mode `0600` in the pinned parent directory, sync it, then replace the destination with descriptor-relative `renameat`. A destination symlink is replaced as an entry rather than followed. Directory creation is descriptor-relative and rejects symlinks.
+- `exists` returns `false` only for a missing file; symlinks and non-regular entries remain errors. `size` reports the opened regular file's byte length.
+- `stream` opens the file through the same rooted capability and emits bounded 64 KiB chunks. `removeFile` unlinks one directory entry and does not recurse. Directory deletion is deliberately not exposed.
 - The configured root path is trusted configuration. Its parent directories and the root itself must not be concurrently controlled by an attacker while the capability is being initialized.
 - The root's contents must not be writable by an untrusted party. A hard link inside the root can name an inode also reachable elsewhere; this API confines path traversal, not inode provenance. Do not use a shared attacker-writable directory as a write capability.
 - The first backend is Unix-only. Other targets fail closed with `Unsupported`; no path-based fallback is attempted.
@@ -29,8 +30,8 @@ All child paths are relative to the root selected at construction. The implement
 
 ## Deliberately deferred
 
-The API does not yet expose a lazy `BlobSource`, streaming reads, metadata validators, recursive deletion, or Windows handle-relative operations. It also does not transparently retrofit the legacy Web-compatible `File` class. Those require separate compatibility and lifecycle work.
+The API does not yet expose a lazy `BlobSource`, range reads, metadata validators, recursive deletion, or Windows handle-relative operations. It also does not transparently retrofit the legacy Web-compatible `File` class. Those require separate compatibility and lifecycle work.
 
 ## Adversarial test coverage
 
-Rust unit tests exercise absolute/traversal/dot path rejection, symlinked intermediate directories, final symlink read/write rejection, root rename stability, and ordinary nested read/write/delete. TypeScript tests exercise the public N-API boundary and path rejection. Exact-head CI is required before treating this capability as production-ready.
+Rust unit tests exercise absolute/traversal/dot path rejection, symlinked intermediate directories, final symlink read/write rejection, atomic symlink replacement, symlink deletion, concurrent leaf-symlink swaps, root rename stability, and ordinary nested read/write/delete. TypeScript tests exercise the public N-API boundary, metadata and streaming methods, path rejection, and symlink replacement/deletion. Exact-head CI is required before treating this capability as production-ready.
