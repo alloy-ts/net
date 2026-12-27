@@ -3361,14 +3361,16 @@ async fn axum_dispatch(
         response = response.header(name, value);
     }
     if wire.head && status != StatusCode::NO_CONTENT && status != StatusCode::NOT_MODIFIED {
-        response = response.header(
-            axum::http::header::CONTENT_LENGTH,
-            declared_length
-                .or(wire.head_content_length)
-                .or(wire.body.len())
-                .unwrap_or_default()
-                .to_string(),
-        );
+        // A suppressed streaming body is empty on the transport side, but
+        // that does not mean the corresponding GET representation is zero
+        // bytes. Emit a length only when the handler declared one or the
+        // response body length is actually known and non-zero.
+        let head_length = declared_length
+            .or(wire.head_content_length)
+            .or_else(|| wire.body.len().filter(|length| *length > 0));
+        if let Some(length) = head_length {
+            response = response.header(axum::http::header::CONTENT_LENGTH, length.to_string());
+        }
     }
     // The response body is written as it is produced.
     let body =
