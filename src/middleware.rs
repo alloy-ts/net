@@ -201,7 +201,9 @@ pub fn cors<E: Send + Sync + 'static>(options: CorsOptions) -> Middleware<E> {
                 // reflect an arbitrary Origin.
                 (None, _) if options.allow_credentials => None,
                 (None, _) => Some("*".to_owned()),
-                (Some(list), Some(origin)) if list.iter().any(|allowed| allowed == origin) => {
+                (Some(list), Some(origin))
+                    if origin != "*" && list.iter().any(|allowed| allowed == origin) =>
+                {
                     Some(origin.clone())
                 }
                 (Some(list), _)
@@ -912,6 +914,14 @@ mod tests {
         assert_eq!(header(&preflight, "access-control-allow-origin"), None);
         assert_eq!(header(&preflight, "access-control-allow-credentials"), None);
         assert!(header(&preflight, "vary").unwrap().contains("Origin"));
+
+        let wildcard_header = dispatch(
+            &app,
+            request("GET", "/hello", &[("origin", "*")]),
+        )
+        .await;
+        assert_eq!(header(&wildcard_header, "access-control-allow-origin"), None);
+        assert_eq!(header(&wildcard_header, "access-control-allow-credentials"), None);
     }
 
     #[tokio::test]
