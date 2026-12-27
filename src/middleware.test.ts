@@ -34,6 +34,36 @@ describe("built-in middleware (net namespace)", () => {
     expect(actual.headers.get("x-request-id")).toMatch(/^req-\d+$/);
   });
 
+  test("credentialed CORS never reflects an untrusted origin", async () => {
+    const allowlisted = new Stack();
+    allowlisted.use("/*", net.cors({
+      origin: ["https://trusted.example"],
+      allowCredentials: true,
+    }));
+    allowlisted.get("/", (c) => c.text("ok"));
+
+    const trusted = await allowlisted.request("/", {
+      headers: { origin: "https://trusted.example" },
+    });
+    expect(trusted.headers.get("access-control-allow-origin")).toBe("https://trusted.example");
+    expect(trusted.headers.get("access-control-allow-credentials")).toBe("true");
+
+    const attacker = await allowlisted.request("/", {
+      headers: { origin: "https://attacker.example" },
+    });
+    expect(attacker.headers.get("access-control-allow-origin")).toBeNull();
+    expect(attacker.headers.get("access-control-allow-credentials")).toBeNull();
+
+    const wildcard = new Stack();
+    wildcard.use("/*", net.cors({ origin: "*", allowCredentials: true }));
+    wildcard.get("/", (c) => c.text("ok"));
+    const reflected = await wildcard.request("/", {
+      headers: { origin: "https://attacker.example" },
+    });
+    expect(reflected.headers.get("access-control-allow-origin")).toBeNull();
+    expect(reflected.headers.get("access-control-allow-credentials")).toBeNull();
+  });
+
   test("etag 304 and bearer auth", async () => {
     const stack = new Stack();
     stack.use("/*", net.bearerAuth("token-123"));
