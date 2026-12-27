@@ -247,7 +247,16 @@ export class Server extends NativeServer {
 
   /** Stable Stack-compatible handle; old references delegate to this Server's current generation. */
   #stackView(prefixes: string[]): Stack {
-    const target = prefixes.reduce((current, prefix) => current.basePath(prefix), this.#current);
+    const basePathMethod = Object.getOwnPropertyDescriptor(
+      Object.getPrototypeOf(this.#current),
+      "basePath",
+    )?.value as (this: Stack, path: string) => Stack;
+    // Keep the builder itself undecorated. Each exposed handle is a
+    // real registration view sharing the builder's route table.
+    const target = prefixes.reduce(
+      (current, prefix) => basePathMethod.call(current, prefix),
+      basePathMethod.call(this.#current, "/"),
+    );
     const server = this;
     const kinds: Record<string, ImperativeKind> = {
       get: "route", post: "route", put: "route", delete: "route",
