@@ -12,7 +12,7 @@
 | Unknown HEAD length emitted as `Content-Length: 0` | **Fixed in this branch** | `src/native.rs` now emits Content-Length only when an explicit or computed GET length exists. |
 | Failed imperative registration recorded before apply | **Already addressed in the current branch** | `src/serve.ts` applies to the builder and publishes before appending the imperative replay record. A failed apply is not appended. |
 | Adapter drain policy diverged | **Fixed to a common 2-second bound in this branch** | N-API stop already waits two seconds; native Axum now waits for graceful drain for up to two seconds after shutdown is signalled, then drops the serve future. The duration is still a hard-coded default, not configurable. |
-| Route regex/pattern compilation had no explicit budget | **Partially fixed in this branch** | `src/router.rs` caps route pattern bytes at 4096 and compiled regexp source at 16 KiB, including TrieRouter registration. A total route-count / aggregate compiled-memory budget is still absent. |
+| Route regex/pattern compilation had no explicit budget | **Partially fixed in this branch** | `src/router.rs` caps route pattern bytes at 4096, compiled regexp source at 16 KiB, and total compiled route entries at 8192 across both routers. The regex engine's own compiled-size cap remains the final per-expression memory bound; no separate aggregate byte accounting exists. |
 | N-API File metadata errors looked like empty files | **Fixed narrowly; capability security remains open** | `src/fs/file.rs` now returns a metadata error from the size getter instead of returning zero. The existing File API still accepts arbitrary local paths and directly reads/writes/deletes them; it is not the proposed injected, rooted LazyFile capability. |
 
 ## Remaining confirmed or material risks
@@ -34,4 +34,4 @@
 
 ## Opinion
 
-The specific defects previously reported for generation config isolation, bind/reload snapshotting, timer cleanup, HEAD length, registration recording, and adapter drain now have corresponding code paths that address them. Regex budgeting and File metadata reporting are partial fixes; filesystem capability isolation remains a substantive open issue. I would not merge until the new lifecycle/drain/HEAD/regex/File tests run on the exact PR head, plus the outstanding File capability decision and exact A/B/C spec review are resolved.
+The specific defects previously reported for generation config isolation, bind/reload snapshotting, timer cleanup, HEAD length, registration recording, and adapter drain now have corresponding code paths that address them. Regex input/count budgeting and File metadata reporting are partial fixes; filesystem capability isolation remains a substantive open issue. I would not merge until the new lifecycle/drain/HEAD/regex/File tests run on the exact PR head, plus the outstanding File capability decision and exact A/B/C spec review are resolved.
