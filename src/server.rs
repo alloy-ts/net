@@ -1108,7 +1108,7 @@ impl Stack {
                 };
             }
         }
-        dispatch_prepared(&env, self, prepared, Some(env_value), execution)
+        dispatch_prepared(&env, self, prepared, env_value, execution)
     }
 
     #[napi(
