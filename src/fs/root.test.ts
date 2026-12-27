@@ -91,24 +91,24 @@ if (process.platform !== "win32") {
 if (process.platform !== "win32") {
   describe("FileRoot whole-file read limit and streaming", () => {
     test("rejects over-limit whole-file reads and streams the complete file", async () => {
-    const root = new FileRoot(dir);
-    const expectedSize = 16 * 1024 * 1024 + 1;
-    const bytes = new Uint8Array(expectedSize);
-    bytes.fill(0x5a);
-    await root.write("large.bin", bytes);
+      const root = new FileRoot(dir);
+      const expectedSize = 16 * 1024 * 1024 + 1;
+      const bytes = new Uint8Array(expectedSize);
+      bytes.fill(0x5a);
+      await root.write("large.bin", bytes);
 
-    await expect(root.read("large.bin")).rejects.toThrow(/16 MiB whole-file limit/);
+      await expect(root.read("large.bin")).rejects.toThrow(/16 MiB whole-file limit/);
 
-    const reader = root.stream("large.bin").getReader();
-    let total = 0;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      expect(value.byteLength).toBeGreaterThan(0);
-      expect(value.byteLength).toBeLessThanOrEqual(64 * 1024);
-      for (const byte of value) expect(byte).toBe(0x5a);
-      total += value.byteLength;
-    }
+      const reader = root.stream("large.bin").getReader();
+      let total = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        expect(value.byteLength).toBeGreaterThan(0);
+        expect(value.byteLength).toBeLessThanOrEqual(64 * 1024);
+        for (const byte of value) expect(byte).toBe(0x5a);
+        total += value.byteLength;
+      }
       expect(total).toBe(expectedSize);
     });
   });
