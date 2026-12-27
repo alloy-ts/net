@@ -3,6 +3,7 @@
 // facade below already owns the name (Request, Response, File, Blob, fetch,
 // Socket, createNetServer, connectSocket).
 import { net } from "../dist/index.js";
+import { createServer, serve } from "./serve.ts";
 
 export { net, __napiBindingTarget } from "../dist/index.js";
 export { streamSSE } from "./streaming.ts";
@@ -16,6 +17,17 @@ export type Stack = net.Stack;
 export type Server = net.Server;
 export { Client } from "./client.ts";
 export type { ClientOptions } from "./client.ts";
+// Declarative overlay: serve(options) / createServer(stackOrHandler)
+// compile into a Stack hosted by a Server. Also on the namespace.
+export { createServer, serve, OverlayServer, compileServeOptions } from "./serve.ts";
+export type {
+  RouteValue,
+  ServeErrorHandler,
+  ServeHandler,
+  ServeOptions,
+  ServeRequest,
+} from "./serve.ts";
+Object.assign(net, { serve, createServer });
 export type RegExpRouter = net.RegExpRouter;
 export type TrieRouter = net.TrieRouter;
 export type SmartRouter = net.SmartRouter;

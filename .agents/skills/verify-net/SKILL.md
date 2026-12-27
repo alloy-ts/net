@@ -20,6 +20,7 @@ server.stop()`. Doctor: `EXAMPLE_SMOKE=1 node --import
 - [middleware](features/middleware.md) — verified
 - [client](features/client.md) — verified (stack over transport)
 - [listener](features/listener.md) — verified (teardown finding below)
+- [serve-overlay](features/serve-overlay.md) — verified (serve/createServer)
 - [static](features/static.md) — verified via example server
 - [web-primitives](features/web-primitives.md) — verified (File gotcha)
 - [routers](features/routers.md) — verified (Trie/RegExp/Smart)

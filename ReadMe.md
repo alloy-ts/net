@@ -94,6 +94,38 @@ is the caller half: a stack whose innermost handler is fetch. `c.req.raw` is a r
 built-ins, defined in Rust. All native exports also live under the
 `net` namespace (`net.Stack`, `net.cors`, …).
 
+The same stack declaratively, with `serve` / `createServer`:
+
+```ts
+import { serve, createServer } from "@alloy-ts/net";
+
+const server = serve({
+  port: 3000,
+  middleware: [/* layers, first is outermost */],
+  routes: {
+    "/ping": (c) => c.text("pong"),
+    "/users/:id": (request) => new Response(request.params.id),
+    "/status": new Response("OK"),
+    "/posts": { GET: listPosts, POST: createPost },
+  },
+  fetch: (request) => new Response("not found", { status: 404 }),
+  error: (error) => new Response("handled", { status: 500 }),
+});
+await server.ready;          // bound port; binding is async
+server.reload({ routes });   // swap routes, listener stays bound
+await server.stop();
+
+// Or host an existing stack / single handler, listen when ready:
+const other = createServer(app);
+await other.listen(3000, "127.0.0.1");
+```
+
+Routes compile into a stack internally; handlers receive the web
+`Request` augmented with `params` and the Context surface, so both
+`(request) => new Response(...)` and `(c) => c.text(...)` work.
+There is no separate definition layer: routes close over whatever
+schema/data wiring the caller already has.
+
 Build the native package first, then run the example:
 
 ```sh
@@ -159,7 +191,8 @@ per-adapter semantics.
 
 - Buffered bodies are capped at 16 MiB; a streamed request body
   fails the stream once it passes the cap.
-- No WebSocket upgrade in the core yet.
+- No websocket upgrade in the core yet; `serve({websocket})`,
+  `idleTimeout`, and `tls` options throw rather than being ignored.
 - The JavaScript constructor still accepts legacy `routes`/`fetch`
   options as a fallback when no registered route matches. Prefer
   registered routes.

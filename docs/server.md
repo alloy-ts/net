@@ -87,6 +87,78 @@ Legacy `routes`/`fetch` constructor options are still accepted as
 a fallback consulted only when no registered route or middleware
 matches. New code should register routes.
 
+## Declarative overlay: `serve` and `createServer`
+
+One options object compiles into a stack, and a server hosts it.
+This is the whole surface — there is no separate definition layer
+above the stack; routes close over whatever schema/data wiring the
+caller already has.
+
+```ts
+import { serve, createServer } from "@alloy-ts/net";
+
+const server = serve({
+  port: 0,                    // default 3000
+  hostname: "127.0.0.1",      // alias: host
+  middleware: [layer],        // first is outermost
+  routes: {
+    "/ping": (c) => c.text("pong"),
+    "/users/:id": (request) => new Response(request.params.id),
+    "/status": new Response("OK"),          // static, cloned per request
+    "/posts": { GET: list, POST: create },  // per-method map
+  },
+  fetch: (request) => new Response("not found", { status: 404 }),
+  error: (error) => new Response("handled", { status: 500 }),
+  timeoutMs: 5000,            // handler timeout budget
+});
+await server.ready;           // resolves with the bound port
+server.listening; server.port; server.host; server.url;
+server.reload({ routes });    // swap compiled stack, no rebind
+await server.stop();          // alias: close()
+
+const other = createServer(app);        // existing stack, or one handler
+await other.listen(3000, "127.0.0.1");  // not listening until here
+```
+
+Semantics:
+
+- `serve(options)` starts listening immediately and returns the
+  server; binding is async underneath, so `await server.ready`
+  gives the bound port (needed with `port: 0`). The returned server
+  is a real `Server` subclass instance.
+- `createServer(stackOrHandler, options?)` returns a server that
+  is not listening until `listen(port, host)` (or
+  `listen({port, host})`). Routes registered on the stack after
+  `createServer` still dispatch.
+- Handler argument: the web `Request`, augmented with `params`
+  and the Context surface (`req`, `env`, `text`, `json`, `html`,
+  `status`, `header`, `set`, `get`, `notFound`, `res`). Both
+  `(request) => new Response(...)` and `(c) => c.text(...)` work;
+  the full Context is the third argument. `request.text()` /
+  `request.json()` with no argument read the body, with an
+  argument they build a response. `request.redirect` stays the
+  Request's own property; use the Context for redirect responses.
+- `fetch` is the fallback for unmatched routes (the stack's
+  not-found handler, inside middleware). `error` is the error
+  boundary. `middleware` entries are the same values `app.use`
+  takes, including the `net.*` factories.
+- `reload(options)` merges over the previous options and swaps
+  the compiled stack behind the listener; port/host cannot change
+  there. In-process dispatch: `server.fetch(request)`.
+- Also on the namespace: `net.serve`, `net.createServer`.
+  `compileServeOptions(options)` exposes the compiled stack.
+
+Deferred, explicitly: websocket upgrade (needs a duplex channel
+in the core, not an options field), `idleTimeout`, and `tls`
+(listener configuration the native listener does not expose yet).
+Passing any of them throws instead of being silently ignored.
+
+Rust equivalent: `alloy_net::overlay::ServeOptions` — builder with
+`route` / `route_response` / `route_methods` / `middleware` /
+`fetch` / `error` / `timeout`, `compile()` into a `Stack`, and
+`into_server(env)` hosting it on the native listener (not yet
+listening; call `start()`).
+
 ## Cloudflare Worker
 
 `examples/worker/` is a standalone crate: the same routes as
@@ -146,7 +218,7 @@ source of a stream and the sink it is written to.
 
 ## Limits
 
-- No WebSocket upgrade in the core yet.
+- No websocket upgrade in the core yet (see overlay deferrals).
 - A JavaScript handler that blocks the JS thread cannot be
   preempted by the timeout; only its eventual result is discarded.
 

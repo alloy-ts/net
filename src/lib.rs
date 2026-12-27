@@ -12,6 +12,7 @@ pub mod context;
 pub mod endo;
 pub mod middleware;
 pub mod net;
+pub mod overlay;
 pub mod router;
 pub mod sse;
 
