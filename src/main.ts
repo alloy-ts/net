@@ -14,9 +14,12 @@ export type { SSEEventInit, SSEStream, SSECContext } from "./streaming.ts";
 // captured native listener: `new Server(stackOrHandler, options?)`,
 // not listening until listen()/start().
 export const Stack = net.Stack;
-export const { RegExpRouter, TrieRouter, SmartRouter, AbortFlag, FileRoot } = net;
+export const { RegExpRouter, TrieRouter, SmartRouter, AbortFlag, FileRoot, FileRootSource } = net;
 export type Stack = net.Stack;
 export type FileRoot = InstanceType<typeof net.FileRoot>;
+export type FileRootSource = InstanceType<typeof net.FileRootSource>;
+export { createIo, RootedFileCapability } from "./io.ts";
+export type { FileUri, FileStat, ByteRange, BlobSource, LazyBlob, LazyFile, FileCapability, HttpsCapability, GitHttpsCapability, IoOptions, Io } from "./io.ts";
 export { Client } from "./client.ts";
 export type { ClientOptions } from "./client.ts";
 // Declarative overlay: serve(options) compiles routes into a Stack
