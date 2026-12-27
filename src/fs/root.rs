@@ -9,6 +9,8 @@
 //! The configured root itself is trusted configuration and may be a symlink;
 //! it is canonicalized once when the capability is created.
 
+use napi::bindgen_prelude::*;
+use napi_derive::napi;
 use std::io;
 use std::path::{Path, PathBuf};
 
