@@ -317,18 +317,25 @@ impl<T: Clone + Send + 'static> Router<T> for SmartRouter<T> {
 
     fn add(&mut self, method: &str, path: &str, handler: T) -> Result<(), UnsupportedPath> {
         let mut kept = Vec::new();
-        let mut added = false;
+        let mut rejected = Vec::new();
         for mut router in self.routers.drain(..) {
-            if let Ok(()) = router.add(method, path, handler.clone()) {
+            if router.add(method, path, handler.clone()).is_ok() {
                 kept.push(router);
-                added = true;
+            } else {
+                rejected.push(router);
             }
         }
-        if !added {
+        if kept.is_empty() {
+            // Preserve all existing router implementations when this
+            // route is unsupported everywhere; a rejected registration
+            // must not silently disable all previously registered routes.
+            self.routers = rejected;
             return Err(UnsupportedPath {
                 path: path.to_owned(),
             });
         }
+        // Keep only implementations that accepted the route. This lets
+        // SmartRouter fall back from regexp routing to trie routing.
         self.routers = kept;
         Ok(())
     }
