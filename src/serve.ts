@@ -355,15 +355,6 @@ export class Server extends NativeServer {
     (this as unknown as { replaceStack(stack: Stack): number }).replaceStack(this.#current);
   }
 
-  #record(kind: ImperativeKind, apply: (stack: Stack) => void): this {
-    // Do not retain a failed operation: reload replays this log, so a
-    // rejected registration must not poison every subsequent generation.
-    apply(this.#current);
-    this.#publish();
-    this.#imperative.push({ kind, apply });
-    return this;
-  }
-
   get(...args: Parameters<Stack["get"]>): this {
     this.stack.get(...args);
     return this;
