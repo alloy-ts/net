@@ -86,7 +86,7 @@ function adaptValue(value: ServeHandler | Response): ServeHandler {
 }
 
 const ROUTE_METHOD_KEYS = new Set([
-  "GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "QUERY",
+  "GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "QUERY", "ALL",
   "PURGE", "CONNECT", "TRACE",
 ]);
 
