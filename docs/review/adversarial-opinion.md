@@ -8,7 +8,7 @@ The review reported that (1) registrations made through Server methods after rel
 
 The current implementation on `feat/activeslot-specificity` has a native `replaceStack` publication API. This PR now:
 
-- Routes Stack-compatible handles through a Server-owned delegating Proxy. A handle captured before reload resolves methods against the Server's current generation rather than retaining the old builder.
+- Routes Stack-compatible handles as real native Stack registration views, with their methods decorated to delegate through the owning Server. This preserves N-API class identity for APIs such as `route()` and `mount()` while avoiding stale builders. A handle captured before reload resolves methods against the Server's current generation rather than retaining the old builder.
 - Makes `basePath()` return the same kind of delegating view, including views captured before reload.
 - Publishes every imperative registration to the native Server slot via `replaceStack(current)`, in addition to recording it for future Keep reloads.
 - Keeps a stable identity for `server.stack` across reloads.
