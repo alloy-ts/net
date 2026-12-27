@@ -42,6 +42,9 @@ export type HeaderPair = net.HeaderPair;
 // built-ins; this file only re-exports them and names their types.
 const web = net.web();
 export const { Request, Response, File, Blob, Headers, fetch } = web;
+/** Explicit filesystem capability; paths are relative to its granted root. */
+export const RootedFs = net.RootedFs;
+export type RootedFs = InstanceType<typeof net.RootedFs>;
 export type Request = InstanceType<typeof web.Request>;
 export type Response = InstanceType<typeof web.Response>;
 export type File = InstanceType<typeof web.File>;

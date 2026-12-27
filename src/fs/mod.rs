@@ -7,3 +7,13 @@ pub mod file;
 
 pub use blob::*;
 pub use file::*;
+
+#[cfg(unix)]
+pub mod rooted;
+#[cfg(not(unix))]
+pub mod rooted_unsupported;
+
+#[cfg(unix)]
+pub use rooted::*;
+#[cfg(not(unix))]
+pub use rooted_unsupported::*;

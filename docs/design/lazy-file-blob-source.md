@@ -305,6 +305,8 @@ For example, `file.slice(100, 500).slice(10, 20)` denotes original bytes `[110, 
 - Enforce per-file and aggregate read limits.
 - Do not infer access from the `file:` scheme.
 
+The separate N-API `RootedFs` capability is implemented on Unix in `src/fs/rooted.rs`. It retains an opened directory descriptor and performs descriptor-relative reads, atomic writes, and unlink operations with no-follow resolution. Its adversarial tests cover traversal and symlink escape cases. It is not yet a `FileCapability` adapter for `LazyFile`; the HTTPS and Git adapters are also still unimplemented. Non-Unix builds expose a fail-closed stub until a handle-relative implementation is available.
+
 ### HTTPS
 
 - Use an injected HTTP client and explicit host/redirect policy.
