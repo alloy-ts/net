@@ -1858,7 +1858,7 @@ fn shared_raw_request(
         if let Some(reference) = &guard.stream_raw
             && let Ok(value) = reference.get(env)
         {
-            return Ok(value);
+            return Ok(own(value));
         }
     }
     let raw = build_raw_request(env, &req.url, &req.method, &req.headers, &req.body)?;
