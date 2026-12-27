@@ -167,7 +167,7 @@ export function streamSSE(
           bytes += 7 + String(Math.max(0, event.retry)).length + 1;
         }
         if (event.data !== undefined) {
-          for (const line of event.data.split("\\n")) {
+          for (const line of event.data.split("\n")) {
             bytes += 6 + encoder.encode(line).byteLength + 1;
           }
         }
