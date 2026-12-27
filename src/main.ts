@@ -29,10 +29,17 @@ Object.defineProperty(BlockList, "NON_PUBLIC_RANGES", {
 });
 export const { RegExpRouter, TrieRouter, SmartRouter, AbortFlag } = net;
 // Raw TCP types are ours (Rust, src/socket.rs); Node's stay under nodeNet.
+// Own API is constructor + verb (`new NetServer()`, then listen()):
+// no create* factories. Node-shaped createNetServer is compat-only,
+// under the marked `compat` export below — not a top-level export.
 export const Socket = net.Socket;
 export const NetServer = net.NetServer;
-export const createNetServer = net.createNetServer;
 export const connectSocket = net.connectSocket;
+/** Compat only: Node `net.createServer`-shaped factory alias.
+ * Prefer `new NetServer()` in own code. */
+export const compat = {
+  createNetServer: () => new net.NetServer(),
+};
 export type Socket = net.Socket;
 export type NetServer = net.NetServer;
 export const isGlobalUnicast = net.isGlobalUnicast;

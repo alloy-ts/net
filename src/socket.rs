@@ -1,6 +1,9 @@
 //! NAPI bindings providing a Node.js `node:net` compatible API.
 //!
-//! Exposes `Socket`, `NetServer`, `createNetServer`, `connectSocket`.
+//! Exposes `Socket`, `NetServer`, `connectSocket`. No `create*`
+//! factories in the own API (constructor + verb); the Node-shaped
+//! `createNetServer` lives only under the marked `compat` export
+//! in main.ts.
 //! Native TCP primitives. The public Node-compatible stream/event API is in main.ts.
 
 use napi::bindgen_prelude::*;
@@ -403,12 +406,6 @@ impl Default for NetServer {
     fn default() -> Self {
         Self::new()
     }
-}
-
-/// Helper function to create a new `NetServer`.
-#[napi(namespace = "net")]
-pub fn create_net_server() -> NetServer {
-    NetServer::new()
 }
 
 /// Helper function to connect to a TCP server.

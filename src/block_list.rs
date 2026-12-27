@@ -42,8 +42,25 @@ pub const NON_PUBLIC_RANGES: &[&str] = &[
 ];
 
 /// True only for globally routable unicast. IPv4-mapped IPv6 is
-/// judged by its embedded IPv4 address.
+/// judged by its embedded IPv4 address. Translation/encapsulation
+/// prefixes that embed an IPv4 address — NAT64 well-known
+/// `64:ff9b::/96`, NAT64 local-use `64:ff9b:1::/48` (RFC 8215) and
+/// 6to4 `2002::/16` — are excluded outright, whatever IPv4 they
+/// embed: a gateway would translate e.g. `64:ff9b::7f00:1` to
+/// 127.0.0.1, so recursing on the embedded address (or trusting the
+/// IANA "globally reachable" flag on the prefix) is an SSRF bypass.
+/// This is explicit code, not only `NON_PUBLIC_RANGES` membership,
+/// so editing that list cannot reopen the hole.
 pub fn is_global_unicast(ip: IpAddr) -> bool {
+    if let IpAddr::V6(v6) = ip {
+        let s = v6.segments();
+        let nat64_well_known = s[0] == 0x0064 && s[1] == 0xff9b && s[2..6] == [0, 0, 0, 0];
+        let nat64_local_use = s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001;
+        let six_to_four = s[0] == 0x2002;
+        if nat64_well_known || nat64_local_use || six_to_four {
+            return false;
+        }
+    }
     let ip = match ip {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
         v4 => v4,
@@ -249,6 +266,37 @@ pub struct BlockList {
     rules: Arc<RwLock<Vec<Rule>>>,
 }
 
+/// Canonical identity of an address for rule dedupe/removal:
+/// IPv4-mapped IPv6 collapses to its embedded IPv4, so
+/// `::ffff:1.2.3.4` and `1.2.3.4` are the same rule however spelled.
+/// (Deliberate divergence from Node, where removal is spelling-exact
+/// while `check()` matches both ways — that split makes a rule
+/// unremovable by a spelling `check()` accepts.)
+fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+        v4 => v4,
+    }
+}
+
+/// Canonical identity of a rule: mapped addresses collapse to IPv4;
+/// a mapped subnet with prefix >= 96 is the IPv4 subnet prefix-96
+/// (`::ffff:10.0.0.0/104` == `10.0.0.0/8`). First spelling added is
+/// kept for `rules`/`toJSON` output.
+fn canonical_rule(rule: Rule) -> Rule {
+    match rule {
+        Rule::Address(ip) => Rule::Address(canonical_ip(ip)),
+        Rule::Range(start, end) => Rule::Range(canonical_ip(start), canonical_ip(end)),
+        Rule::Subnet(net, prefix) => match net {
+            IpAddr::V6(v6) if prefix >= 96 => match v6.to_ipv4_mapped() {
+                Some(v4) => Rule::Subnet(IpAddr::V4(v4), prefix - 96),
+                None => rule,
+            },
+            _ => rule,
+        },
+    }
+}
+
 impl BlockList {
     pub fn new() -> Self {
         Self::default()
@@ -256,13 +304,19 @@ impl BlockList {
 
     fn push(&self, rule: Rule) {
         let mut rules = self.rules.write().unwrap();
-        if !rules.contains(&rule) {
+        if !rules
+            .iter()
+            .any(|r| canonical_rule(*r) == canonical_rule(rule))
+        {
             rules.push(rule);
         }
     }
 
     fn remove(&self, rule: Rule) {
-        self.rules.write().unwrap().retain(|r| *r != rule);
+        self.rules
+            .write()
+            .unwrap()
+            .retain(|r| canonical_rule(*r) != canonical_rule(rule));
     }
 
     pub fn add_ip(&self, ip: IpAddr) {
@@ -348,7 +402,10 @@ impl BlockList {
         let mut parsed: Vec<Rule> = Vec::new();
         for value in values {
             let rule = Self::parse_rule_string(value)?;
-            if !parsed.contains(&rule) {
+            if !parsed
+                .iter()
+                .any(|r| canonical_rule(*r) == canonical_rule(rule))
+            {
                 parsed.push(rule);
             }
         }
@@ -683,6 +740,57 @@ mod tests {
         assert!(is_global_unicast(ip("8.8.8.8")));
         assert!(is_global_unicast(ip("2606:4700:4700::1111")));
         assert!(is_global_unicast(ip("::ffff:8.8.8.8")));
+    }
+
+    #[test]
+    fn global_unicast_excludes_nat64_and_6to4_embedded_ipv4() {
+        // Embedded loopback/private must not pass via translation,
+        // and even a public embedded IPv4 is excluded outright.
+        for blocked in [
+            "64:ff9b::7f00:1",     // NAT64 -> 127.0.0.1
+            "64:ff9b::a00:1",      // NAT64 -> 10.0.0.1
+            "64:ff9b::808:808",    // NAT64 -> 8.8.8.8, still excluded
+            "64:ff9b:1::7f00:1",   // NAT64 local-use -> 127.0.0.1
+            "64:ff9b:1::808:808",  // local-use, public embedded
+            "2002:7f00:1::",       // 6to4, 127.0.0.1 in bits 16-47
+            "2002:808:808::",      // 6to4, public embedded
+            "2002:a00:1::1",       // 6to4 -> 10.0.0.1
+        ] {
+            assert!(!is_global_unicast(ip(blocked)), "{blocked}");
+        }
+    }
+
+    #[test]
+    fn removal_accepts_mapped_and_ipv4_spellings() {
+        // Added as mapped, removed as IPv4, and vice versa.
+        let list = BlockList::new();
+        list.add_ip(ip("::ffff:1.2.3.4"));
+        list.add_ip(ip("1.2.3.4")); // canonical dedupe
+        assert_eq!(list.rule_count(), 1);
+        list.remove(Rule::Address(ip("1.2.3.4")));
+        assert_eq!(list.rule_count(), 0);
+
+        let list = BlockList::new();
+        list.add_ip(ip("1.2.3.4"));
+        list.remove(Rule::Address(ip("::ffff:1.2.3.4")));
+        assert_eq!(list.rule_count(), 0);
+
+        // Range and subnet/CIDR spellings canonicalise the same way.
+        let list = BlockList::new();
+        list.add_range_ip(ip("::ffff:10.0.0.1"), ip("::ffff:10.0.0.10"))
+            .unwrap();
+        list.remove(Rule::Range(ip("10.0.0.1"), ip("10.0.0.10")));
+        assert_eq!(list.rule_count(), 0);
+
+        let list = BlockList::new();
+        list.add_cidr_str("::ffff:10.0.0.0/104").unwrap();
+        list.remove(Rule::Subnet(ip("10.0.0.0"), 8));
+        assert_eq!(list.rule_count(), 0);
+
+        let list = BlockList::new();
+        list.add_cidr_str("10.0.0.0/8").unwrap();
+        list.remove(Rule::Subnet(ip("::ffff:10.0.0.0"), 104));
+        assert_eq!(list.rule_count(), 0);
     }
 
     #[test]

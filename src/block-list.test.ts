@@ -98,6 +98,48 @@ test("NON_PUBLIC_RANGES + isGlobalUnicast SSRF deny set", () => {
   for (const ip of ["0.0.0.1", "100.64.0.1", "::", "::ffff:127.0.0.1", "169.254.169.254"]) {
     expect(isGlobalUnicast(ip)).toBe(false);
   }
+  // NAT64 / 6to4 embed an IPv4 a gateway would translate to:
+  // excluded outright, public embedded address included.
+  for (const ip of [
+    "64:ff9b::7f00:1",
+    "64:ff9b::808:808",
+    "64:ff9b:1::7f00:1",
+    "64:ff9b:1::808:808",
+    "2002:7f00:1::",
+    "2002:808:808::",
+  ]) {
+    expect(isGlobalUnicast(ip)).toBe(false);
+  }
   expect(isGlobalUnicast("8.8.8.8")).toBe(true);
   expect(isGlobalUnicast("bogus")).toBe(false);
+});
+
+test("BlockList removal accepts mapped and IPv4 spellings", () => {
+  const a = new BlockList();
+  a.addAddress("::ffff:1.2.3.4", "ipv6");
+  a.addAddress("1.2.3.4"); // canonical dedupe
+  expect(a.size).toBe(1);
+  a.removeAddress("1.2.3.4");
+  expect(a.size).toBe(0);
+  expect(a.check("::ffff:1.2.3.4", "ipv6")).toBe(false);
+
+  const b = new BlockList();
+  b.addAddress("1.2.3.4");
+  b.removeAddress("::ffff:1.2.3.4", "ipv6");
+  expect(b.size).toBe(0);
+
+  const c = new BlockList();
+  c.addRange("::ffff:10.0.0.1", "::ffff:10.0.0.10", "ipv6");
+  c.removeRange("10.0.0.1", "10.0.0.10");
+  expect(c.size).toBe(0);
+
+  const d = new BlockList();
+  d.addCIDR("::ffff:10.0.0.0/104");
+  d.removeCIDR("10.0.0.0/8");
+  expect(d.size).toBe(0);
+
+  const e = new BlockList();
+  e.addSubnet("10.0.0.0", 8);
+  e.removeSubnet("::ffff:10.0.0.0", 104, "ipv6");
+  expect(e.size).toBe(0);
 });

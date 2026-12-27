@@ -1,6 +1,7 @@
 import { expect, test } from "vite-plus/test";
 import { once } from "node:events";
-import { createNetServer, connectSocket, Socket, NetServer, nodeNet, createHttpServer, http, fs } from "./main.ts";
+import { compat, connectSocket, Socket, NetServer, nodeNet, createHttpServer, http, fs } from "./main.ts";
+import * as main from "./main.ts";
 import * as native from "../dist/index.js";
 
 test("Node TCP streams exchange data and expose connection metadata", async () => {
@@ -78,10 +79,13 @@ test("native destroy cancels an outstanding read", async () => {
 test("exported Socket/NetServer are native, Node facade stays under nodeNet", async () => {
   expect(Socket).toBe(native.net.Socket);
   expect(NetServer).toBe(native.net.NetServer);
-  expect(createNetServer).toBe(native.net.createNetServer);
+  // create* is compat-only: no top-level / own-namespace export.
+  expect("createNetServer" in main).toBe(false);
+  expect((native.net as Record<string, unknown>).createNetServer).toBeUndefined();
   expect(connectSocket).toBe(native.net.connectSocket);
   expect(nodeNet.Socket).not.toBe(Socket);
-  const server = createNetServer();
+  const server = compat.createNetServer();
+  expect(server).toBeInstanceOf(NetServer);
   const port = await server.listen(0, "127.0.0.1");
   await expect(server.listen(0, "127.0.0.1")).rejects.toThrow(/already listening/);
   expect(server.port).toBe(port);
