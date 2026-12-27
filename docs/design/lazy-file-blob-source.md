@@ -1,6 +1,6 @@
 # LazyFile and BlobSource design (proposal)
 
-Status: **Provisional design with pure reference functions**. The TypeScript and Rust URI/range references are implemented in `src/source-uri.ts` and `src/source_uri.rs`; filesystem, HTTPS, and Git adapters remain unimplemented.
+Status: **Partially implemented**. Pure TypeScript/Rust URI and range references are implemented. The Unix/Windows `FileRoot` capability, pinned native file source, and TypeScript `BlobSource` / `LazyFile` / `Io` local-file adapter are implemented in PR #7. HTTPS and Git HTTPS adapters, full resource/cancellation policies, and a Rust async trait abstraction remain unimplemented.
 
 ## Decision
 
@@ -116,13 +116,13 @@ export interface Io {
   close(): Promise<void>;
 }
 
-export declare function createIo(options: IoOptions): Io;
+export declare function createIo(options: IoOptions): Io;\n\n// Local Node adapter supplied by PR #7:\nexport class RootedFileCapability implements FileCapability {\n  constructor(root: import(\"../main.ts\").FileRoot);\n}
 ```
 
 ### Semantics
 
 - `io.file(uri)` parses and validates the URI and returns a handle. It does not open the resource or read bytes.
-- The first `stat()` or read opens the selected capability. Opening is lazy and may fail asynchronously.
+- The first `stat()` or read opens the selected capability. Opening is lazy and may fail asynchronously. The `RootedFileCapability` adapter maps absolute `file:` URIs to paths beneath an explicitly supplied `FileRoot`, opens one native file handle, and performs subsequent ranges against that handle.
 - `size` is a metadata cache/hint, not an operation that triggers I/O. It is `undefined` until known.
 - `slice()` creates a range view and performs no I/O. Positive offsets can be represented immediately. Negative offsets follow Blob-style semantics and are resolved against size when metadata is available; a read of such a view may therefore perform `stat()` first.
 - `stream()` returns a stream immediately; source opening occurs lazily as the stream is pulled. Errors surface as stream errors, never as clean EOF.
