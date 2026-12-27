@@ -3,8 +3,7 @@
 //! Run: `cargo run --example net_server` (PORT env, default 3000).
 
 use alloy_net::middleware::{CorsOptions, SecureHeadersOptions, cors, logger, secure_headers};
-use alloy_net::net::{Context, Error, Next};
-use alloy_net::Server;
+use alloy_net::net::{Context, Error, Next, Stack};
 use serde_json::json;
 
 #[derive(Default)]
@@ -14,7 +13,7 @@ struct Env {
 
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
-    let app = Server::new();
+    let app = Stack::new();
     // Built-in middleware are Endo values: compose a stack, register
     // it as one layer. First in the listing is outermost.
     let stack = logger(|line| eprintln!("{line}"))
