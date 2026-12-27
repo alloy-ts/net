@@ -583,7 +583,7 @@ mod tests {
         assert!(!outside_path.join("overwrite").exists());
         assert_eq!(std::fs::read(outside_path.join("secret")).unwrap(), b"secret");
 
-        std::fs::remove_file(root_path.join("parent-link")).unwrap();
+        std::fs::remove_dir(root_path.join("parent-link")).unwrap();
         std::fs::remove_dir_all(root_path).unwrap();
         std::fs::remove_dir_all(outside_path).unwrap();
     }
