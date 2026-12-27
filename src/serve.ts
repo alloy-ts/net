@@ -258,6 +258,8 @@ export class Server extends NativeServer {
       basePathMethod.call(this.#current, "/"),
     );
     const server = this;
+    let lastPath = "/";
+    const routeMethods = new Set(["get", "post", "put", "delete", "patch", "head", "options", "query", "all"]);
     const kinds: Record<string, ImperativeKind> = {
       get: "route", post: "route", put: "route", delete: "route",
       patch: "route", head: "route", options: "route", query: "route",
@@ -280,11 +282,26 @@ export class Server extends NativeServer {
           }
           const kind = kinds[name];
           if (kind !== undefined) {
+            const previousPath = lastPath;
+            const nextPath =
+              routeMethods.has(name) && typeof args[0] === "string"
+                ? args[0]
+                : name === "use"
+                  ? typeof args[0] === "string" ? args[0] : "*"
+                  : name === "on"
+                    ? Array.isArray(args[1]) ? String(args[1].at(-1) ?? previousPath) : String(args[1] ?? previousPath)
+                    : previousPath;
             server.#record(kind, (stack) => {
               const scoped = prefixes.reduce((current, prefix) => current.basePath(prefix), stack);
               const method = (scoped as unknown as Record<string, (...values: unknown[]) => unknown>)[name];
+              // Rehydrate the view-local implicit path when a chained
+              // registration omits its path after a generation swap.
+              if (routeMethods.has(name) && typeof args[0] !== "string") {
+                (scoped as unknown as { get(path: string): Stack }).get(previousPath);
+              }
               method.apply(scoped, args);
             });
+            lastPath = nextPath;
             return target;
           }
           const scoped = prefixes.reduce((current, prefix) => current.basePath(prefix), server.#current);
