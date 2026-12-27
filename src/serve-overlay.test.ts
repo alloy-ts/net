@@ -343,6 +343,29 @@ describe("ActiveSlot + specificity conformance", () => {
     }
   });
 
+  test("middleware registration preserves the implicit route path on stable Stack handles", async () => {
+    const server = new Server();
+    const stack = server.stack;
+    const middleware = async (_c: unknown, next: () => Promise<void>) => {
+      await next();
+    };
+
+    stack
+      .get("/chain", (c) => c.text("first"))
+      .use(middleware as never)
+      .get((c) => c.text("second"));
+
+    stack
+      .get("/chain-use-path", (c) => c.text("first"))
+      .use("/middleware-only", middleware as never)
+      .get((c) => c.text("second"));
+
+    expect(await (await server.request("/chain")).text()).toBe("first");
+    expect(await (await server.request("/chain-2")).text()).toBe("second");
+    expect(await (await server.request("/chain-use-path")).text()).toBe("first");
+    expect(await (await server.request("/chain-use-path-2")).text()).toBe("second");
+  });
+
   test("in-flight request drains on old generation incl. stream", async () => {
     let release!: () => void;
     const gate = new Promise<void>((res) => {
