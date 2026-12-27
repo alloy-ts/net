@@ -1,6 +1,6 @@
 # LazyFile and BlobSource design (proposal)
 
-Status: **Provisional design with pure reference functions**. The TypeScript and Rust URI/range references are implemented in `src/source-uri.ts` and `src/source_uri.rs`; filesystem, HTTPS, and Git adapters remain unimplemented.
+Status: **Provisional design with pure reference functions and an initial rooted local adapter**. The TypeScript and Rust URI/range references are implemented in `src/source-uri.ts` and `src/source_uri.rs`; the rooted local adapter is implemented for Unix and Windows in `src/fs/rooted.rs` and `src/fs/rooted_windows.rs`, with the JS LazyFile views in `src/lazy-file.ts`. HTTPS and Git adapters remain unimplemented.
 
 ## Decision
 
@@ -305,7 +305,7 @@ For example, `file.slice(100, 500).slice(10, 20)` denotes original bytes `[110, 
 - Enforce per-file and aggregate read limits.
 - Do not infer access from the `file:` scheme.
 
-The separate N-API `RootedFs` capability is implemented on Unix in `src/fs/rooted.rs`. It retains an opened directory descriptor and performs descriptor-relative reads, atomic writes, and unlink operations with no-follow resolution. Its adversarial tests cover traversal and symlink escape cases. It is not yet a `FileCapability` adapter for `LazyFile`; the HTTPS and Git adapters are also still unimplemented. Non-Unix builds expose a fail-closed stub until a handle-relative implementation is available.
+`RootedFs` is implemented on Unix and Windows. Unix uses pinned directory descriptors with openat/renameat/unlinkat; Windows uses NtCreateFile relative to pinned directory handles with OBJ_DONT_REPARSE and FILE_OPEN_REPARSE_POINT, plus handle-relative rename/disposition. RootedFs.open() returns a pinned RootedFile handle for metadata, bounded range reads, streaming, and close. `createIo({ file: rootedFs })` maps file: URIs under the granted root and creates lazy range views backed by that handle. Other platforms fail closed. HTTPS and Git adapters remain unimplemented. The local adapter's current consistency guarantee is handle identity after open; in-place writes to the same inode may still be observed by later range reads.
 
 ### HTTPS
 
