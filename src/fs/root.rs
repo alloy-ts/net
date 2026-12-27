@@ -12,7 +12,7 @@
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[cfg(unix)]
 mod imp {
@@ -24,6 +24,7 @@ mod imp {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::OpenOptionsExt;
     use std::sync::Arc;
+    use std::path::PathBuf;
 
     const DIR_FLAGS: i32 = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW;
     const FILE_FLAGS: i32 = libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
