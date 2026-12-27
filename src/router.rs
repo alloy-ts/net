@@ -17,6 +17,7 @@ use regex::Regex;
 
 const MAX_ROUTE_PATTERN_BYTES: usize = 4096;
 const MAX_COMPILED_PATTERN_BYTES: usize = 16 * 1024;
+const MAX_COMPILED_ROUTES: usize = 8192;
 
 #[derive(Debug)]
 pub struct UnsupportedPath {
@@ -109,8 +110,15 @@ impl<T: Clone> Router<T> for RegExpRouter<T> {
     }
 
     fn add(&mut self, method: &str, path: &str, handler: T) -> Result<(), UnsupportedPath> {
+        if path.len() > MAX_ROUTE_PATTERN_BYTES {
+            return Err(UnsupportedPath { path: path.to_owned() });
+        }
+        let patterns = expand_optional(path);
+        if self.routes.len().saturating_add(patterns.len()) > MAX_COMPILED_ROUTES {
+            return Err(UnsupportedPath { path: path.to_owned() });
+        }
         let verb = method.to_ascii_uppercase();
-        for pattern in expand_optional(path) {
+        for pattern in patterns {
             let validator = self.validators.entry(verb.clone()).or_default();
             validator.insert(&pattern)?;
             let compiled = compile(&pattern).map_err(|_| UnsupportedPath {
@@ -223,8 +231,12 @@ impl<T: Clone> Router<T> for TrieRouter<T> {
         if path.len() > MAX_ROUTE_PATTERN_BYTES {
             return Err(UnsupportedPath { path: path.to_owned() });
         }
+        let patterns = expand_optional(path);
+        if self.index.saturating_add(patterns.len()) > MAX_COMPILED_ROUTES {
+            return Err(UnsupportedPath { path: path.to_owned() });
+        }
         let verb = method.to_ascii_uppercase();
-        for pattern in expand_optional(path) {
+        for pattern in patterns {
             let node = insert_trie(&mut self.root, &pattern);
             node.handlers.push(TrieHandler {
                 method: verb.clone(),
@@ -1041,6 +1053,14 @@ mod tests {
             ["later", "wild", "star"]
         );
     }
+    #[test]
+    fn rejects_route_count_over_budget_before_mutating_trie() {
+        let mut router = TrieRouter::<&str>::default();
+        router.index = super::MAX_COMPILED_ROUTES;
+        assert!(router.add("GET", "/over-budget", "nope").is_err());
+        assert_eq!(router.index, super::MAX_COMPILED_ROUTES);
+    }
+
     #[test]
     fn rejects_oversized_route_patterns() {
         let mut router = SmartRouter::default();
