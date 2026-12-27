@@ -972,7 +972,7 @@ fn web_fetch_inner(env: &Env, shared: &Arc<Shared>, args: Vec<Js>) -> Result<Js>
             let env: &Env = &owned_env;
             let resolve: Js = ctx.get(0)?;
             let reject: Js = ctx.get(1)?;
-            let signal = outer_own(signal_ref.get(env)?);
+            let signal = own(outer_signal_ref.get(env)?);
             let operation = own(operation_ref.get(env)?);
 
             let abort_signal_ref = JsRef::new(env, &signal.to_unknown())?;
@@ -981,7 +981,7 @@ fn web_fetch_inner(env: &Env, shared: &Arc<Shared>, args: Vec<Js>) -> Result<Js>
                 env.create_function_from_closure("abort", move |ctx: FunctionCallContext<'_>| {
                     let owned_env = Env::from_raw(ctx.env.raw());
                     let env: &Env = &owned_env;
-                    let signal = abort_own(signal_ref.get(env)?);
+                    let signal = own(abort_signal_ref.get(env)?);
                     let reason = get(env, signal, "reason")?;
                     let reject = own(reject_ref.get(env)?);
                     call(env, reject, undefined(env)?, vec![reason])
@@ -1008,7 +1008,7 @@ fn web_fetch_inner(env: &Env, shared: &Arc<Shared>, args: Vec<Js>) -> Result<Js>
                 env.create_function_from_closure("cleanup", move |ctx: FunctionCallContext<'_>| {
                     let owned_env = Env::from_raw(ctx.env.raw());
                     let env: &Env = &owned_env;
-                    let signal = cleanup_own(signal_ref.get(env)?);
+                    let signal = own(cleanup_signal_ref.get(env)?);
                     let abort = own(abort_ref.get(env)?);
                     call_method(
                         env,
