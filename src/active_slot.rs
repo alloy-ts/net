@@ -367,23 +367,23 @@ impl<E, C> CoreServer<E, C> {
         Err: From<ReloadError>,
         F: FnOnce(&Generation<E, C>) -> Result<(Stack<E>, Option<Arc<C>>), Err>,
     {
-        let snapshot = self.listener_snapshot();
+        // Hold the lifecycle mutex across validation, generation
+        // compilation/publication, and address update. start() reserves
+        // Binding under this same mutex, so it cannot bind from a stale
+        // listener snapshot while reload publishes a new generation.
+        let mut guard = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if matches!(
-            snapshot.state,
+            guard.state,
             LifecycleState::Binding | LifecycleState::Stopping
         ) {
             return Err(ReloadError::TransitionInProgress.into());
         }
         let next_listener =
-            Self::validate_address_patch(&snapshot, host, port).map_err(Err::from)?;
+            Self::validate_address_patch(&guard, host, port).map_err(Err::from)?;
         let version = self.slot.transact(build)?;
-        // Publish succeeded: store pre-bind address updates. Bound
-        // values are unchanged by validation, so this cannot move a
-        // live listener.
-        let mut guard = self
-            .lifecycle
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
         if guard.bound_port.is_none() {
             guard.host = next_listener.host;
             guard.configured_port = next_listener.configured_port;
