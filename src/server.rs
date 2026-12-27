@@ -1276,8 +1276,7 @@ impl Server {
             // Distinguish an omitted option from a present value of the
             // wrong JS type. Silently treating a string/boolean/object as
             // absent would bypass the public option's fail-fast validation.
-            if options.has_named_property("drainTimeoutMs")? {
-                let value = options.get_named_property::<f64>("drainTimeoutMs")?;
+            if let Some(value) = options.get_named_property::<Option<f64>>("drainTimeoutMs")? {
                 if !value.is_finite() || !(0.0..=60_000.0).contains(&value) {
                     return Err(Error::from_reason(
                         "drainTimeoutMs must be a finite number from 0 to 60000",
