@@ -993,7 +993,7 @@ impl Stack {
         self.view
             .inner
             .net
-            .set_not_found(Arc::new(JsNotFoundHandler(handler)));
+            .set_not_found(Arc::new(JsNotFoundHandler(handler.clone())));
         publish_generation_with(&self.view.inner, |config| {
             config.not_found = Some(handler.clone());
         });
@@ -1561,17 +1561,17 @@ fn store_fn_raw(_env: &Env, reference: &UserFn) -> Result<UserFn> {
     Ok(reference.clone())
 }
 
-fn borrow_fn(
-    env: &Env,
+fn borrow_fn<'env>(
+    env: &'env Env,
     reference: &UserFn,
-) -> Result<Function<CallArgs<(Unknown<'static>, Unknown<'static>)>, Unknown<'static>>> {
+) -> Result<Function<CallArgs<(Unknown<'env>, Unknown<'env>)>, Unknown<'env>>> {
     let value = reference.get(env)?;
     unsafe { Function::from_napi_value(env.raw(), value.raw()) }
 }
 
-fn function_to_unknown(
-    env: &Env,
-    function: Function<CallArgs<(Unknown<'static>, Unknown<'static>)>, Unknown<'static>>,
+fn function_to_unknown<'env>(
+    env: &'env Env,
+    function: Function<CallArgs<(Unknown<'env>, Unknown<'env>)>, Unknown<'env>>,
 ) -> Result<Unknown<'static>> {
     let raw = unsafe { ToNapiValue::to_napi_value(env.raw(), function)? };
     Ok(own(unsafe { Unknown::from_napi_value(env.raw(), raw)? }))
@@ -1858,7 +1858,7 @@ fn shared_raw_request(
         if let Some(reference) = &guard.stream_raw
             && let Ok(value) = reference.get(env)
         {
-            return Ok(value);
+            return Ok(own(value));
         }
     }
     let raw = build_raw_request(env, &req.url, &req.method, &req.headers, &req.body)?;
