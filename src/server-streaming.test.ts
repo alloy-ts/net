@@ -126,7 +126,7 @@ describe("streamed bodies", () => {
     const response = await stack.request("/sse-limit");
     expect(response.status).toBe(200);
     expect(await readAll(response.body as ReadableStream<Uint8Array>)).toBe(
-      `data: ${payload}\\n\\n`,
+      `data: ${payload}\n\n`,
     );
   });
 
