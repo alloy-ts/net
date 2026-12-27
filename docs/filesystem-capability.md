@@ -2,7 +2,7 @@
 
 ## API
 
-The native `net.FileRoot` class is an explicit filesystem authority:
+The native `net.FileRoot` class is an explicit filesystem authority. Its `openSource()` method returns a pinned native file handle used by the lazy `BlobSource` adapter:
 
 ```ts
 import { FileRoot } from "@alloy-ts/net";
@@ -30,7 +30,7 @@ All child paths are relative to the root selected at construction. The implement
 
 ## Deliberately deferred
 
-The API does not yet expose a lazy `BlobSource`, range reads, metadata validators, or recursive deletion. It also does not transparently retrofit the legacy Web-compatible `File` class. Those require separate compatibility and lifecycle work.
+The local `FileRoot` adapter now exposes a JavaScript `BlobSource` through `RootedFileCapability` and `createIo()`. It supports lazy open, pinned file identity across atomic path replacement, nested Blob-style range views, bounded streaming, and `maxBytes` enforcement for `arrayBuffer()`. HTTPS and Git HTTPS adapters, metadata identity beyond size/mtime checks, recursive deletion, and transparent retrofit of the legacy Web-compatible `File` class remain deferred.
 
 ## Adversarial test coverage
 
