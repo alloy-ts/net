@@ -638,6 +638,20 @@ mod tests {
         assert!(!token.load(Ordering::SeqCst));
     }
 
+    #[tokio::test]
+    async fn response_stream_timeout_cancels_context() {
+        let token = Arc::new(AtomicBool::new(false));
+        let source: BoxByteStream = Box::pin(futures_util::stream::pending());
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(10);
+        let mut stream = until(source, deadline, token.clone());
+
+        assert!(stream.next().await.unwrap().is_err());
+        assert!(
+            token.load(Ordering::SeqCst),
+            "a response stream timeout must cancel the request context"
+        );
+    }
+
     fn test_request() -> AxumRequest {
         AxumRequest::builder()
             .uri("/test")
