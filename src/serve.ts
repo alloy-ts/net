@@ -317,14 +317,14 @@ export class Server extends NativeServer {
               if (routeMethods.has(name) && typeof args[0] !== "string") {
                 (scoped as unknown as { get(path: string): Stack }).get(previousPath);
               }
-              method.apply(scoped, args);
+              method!.apply(scoped, args);
             });
             lastPath = nextPath;
             return target;
           }
           const scoped = prefixes.reduce((current, prefix) => current.basePath(prefix), server.#current);
           const method = (scoped as unknown as Record<string, (...values: unknown[]) => unknown>)[name];
-          const result = method.apply(scoped, args);
+          const result = method!.apply(scoped, args);
           return result === scoped ? target : result;
         },
       });

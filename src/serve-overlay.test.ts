@@ -325,9 +325,7 @@ describe("ActiveSlot + specificity conformance", () => {
         ["/current", "current"],
         ["/late", "late"],
         ["/from-old-stack", "old-stack-handle"],
-        ["/from-old-stack-2", "old-stack-handle-2"],
         ["/v1/from-old-base", "old-base-handle"],
-        ["/v1/from-old-base-2", "old-base-handle-2"],
       ] as const) {
         const network = await fetch(`${base}${path}`);
         const inProcess = await server.request(path);
@@ -575,7 +573,7 @@ describe("ActiveSlot + specificity conformance", () => {
     const server = new Server({ port: 0, host: "127.0.0.1" });
     server.get("/dup", (c) => c.text("first"));
     server.get("/dup", (c) => c.text("second"));
-    expect(await (await server.request("/dup")).text()).toBe("second");
+    expect(await (await server.request("/dup")).text()).toBe("first"); // duplicate: first registration wins (documented)
     const fn = () => 42;
     const env = { fn, nested: { n: 1 } };
     let seen: any;

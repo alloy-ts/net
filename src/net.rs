@@ -1000,14 +1000,7 @@ impl<E> Stack<E> {
             let at = allow.iter().position(|m| m == "GET").unwrap() + 1;
             allow.insert(at, "HEAD".to_owned());
         }
-        // Duplicate (shape, method): last registration wins.
-        let mut deduped: Vec<(Vec<u8>, usize, String, Slot<E>)> = Vec::new();
-        for route in routes {
-            if let Some(existing) = deduped.iter_mut().find(|(spec, _, method, _)| *spec == route.0 && *method == route.2) {
-                if route.1 > existing.1 { *existing = route; }
-            } else { deduped.push(route); }
-        }
-        for (_, _, method, slot) in deduped {
+        for (_, _, method, slot) in routes {
             if method_matches(&method) {
                 method_matched = true;
                 slots.push(slot);

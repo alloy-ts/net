@@ -280,3 +280,5 @@ ordinary `axum::Router`. A Rust host can pass it to
 `Stack::start_with_router(...)` or call
 `Stack::start_with_mcp(...)`. The JavaScript `Stack.start()`
 call does not install MCP routes.
+
+Duplicate routes: for the same pattern shape and method, the first registration wins; later duplicates are unreachable. Register a different pattern or reload with a replacement table to change a handler.
