@@ -547,3 +547,194 @@ describe("ActiveSlot + specificity conformance", () => {
     }
   });
 });
+
+describe("N-API graceful drain behavior", () => {
+  test("keeps an active request alive while it completes within the drain window", async () => {
+    let entered!: () => void;
+    let release!: () => void;
+    const handlerEntered = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const handlerGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const server = new Server({
+      port: 0,
+      host: "127.0.0.1",
+      drainTimeoutMs: 500,
+      routes: {
+        "/wait": async (c) => {
+          entered();
+          await handlerGate;
+          return c.text("drained");
+        },
+      },
+    });
+    const running = server.start();
+    try {
+      const port = await server.ready;
+      const responsePromise = fetch(`http://127.0.0.1:${port}/wait`);
+      await handlerEntered;
+
+      let stopped = false;
+      const stopping = server.stop().then(() => {
+        stopped = true;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(stopped).toBe(false);
+
+      release();
+      const response = await responsePromise;
+      expect(response.status).toBe(200);
+      expect(await response.text()).toBe("drained");
+      await stopping;
+      await running;
+      expect(server.listening).toBe(false);
+    } finally {
+      release();
+      await server.stop();
+      await running;
+    }
+  });
+
+  test("force-closes an active request when the N-API drain deadline expires", async () => {
+    let entered!: () => void;
+    const handlerEntered = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const server = new Server({
+      port: 0,
+      host: "127.0.0.1",
+      drainTimeoutMs: 60,
+      routes: {
+        "/wait": async () => {
+          entered();
+          await new Promise<void>(() => {});
+          return new Response("unreachable");
+        },
+      },
+    });
+    const running = server.start();
+    let requestOutcome: Promise<Response | Error> | undefined;
+    try {
+      const port = await server.ready;
+      requestOutcome = fetch(`http://127.0.0.1:${port}/wait`).then(
+        (response) => response,
+        (error: unknown) => error as Error,
+      );
+      await handlerEntered;
+
+      const started = Date.now();
+      await server.stop();
+      expect(Date.now() - started).toBeGreaterThanOrEqual(40);
+      await running;
+      expect(server.listening).toBe(false);
+
+      const outcome = await requestOutcome;
+      if (outcome instanceof globalThis.Response) {
+        expect(outcome.status).not.toBe(200);
+      } else {
+        expect(outcome).toBeInstanceOf(Error);
+      }
+    } finally {
+      await server.stop();
+      await running;
+    }
+  });
+
+  test("zero N-API drain timeout skips the graceful wait and closes active requests", async () => {
+    let entered!: () => void;
+    const handlerEntered = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const server = new Server({
+      port: 0,
+      host: "127.0.0.1",
+      drainTimeoutMs: 0,
+      routes: {
+        "/wait": async () => {
+          entered();
+          await new Promise<void>(() => {});
+          return new Response("unreachable");
+        },
+      },
+    });
+    const running = server.start();
+    let requestOutcome: Promise<Response | Error> | undefined;
+    try {
+      const port = await server.ready;
+      requestOutcome = fetch(`http://127.0.0.1:${port}/wait`).then(
+        (response) => response,
+        (error: unknown) => error as Error,
+      );
+      await handlerEntered;
+
+      const started = Date.now();
+      await server.stop();
+      expect(Date.now() - started).toBeLessThan(500);
+      await running;
+      expect(server.listening).toBe(false);
+
+      const outcome = await requestOutcome;
+      if (outcome instanceof globalThis.Response) {
+        expect(outcome.status).not.toBe(200);
+      } else {
+        expect(outcome).toBeInstanceOf(Error);
+      }
+    } finally {
+      await server.stop();
+      await running;
+    }
+  });
+  test("aborts c.signal when the HTTP client disconnects before the handler responds", async () => {
+    let entered!: () => void;
+    let aborted!: () => void;
+    const handlerEntered = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const signalAborted = new Promise<void>((resolve) => {
+      aborted = resolve;
+    });
+    let observedAbort = false;
+    const server = new Server({
+      port: 0,
+      host: "127.0.0.1",
+      routes: {
+        "/wait": async (c) => {
+          c.signal.addEventListener(
+            "abort",
+            () => {
+              observedAbort = true;
+              aborted();
+            },
+            { once: true },
+          );
+          entered();
+          await new Promise<void>((resolve) =>
+            c.signal.addEventListener("abort", () => resolve(), { once: true }),
+          );
+          return c.text("late");
+        },
+      },
+    });
+    const running = server.start();
+    try {
+      const port = await server.ready;
+      const controller = new AbortController();
+      const request = fetch("http://127.0.0.1:" + port + "/wait", { signal: controller.signal });
+      await handlerEntered;
+      controller.abort();
+      await expect(request).rejects.toThrow();
+      await Promise.race([
+        signalAborted,
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error("framework signal was not aborted")), 1000),
+        ),
+      ]);
+      expect(observedAbort).toBe(true);
+    } finally {
+      await server.stop();
+      await running;
+    }
+  });
+});
