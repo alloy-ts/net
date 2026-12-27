@@ -2637,7 +2637,6 @@ fn dispatch_prepared(
         }
     }
     let inner = server.view.inner.clone();
-    let env_value = env_value.unwrap_or(Value::Null);
     let promise = env.spawn_future_with_callback(
         async move { dispatch_inner(inner, prepared, env_value, execution).await },
         finish_wire,
@@ -2669,7 +2668,7 @@ struct Wire {
 async fn dispatch_inner(
     inner: Arc<Inner>,
     prepared: Prepared,
-    env_value: Value,
+    env_value: Option<JsRef>,
     execution: Option<JsRef>,
 ) -> Result<Wire> {
     let head = prepared.method.eq_ignore_ascii_case("HEAD");
