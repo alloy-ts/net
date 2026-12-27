@@ -322,7 +322,7 @@ describe("ActiveSlot + specificity conformance", () => {
 
   test("failed imperative registration is not replayed by later reloads", () => {
     const server = new Server();
-    expect(() => server.get("/bad", undefined as never)).toThrow();
+    expect(() => server.get("/bad", new Response("not a handler") as never)).toThrow();
     expect(() => server.reload({ timeoutMs: 1 })).not.toThrow();
   });
 
