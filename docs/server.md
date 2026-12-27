@@ -176,8 +176,9 @@ Semantics:
   shutdown before aborting remaining connections. It defaults to
   2000 ms, accepts 0–60000 ms (zero means no extra grace period), and is fixed at Server construction
   (reload cannot change listener lifecycle policy). The native Rust
-  adapter exposes the equivalent `Server::drain_timeout(Duration)`
-  builder.
+  adapter exposes `Server::drain_timeout(Duration)` with the same
+  default, but the Rust builder accepts any `Duration`; the 60-second
+  maximum is specific to the JavaScript option.
 - Option validation is fail-fast: unknown keys throw, deferred
   keys (`websocket`/`idleTimeout`/`tls`/`unix`) throw,
   `host`+`hostname` conflict throws, `timeoutMs` must be finite
