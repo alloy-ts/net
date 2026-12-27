@@ -188,12 +188,15 @@ impl JsRef {
             std::mem::forget(inner);
             return Ok(());
         }
+        // Suppress JsRefInner::drop before the first N-API release attempt.
+        // If either N-API operation fails, running Drop here would retry the
+        // same release and could unref/delete an already-released napi_ref.
+        let inner = std::mem::ManuallyDrop::new(inner);
         let mut count = 0;
         check_status!(unsafe { sys::napi_reference_unref(env.raw(), inner.inner, &mut count) })?;
         if count == 0 {
             check_status!(unsafe { sys::napi_delete_reference(env.raw(), inner.inner) })?;
         }
-        std::mem::forget(inner);
         Ok(())
     }
 }
