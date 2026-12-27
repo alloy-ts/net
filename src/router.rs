@@ -220,6 +220,9 @@ impl<T: Clone> Router<T> for TrieRouter<T> {
     }
 
     fn add(&mut self, method: &str, path: &str, handler: T) -> Result<(), UnsupportedPath> {
+        if path.len() > MAX_ROUTE_PATTERN_BYTES {
+            return Err(UnsupportedPath { path: path.to_owned() });
+        }
         let verb = method.to_ascii_uppercase();
         for pattern in expand_optional(path) {
             let node = insert_trie(&mut self.root, &pattern);
