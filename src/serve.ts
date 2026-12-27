@@ -247,6 +247,7 @@ export class Server extends NativeServer {
 
   /** Stable Stack-compatible handle; old references delegate to this Server's current generation. */
   #stackView(prefixes: string[]): Stack {
+    const target = prefixes.reduce((current, prefix) => current.basePath(prefix), this.#current);
     const server = this;
     const kinds: Record<string, ImperativeKind> = {
       get: "route", post: "route", put: "route", delete: "route",
@@ -254,31 +255,37 @@ export class Server extends NativeServer {
       all: "route", on: "route", route: "route", mount: "route",
       use: "middleware", notFound: "notFound", onError: "error",
     };
-    let proxy: Stack;
-    proxy = new Proxy(this.#current, {
-      get(_target, property) {
-        const key = String(property);
-        if (key === "constructor") return net.Stack;
-        if (key === "basePath") {
-          return (path: string) => server.#stackView([...prefixes, path]);
-        }
-        const kind = kinds[key];
-        if (kind !== undefined) {
-          return (...args: unknown[]) => {
+    // Decorate a real N-API Stack instance rather than returning a Proxy:
+    // native ClassInstance arguments (for route/mount) must remain unwrap-able.
+    const prototype = Object.getPrototypeOf(target) as object;
+    for (const name of Object.getOwnPropertyNames(prototype)) {
+      if (name === "constructor") continue;
+      const descriptor = Object.getOwnPropertyDescriptor(prototype, name);
+      if (typeof descriptor?.value !== "function") continue;
+      Object.defineProperty(target, name, {
+        configurable: true,
+        writable: true,
+        value: (...args: unknown[]) => {
+          if (name === "basePath") {
+            return server.#stackView([...prefixes, String(args[0])]);
+          }
+          const kind = kinds[name];
+          if (kind !== undefined) {
             server.#record(kind, (stack) => {
               const scoped = prefixes.reduce((current, prefix) => current.basePath(prefix), stack);
-              const method = (scoped as unknown as Record<string, (...values: unknown[]) => unknown>)[key];
+              const method = (scoped as unknown as Record<string, (...values: unknown[]) => unknown>)[name];
               method.apply(scoped, args);
             });
-            return proxy;
-          };
-        }
-        const scoped = prefixes.reduce((current, prefix) => current.basePath(prefix), server.#current);
-        const value = Reflect.get(scoped, property, scoped);
-        return typeof value === "function" ? value.bind(scoped) : value;
-      },
-    });
-    return proxy;
+            return target;
+          }
+          const scoped = prefixes.reduce((current, prefix) => current.basePath(prefix), server.#current);
+          const method = (scoped as unknown as Record<string, (...values: unknown[]) => unknown>)[name];
+          const result = method.apply(scoped, args);
+          return result === scoped ? target : result;
+        },
+      });
+    }
+    return target;
   }
 
   /** Stable delegating handle; registrations always target the latest generation. */
