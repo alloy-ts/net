@@ -190,8 +190,10 @@ impl<E: Send + Sync + 'static> Server<E> {
         &self,
         shutdown: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> std::io::Result<()> {
-        let snapshot = self.core.listener_snapshot();
-        {
+        // Snapshot and reserve Binding under one lifecycle lock. A
+        // reload cannot update the configured address between these
+        // operations and leave this bind using a stale host/port.
+        let snapshot = {
             let mut guard = self
                 .core
                 .lifecycle
@@ -204,7 +206,8 @@ impl<E: Send + Sync + 'static> Server<E> {
                 ));
             }
             guard.state = LifecycleState::Binding;
-        }
+            guard.clone()
+        };
         let listener =
             match tokio::net::TcpListener::bind((snapshot.host.as_str(), snapshot.configured_port))
                 .await
