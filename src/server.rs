@@ -982,7 +982,7 @@ impl Stack {
         self.view
             .inner
             .net
-            .set_not_found(Arc::new(JsNotFoundHandler(handler)));
+            .set_not_found(Arc::new(JsNotFoundHandler(handler.clone())));
         publish_generation_with(&self.view.inner, |config| {
             config.not_found = Some(handler.clone());
         });
@@ -1589,17 +1589,17 @@ fn store_fn_raw(_env: &Env, reference: &UserFn) -> Result<UserFn> {
     Ok(reference.clone())
 }
 
-fn borrow_fn(
-    env: &Env,
-    reference: &UserFn,
-) -> Result<Function<CallArgs<(Unknown<'static>, Unknown<'static>)>, Unknown<'static>>> {
+fn borrow_fn<'a>(
+    env: &'a Env,
+    reference: &'a UserFn,
+) -> Result<Function<'a, CallArgs<(Unknown<'static>, Unknown<'static>)>, Unknown<'static>>> {
     let value = reference.get(env)?;
     unsafe { Function::from_napi_value(env.raw(), value.raw()) }
 }
 
-fn function_to_unknown(
-    env: &Env,
-    function: Function<CallArgs<(Unknown<'static>, Unknown<'static>)>, Unknown<'static>>,
+fn function_to_unknown<'a>(
+    env: &'a Env,
+    function: Function<'a, CallArgs<(Unknown<'static>, Unknown<'static>)>, Unknown<'static>>,
 ) -> Result<Unknown<'static>> {
     let raw = unsafe { ToNapiValue::to_napi_value(env.raw(), function)? };
     Ok(own(unsafe { Unknown::from_napi_value(env.raw(), raw)? }))
@@ -1890,7 +1890,7 @@ fn shared_raw_request(
         if let Some(reference) = &guard.stream_raw
             && let Ok(value) = reference.get(env)
         {
-            return Ok(value);
+            return Ok(own(value));
         }
     }
     let raw = build_raw_request(env, &req.url, &req.method, &req.headers, &req.body)?;
@@ -3414,7 +3414,8 @@ async fn axum_dispatch(
             MAX_BODY_BYTES as usize,
         )),
     };
-    let wire = match dispatch_inner(inner.clone(), prepared, inner.env.lock_recover().clone(), None).await {
+    let env_value = inner.env.lock_recover().clone();
+    let wire = match dispatch_inner(inner.clone(), prepared, env_value, None).await {
         Ok(wire) => wire,
         Err(_) => return axum_error(StatusCode::INTERNAL_SERVER_ERROR),
     };
