@@ -94,8 +94,13 @@ test("NON_PUBLIC_RANGES + isGlobalUnicast SSRF deny set", () => {
   expect(BlockList.NON_PUBLIC_RANGES).toContain("0.0.0.0/8");
   expect(BlockList.NON_PUBLIC_RANGES).toContain("100.64.0.0/10");
   expect(BlockList.NON_PUBLIC_RANGES).toContain("64:ff9b::/96");
+  for (const cidr of ["::/96","192.88.99.0/24","100:0:0:1::/64","2001:10::/28","2001:2::/48","2001:20::/28","2001:30::/28"]) {
+    expect(BlockList.NON_PUBLIC_RANGES).toContain(cidr);
+  }
+  // Mapped judged by embedded IPv4, no blanket ::ffff:0:0/96 entry.
+  expect(BlockList.NON_PUBLIC_RANGES).not.toContain("::ffff:0:0/96");
   expect(Object.isFrozen(BlockList.NON_PUBLIC_RANGES)).toBe(true);
-  for (const ip of ["0.0.0.1", "100.64.0.1", "::", "::ffff:127.0.0.1", "169.254.169.254"]) {
+  for (const ip of ["0.0.0.1", "100.64.0.1", "::", "::127.0.0.1", "::ffff:127.0.0.1", "169.254.169.254", "192.88.99.1", "100:0:0:1::1", "2001:10::1", "2001:2::1", "2001:20::1", "2001:30::1"]) {
     expect(isGlobalUnicast(ip)).toBe(false);
   }
   // NAT64 / 6to4 embed an IPv4 a gateway would translate to:
@@ -111,6 +116,7 @@ test("NON_PUBLIC_RANGES + isGlobalUnicast SSRF deny set", () => {
     expect(isGlobalUnicast(ip)).toBe(false);
   }
   expect(isGlobalUnicast("8.8.8.8")).toBe(true);
+  expect(isGlobalUnicast("::ffff:8.8.8.8")).toBe(true);
   expect(isGlobalUnicast("bogus")).toBe(false);
 });
 
