@@ -2,7 +2,8 @@ import { afterEach, beforeEach, describe, expect, test } from "vite-plus/test";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FileRoot } from "../main.ts";
+import { FileRoot, RootedFileCapability, createIo } from "../main.ts";
+import { pathToFileURL } from "node:url";
 
 let dir: string;
 beforeEach(async () => {
@@ -54,6 +55,24 @@ if (process.platform !== "win32") {
       await root.removeFile("delete-link");
       expect(await readFile(join(outsidePath, "secret.txt"), "utf8")).toBe("secret");
       await expect(root.read("delete-link")).rejects.toThrow();
+    });
+
+    test("opens lazily and keeps a pinned file handle across atomic path replacement", async () => {
+      const root = new FileRoot(dir);
+      await root.write("source.bin", "original-content");
+      const io = createIo({ file: new RootedFileCapability(root) });
+      const file = io.file(pathToFileURL(join(dir, "source.bin")));
+      expect(file.size).toBeUndefined();
+
+      const stat = await file.stat();
+      expect(stat.size).toBe("original-content".length);
+      expect(file.size).toBe("original-content".length);
+
+      const nested = file.slice(2, 12).slice(1, 5);
+      await root.write("source.bin", "replacement");
+      expect(await nested.text()).toBe("igin");
+      await io.close();
+      await expect(file.text()).rejects.toThrow(/closed/);
     });
 
     test("does not grant authority to the legacy path-based File", async () => {
