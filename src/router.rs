@@ -1069,10 +1069,15 @@ mod tests {
     }
 
     #[test]
-    fn rejects_oversized_route_patterns() {
+    fn rejects_oversized_route_patterns_without_disabling_existing_routes() {
         let mut router = SmartRouter::default();
+        router.add("GET", "/healthy", "healthy").unwrap();
         let oversized = format!("/x/{}", "a".repeat(super::MAX_ROUTE_PATTERN_BYTES));
         assert!(router.add("GET", &oversized, "too-large").is_err());
+        assert_eq!(router.active(), "RegExpRouter");
+        assert_eq!(router.match_route("GET", "/healthy")[0].handler, "healthy");
+        router.add("GET", "/still-healthy", "later").unwrap();
+        assert_eq!(router.match_route("GET", "/still-healthy")[0].handler, "later");
     }
 
     #[test]
