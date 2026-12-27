@@ -700,6 +700,32 @@ impl FileRoot {
             .map_err(|error| napi::Error::from_reason(format!("cannot open filesystem root: {error}")))
     }
 
+    /// Canonical path selected when this capability was opened.
+    #[napi(getter, js_name = "rootPath")]
+    pub fn root_path(&self) -> String {
+        self.inner.root_path().to_string_lossy().into_owned()
+    }
+
+    /// Open a stable file handle for lazy metadata and range reads.
+    #[napi(js_name = "openSource")]
+    pub async fn open_source(&self, relative_path: String) -> napi::Result<FileRootSource> {
+        let root = self.inner.clone();
+        let file = tokio::task::spawn_blocking(move || root.open_read(relative_path))
+            .await
+            .map_err(|error| napi::Error::from_reason(format!("filesystem task failed: {error}")))?
+            .map_err(|error| napi::Error::from_reason(format!("rooted source open failed: {error}")))?;
+        let metadata = file.metadata()
+            .map_err(|error| napi::Error::from_reason(format!("rooted source metadata failed: {error}")))?;
+        let last_modified = metadata.modified().ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_secs_f64() * 1000.0);
+        Ok(FileRootSource {
+            file: std::sync::Arc::new(std::sync::Mutex::new(Some(file))),
+            size: metadata.len(),
+            last_modified,
+        })
+    }
+
     /// Read a regular file beneath the root. Symlink traversal is rejected.
     #[napi]
     pub async fn read(&self, relative_path: String) -> napi::Result<Buffer> {
@@ -800,5 +826,83 @@ impl FileRoot {
             .await
             .map_err(|error| napi::Error::from_reason(format!("filesystem task failed: {error}")))?
             .map_err(|error| napi::Error::from_reason(format!("rooted remove failed: {error}")))
+    }
+}
+
+/// Metadata for a file handle opened through FileRoot.
+#[napi(object, namespace = "net")]
+pub struct FileRootSourceStat {
+    pub size: f64,
+    pub last_modified: Option<f64>,
+}
+
+/// A stable, already-opened regular-file source. The handle pins the opened
+/// file identity across later path replacement; range reads never reopen the
+/// mutable pathname.
+#[napi(namespace = "net")]
+pub struct FileRootSource {
+    file: std::sync::Arc<std::sync::Mutex<Option<std::fs::File>>>,
+    size: u64,
+    last_modified: Option<f64>,
+}
+
+#[napi(namespace = "net")]
+impl FileRootSource {
+    #[napi]
+    pub fn stat(&self) -> FileRootSourceStat {
+        FileRootSourceStat {
+            size: self.size as f64,
+            last_modified: self.last_modified,
+        }
+    }
+
+    /// Read a half-open byte range as a backpressured stream of <=64 KiB chunks.
+    #[napi]
+    pub fn stream<'env>(&self, start: f64, end: f64, env: &'env Env) -> napi::Result<ReadableStream<'env, Buffer>> {
+        use futures::StreamExt;
+        if !start.is_finite() || !end.is_finite() || start.fract() != 0.0 || end.fract() != 0.0
+            || start < 0.0 || end < start || end > self.size as f64
+            || start > 9_007_199_254_740_991.0 || end > 9_007_199_254_740_991.0
+        {
+            return Err(napi::Error::from_reason("invalid rooted source byte range"));
+        }
+        let file = self.file.clone();
+        let stream = futures::stream::try_unfold(
+            (file, start as u64, end as u64),
+            |(file, position, end)| async move {
+                if position >= end { return Ok(None); }
+                let remaining = (end - position).min(65536) as usize;
+                let file_for_read = file.clone();
+                let (bytes, count) = tokio::task::spawn_blocking(move || {
+                    use std::io::{Read, Seek, SeekFrom};
+                    let mut guard = file_for_read.lock().map_err(|_| std::io::Error::new(
+                        std::io::ErrorKind::Other, "rooted source lock poisoned"
+                    ))?;
+                    let handle = guard.as_mut().ok_or_else(|| std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe, "rooted source is closed"
+                    ))?;
+                    handle.seek(SeekFrom::Start(position))?;
+                    let mut bytes = vec![0; remaining];
+                    let count = handle.read(&mut bytes)?;
+                    bytes.truncate(count);
+                    Ok::<_, std::io::Error>((bytes, count))
+                }).await.map_err(|error| napi::Error::from_reason(format!("filesystem task failed: {error}")))?
+                  .map_err(|error| napi::Error::from_reason(format!("rooted source range read failed: {error}")))?;
+                if count == 0 {
+                    return Err(napi::Error::from_reason("rooted source ended before the requested range"));
+                }
+                Ok(Some((Buffer::from(bytes), (file, position + count as u64, end))))
+            },
+        ).boxed();
+        ReadableStream::new(env, stream)
+    }
+
+    /// Close the source. Existing streams stop on their next pull.
+    #[napi]
+    pub fn close(&self) -> napi::Result<()> {
+        let mut guard = self.file.lock()
+            .map_err(|_| napi::Error::from_reason("rooted source lock poisoned"))?;
+        guard.take();
+        Ok(())
     }
 }
