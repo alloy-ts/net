@@ -244,9 +244,44 @@ export class Server extends NativeServer {
     this.#ready.catch(() => undefined);
   }
 
-  /** Current stack snapshot builder; identity changes on reload. */
+  /** Stable Stack-compatible handle; old references delegate to this Server's current generation. */
+  #stackView(prefixes: string[]): Stack {
+    const server = this;
+    const kinds: Record<string, ImperativeKind> = {
+      get: "route", post: "route", put: "route", delete: "route",
+      patch: "route", head: "route", options: "route", query: "route",
+      all: "route", on: "route", route: "route",
+      use: "middleware", notFound: "notFound", onError: "error",
+    };
+    let proxy: Stack;
+    proxy = new Proxy(this.#current, {
+      get(_target, property) {
+        const key = String(property);
+        if (key === "basePath") {
+          return (path: string) => server.#stackView([...prefixes, path]);
+        }
+        const kind = kinds[key];
+        if (kind !== undefined) {
+          return (...args: unknown[]) => {
+            server.#record(kind, (stack) => {
+              const scoped = prefixes.reduce((current, prefix) => current.basePath(prefix), stack);
+              const method = (scoped as unknown as Record<string, (...values: unknown[]) => unknown>)[key];
+              method.apply(scoped, args);
+            });
+            return proxy;
+          };
+        }
+        const scoped = prefixes.reduce((current, prefix) => current.basePath(prefix), server.#current);
+        const value = Reflect.get(scoped, property, scoped);
+        return typeof value === "function" ? value.bind(scoped) : value;
+      },
+    });
+    return proxy;
+  }
+
+  /** Stable delegating handle; registrations always target the latest generation. */
   get stack(): Stack {
-    return this.#current;
+    return this.#stackView([]);
   }
 
   override get version(): bigint {
@@ -254,8 +289,11 @@ export class Server extends NativeServer {
   }
 
   #record(kind: ImperativeKind, apply: (stack: Stack) => void): this {
-    this.#imperative.push({ kind, apply });
     apply(this.#current);
+    // The native listener owns a distinct ActiveSlot. Publish every
+    // imperative registration into that slot, not only into this builder.
+    (this as unknown as { replaceStack(stack: Stack): number }).replaceStack(this.#current);
+    this.#imperative.push({ kind, apply });
     return this;
   }
 
@@ -296,29 +334,9 @@ export class Server extends NativeServer {
     return this.#record("route", (stack) => stack.route(path, sub));
   }
 
-  /** Prefixed Stack view, not a Server: no listener is manufactured.
-   * Registrations on the view are imperative entries of this server
-   * and survive reload on Keep. */
+  /** Prefixed stable Stack view; captured views survive reload. */
   basePath(path: string): Stack {
-    const view = this.#current.basePath(path);
-    const kinds: Record<string, ImperativeKind> = {
-      get: "route", post: "route", put: "route", delete: "route",
-      patch: "route", head: "route", options: "route", query: "route",
-      all: "route", on: "route", route: "route",
-      use: "middleware", notFound: "notFound", onError: "error",
-    };
-    for (const [method, kind] of Object.entries(kinds)) {
-      const original = (view as unknown as Record<string, Function>)[method]!.bind(view);
-      (view as unknown as Record<string, Function>)[method] = (...args: unknown[]) => {
-        this.#imperative.push({
-          kind,
-          apply: (stack) =>
-            (stack.basePath(path) as unknown as Record<string, Function>)[method]!(...args),
-        });
-        return original(...args);
-      };
-    }
-    return view;
+    return this.#stackView([path]);
   }
 
   notFound(...args: Parameters<Stack["notFound"]>): this {
