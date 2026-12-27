@@ -16,6 +16,7 @@ pub mod net;
 pub mod overlay;
 pub mod router;
 pub mod sse;
+pub mod source_uri;
 
 #[cfg(target_arch = "wasm32")]
 pub mod worker;
