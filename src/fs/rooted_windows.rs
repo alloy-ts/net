@@ -292,16 +292,21 @@ impl Root {
         } else {
             self.directory.try_clone()?
         };
-        for component in &parts[..parts.len() - 1] {
+        let read_access =
+            FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+        let write_access = read_access | FILE_ADD_FILE | FILE_DELETE_CHILD;
+        for (index, component) in parts[..parts.len() - 1].iter().enumerate() {
+            // Only the final parent needs create/replace rights. Earlier
+            // ancestors are traversal handles and may be read-only.
+            let access = if index + 1 == parts.len() - 1 {
+                write_access
+            } else {
+                read_access
+            };
             let next = open_relative(
                 &current,
                 component,
-                FILE_LIST_DIRECTORY
-                    | FILE_TRAVERSE
-                    | FILE_ADD_FILE
-                    | FILE_DELETE_CHILD
-                    | FILE_READ_ATTRIBUTES
-                    | SYNCHRONIZE,
+                access,
                 FILE_OPEN,
                 FILE_DIRECTORY_FILE,
                 0,
