@@ -379,7 +379,7 @@ async fn dispatch<E: Send + Sync + 'static>(
         builder = builder.header(name, value);
     }
     if head && status != StatusCode::NO_CONTENT && status != StatusCode::NOT_MODIFIED
-        && let Some(length) = declared_length.or(response.head_content_length)
+        && let Some(length) = head_content_length(declared_length, response.head_content_length)
     {
         builder = builder.header(axum::http::header::CONTENT_LENGTH, length.to_string());
     }
@@ -397,6 +397,12 @@ async fn dispatch<E: Send + Sync + 'static>(
     builder
         .body(body)
         .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR))
+}
+
+/// A HEAD response may advertise a length only when the GET
+/// representation length is known; unknown is not the same as zero.
+fn head_content_length(explicit: Option<usize>, computed: Option<usize>) -> Option<usize> {
+    explicit.or(computed)
 }
 
 /// Whether the request declares a body larger than the cap.
@@ -456,6 +462,14 @@ mod tests {
 
     fn text(body: &'static str) -> impl Handler<()> {
         move |c: Context<()>, _n: Next<()>| async move { Ok(c.text(body, 200)) }
+    }
+
+    #[test]
+    fn head_length_does_not_invent_zero_for_unknown_streams() {
+        assert_eq!(head_content_length(None, None), None);
+        assert_eq!(head_content_length(Some(0), None), Some(0));
+        assert_eq!(head_content_length(None, Some(12)), Some(12));
+        assert_eq!(head_content_length(Some(8), Some(12)), Some(8));
     }
 
     #[tokio::test]
