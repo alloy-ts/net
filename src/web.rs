@@ -533,7 +533,7 @@ fn build_file(env: &Env, shared: &Arc<Shared>) -> Result<Js> {
         let mut descriptor = Object::new(env)?;
         descriptor.set_named_property("value", state)?;
         descriptor.set_named_property("configurable", true)?;
-        let symbol = ctor_shared.file_state.get(env)?;
+        let symbol = own(ctor_shared.file_state.get(env)?);
         define_property(env, instance, symbol, own(descriptor.to_unknown()))?;
         Ok(instance)
     })?;
@@ -747,7 +747,7 @@ fn with_metadata(
     for (name, value) in descriptors {
         let mut descriptor = Object::new(env)?;
         descriptor.set_named_property("value", value)?;
-        define_property(env, response, js_string(env, name)?, descriptor)?;
+        define_property(env, response, js_string(env, name)?, own(descriptor.to_unknown()))?;
     }
     Ok(response)
 }
@@ -870,9 +870,9 @@ fn web_fetch_inner(env: &Env, shared: &Arc<Shared>, args: Vec<Js>) -> Result<Js>
         env.create_function_from_closure("fetchBody", move |ctx: FunctionCallContext<'_>| {
             let owned_env = Env::from_raw(ctx.env.raw());
             let env: &Env = &owned_env;
-            let signal = signal_ref.get(env)?;
+            let signal = own(signal_ref.get(env)?);
             call_method(env, signal, "throwIfAborted", Vec::new())?;
-            let request = request_ref.get(env)?;
+            let request = own(request_ref.get(env)?);
             let method = get_string(env, request, "method")?;
             let url = get_string(env, request, "url")?;
             let redirect = get_string(env, request, "redirect")?;
@@ -972,8 +972,8 @@ fn web_fetch_inner(env: &Env, shared: &Arc<Shared>, args: Vec<Js>) -> Result<Js>
             let env: &Env = &owned_env;
             let resolve: Js = ctx.get(0)?;
             let reject: Js = ctx.get(1)?;
-            let signal = outer_signal_ref.get(env)?;
-            let operation = operation_ref.get(env)?;
+            let signal = outer_own(signal_ref.get(env)?);
+            let operation = own(operation_ref.get(env)?);
 
             let abort_signal_ref = JsRef::new(env, &signal.to_unknown())?;
             let reject_ref = JsRef::new(env, &reject.to_unknown())?;
@@ -981,9 +981,9 @@ fn web_fetch_inner(env: &Env, shared: &Arc<Shared>, args: Vec<Js>) -> Result<Js>
                 env.create_function_from_closure("abort", move |ctx: FunctionCallContext<'_>| {
                     let owned_env = Env::from_raw(ctx.env.raw());
                     let env: &Env = &owned_env;
-                    let signal = abort_signal_ref.get(env)?;
+                    let signal = abort_own(signal_ref.get(env)?);
                     let reason = get(env, signal, "reason")?;
-                    let reject = reject_ref.get(env)?;
+                    let reject = own(reject_ref.get(env)?);
                     call(env, reject, undefined(env)?, vec![reason])
                 })?;
             let abort_js = own(abort.to_unknown());
@@ -1008,8 +1008,8 @@ fn web_fetch_inner(env: &Env, shared: &Arc<Shared>, args: Vec<Js>) -> Result<Js>
                 env.create_function_from_closure("cleanup", move |ctx: FunctionCallContext<'_>| {
                     let owned_env = Env::from_raw(ctx.env.raw());
                     let env: &Env = &owned_env;
-                    let signal = cleanup_signal_ref.get(env)?;
-                    let abort = abort_ref.get(env)?;
+                    let signal = cleanup_own(signal_ref.get(env)?);
+                    let abort = own(abort_ref.get(env)?);
                     call_method(
                         env,
                         signal,
@@ -1017,7 +1017,7 @@ fn web_fetch_inner(env: &Env, shared: &Arc<Shared>, args: Vec<Js>) -> Result<Js>
                         vec![js_string(env, "abort")?, abort],
                     )?;
                     if let Some(listener_ref) = &flag_listener {
-                        let listener = listener_ref.get(env)?;
+                        let listener = own(listener_ref.get(env)?);
                         call_method(
                             env,
                             signal,
