@@ -234,6 +234,9 @@ describe("serve option contracts", () => {
     const fixedDrain = new Server({ drainTimeoutMs: 125 });
     expect(() => fixedDrain.reload({ drainTimeoutMs: 250 })).toThrow(/fixed when the Server is constructed/);
     fixedDrain.reload({ drainTimeoutMs: 125 });
+    const aliases = new Server({ host: "127.0.0.1" });
+    aliases.reload({ hostname: "localhost" });
+    expect(() => aliases.reload({ host: "127.0.0.1" })).not.toThrow();
   });
 
   test("port before ready is the configured port; url/address shape", async () => {
@@ -248,6 +251,7 @@ describe("serve option contracts", () => {
       expect(server.port).toBe(port);
       expect(server.url).toBe(`http://127.0.0.1:${port}/`);
       expect(server.address()).toEqual({ port, host: "127.0.0.1" });
+      expect(() => server.reload({ port: 0 })).toThrow(/bound port or host/);
     } finally {
       await server.stop();
     }
