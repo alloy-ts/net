@@ -144,8 +144,14 @@ export function compileServeOptions(options: ServeOptions): Stack {
         if (handler === undefined) continue;
         const verb = method.toUpperCase();
         const fn = adaptValue(handler) as never;
-        const lower = verb.toLowerCase() as keyof Stack;
-        if (typeof stack[lower] === "function") {
+        // Only HTTP route verbs are Stack convenience methods. Arbitrary
+        // method names (including "use" or "fire") must be registered as
+        // protocol methods, never invoked as JavaScript object properties.
+        const routeVerbs = new Set([
+          "GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "QUERY", "ALL",
+        ]);
+        if (routeVerbs.has(verb)) {
+          const lower = verb.toLowerCase() as keyof Stack;
           (stack[lower] as (path: string, handler: never) => void).call(stack, path, fn);
         } else {
           stack.on(verb as never, path as never, fn);
@@ -261,9 +267,11 @@ export class Server extends NativeServer {
   }
 
   #record(kind: ImperativeKind, apply: (stack: Stack) => void): this {
-    this.#imperative.push({ kind, apply });
+    // Do not retain a failed operation: reload replays this log, so a
+    // rejected registration must not poison every subsequent generation.
     apply(this.#current);
     this.#publish();
+    this.#imperative.push({ kind, apply });
     return this;
   }
 
@@ -511,7 +519,6 @@ export class Server extends NativeServer {
       if (
         (patch.port !== undefined &&
           patch.port !== null &&
-          patch.port !== 0 &&
           patch.port !== this.port) ||
         (host !== undefined && host !== null && host !== this.host)
       ) {
@@ -522,6 +529,12 @@ export class Server extends NativeServer {
       throw new TypeError("reload cannot clear port or host");
     }
     const merged: ServeOptions = { ...this.#options };
+    // host/hostname are aliases. Normalize a patch to the canonical
+    // host field instead of retaining two competing values in the snapshot.
+    if (patch.hostname !== undefined && patch.host === undefined) {
+      merged.host = patch.hostname ?? undefined;
+      delete merged.hostname;
+    }
     for (const [key, value] of Object.entries(patch)) {
       if (value === undefined) continue;
       if (value === null) {
