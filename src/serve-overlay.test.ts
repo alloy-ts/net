@@ -443,6 +443,22 @@ describe("ActiveSlot + specificity conformance", () => {
     await stopping.stop();
     await startPromise;
     expect(stopping.listening).toBe(false);
+
+    // A new blocking start requested while the prior stop is still
+    // draining waits for that transition, then binds a fresh listener.
+    const restarting = new Server({ port: 0, host: "127.0.0.1" });
+    const firstStart = restarting.start();
+    await restarting.ready;
+    const stopInProgress = restarting.stop();
+    const secondStart = restarting.start();
+    await stopInProgress;
+    const secondPort = await restarting.ready;
+    expect(secondPort).toBeGreaterThan(0);
+    expect(restarting.listening).toBe(true);
+    await restarting.stop();
+    await firstStart;
+    await secondStart;
+    expect(restarting.listening).toBe(false);
   });
 
   test("serve bind failure rejects ready, no unhandled rejection", async () => {
