@@ -978,8 +978,24 @@ impl<E> Stack<E> {
             }
         }
         middleware.sort_by_key(|(index, _)| *index);
-        // matched_all is already specificity-ordered; keep that order.
-        let explicit_head = routes.iter().any(|(_, _, method, _)| method == "HEAD");
+        // For equal-specificity duplicate routes, the most recently
+        // registered handler is authoritative. Middleware ordering remains
+        // independently stable in registration order above.
+        routes.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+        let best_explicit_head = routes
+            .iter()
+            .filter(|(_, _, method, _)| method == "HEAD")
+            .map(|(specificity, _, _, _)| specificity)
+            .min();
+        let best_get = routes
+            .iter()
+            .filter(|(_, _, method, _)| method == "GET")
+            .map(|(specificity, _, _, _)| specificity)
+            .min();
+        // An explicit HEAD route suppresses GET fallback only when it is
+        // at least as specific as the best matching GET route.
+        let explicit_head = best_explicit_head
+            .is_some_and(|head_specificity| best_get.is_none_or(|get_specificity| head_specificity <= get_specificity));
         let method_matches = |method: &str| {
             method == "ALL"
                 || method == raw_method
