@@ -556,7 +556,6 @@ export class Server extends NativeServer {
       if (
         (patch.port !== undefined &&
           patch.port !== null &&
-          patch.port !== 0 &&
           patch.port !== this.port) ||
         (host !== undefined && host !== null && host !== this.host)
       ) {
