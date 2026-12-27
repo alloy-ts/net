@@ -24,7 +24,10 @@ mod imp {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::OpenOptionsExt;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::path::PathBuf;
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
     const DIR_FLAGS: i32 = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW;
     const FILE_FLAGS: i32 = libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
@@ -67,14 +70,33 @@ mod imp {
 
         /// Read a regular file beneath this root without following symlinks.
         pub fn read(&self, relative: impl AsRef<Path>) -> io::Result<Vec<u8>> {
+            let mut file = self.open_read(relative)?;
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        }
+
+        /// Open a regular file beneath this root without following symlinks.
+        pub fn open_read(&self, relative: impl AsRef<Path>) -> io::Result<File> {
             let file = self.open_file(relative.as_ref(), libc::O_RDONLY, 0)?;
             if !file.metadata()?.is_file() {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
             }
-            let mut bytes = Vec::new();
-            let mut file = file;
-            file.read_to_end(&mut bytes)?;
-            Ok(bytes)
+            Ok(file)
+        }
+
+        /// Return false only when the file is absent.
+        pub fn exists(&self, relative: impl AsRef<Path>) -> io::Result<bool> {
+            match self.open_read(relative) {
+                Ok(_) => Ok(true),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+                Err(error) => Err(error),
+            }
+        }
+
+        /// Size of a regular file, read from the opened descriptor.
+        pub fn size(&self, relative: impl AsRef<Path>) -> io::Result<u64> {
+            Ok(self.open_read(relative)?.metadata()?.len())
         }
 
         /// Create or truncate a regular file beneath this root.
@@ -85,18 +107,51 @@ mod imp {
         /// the capability. As with ordinary directory capabilities, callers
         /// must not treat a writable root containing attacker-controlled
         /// hard links as an inode-isolation boundary.
+        /// Atomically replace a leaf with a fresh regular file. A destination
+        /// symlink is replaced as a directory entry, never opened or followed.
         pub fn write(&self, relative: impl AsRef<Path>, bytes: &[u8]) -> io::Result<()> {
-            let file = self.open_file(
-                relative.as_ref(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
-                0o600,
-            )?;
-            if !file.metadata()?.is_file() {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+            let (parent, destination) = self.parent_and_name(relative.as_ref())?;
+            let destination = c_name(destination)?;
+            let mut temp_name = None;
+            let mut temp_file = None;
+            for _ in 0..32 {
+                let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+                let candidate = CString::new(format!(".alloy-net-tmp-{}-{id}", std::process::id()))
+                    .map_err(|_| invalid_path())?;
+                let fd = unsafe {
+                    libc::openat(parent.as_raw_fd(), candidate.as_ptr(),
+                        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL
+                            | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                        0o600 as libc::mode_t)
+                };
+                if fd >= 0 {
+                    temp_name = Some(candidate);
+                    temp_file = Some(unsafe { File::from_raw_fd(fd) });
+                    break;
+                }
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::AlreadyExists { return Err(error); }
             }
-            let mut file = file;
-            file.write_all(bytes)?;
-            file.sync_all()
+            let temp_name = temp_name.ok_or_else(|| io::Error::new(
+                io::ErrorKind::AlreadyExists, "could not allocate a temporary file"
+            ))?;
+            let mut temp_file = temp_file.expect("temporary name and file are paired");
+            let write_result = temp_file.write_all(bytes).and_then(|_| temp_file.sync_all());
+            drop(temp_file);
+            if let Err(error) = write_result {
+                unsafe { libc::unlinkat(parent.as_raw_fd(), temp_name.as_ptr(), 0) };
+                return Err(error);
+            }
+            let result = unsafe {
+                libc::renameat(parent.as_raw_fd(), temp_name.as_ptr(),
+                    parent.as_raw_fd(), destination.as_ptr())
+            };
+            if result < 0 {
+                let error = io::Error::last_os_error();
+                unsafe { libc::unlinkat(parent.as_raw_fd(), temp_name.as_ptr(), 0) };
+                return Err(error);
+            }
+            Ok(())
         }
 
         /// Create missing directories beneath this root, rejecting symlinks.
@@ -143,7 +198,7 @@ mod imp {
 
         /// Metadata for a regular file, obtained from the opened descriptor.
         pub fn metadata(&self, relative: impl AsRef<Path>) -> io::Result<std::fs::Metadata> {
-            let file = self.open_file(relative.as_ref(), libc::O_RDONLY, 0)?;
+            let file = self.open_read(relative)?;
             let metadata = file.metadata()?;
             if !metadata.is_file() {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
@@ -329,6 +384,18 @@ impl RootDir {
     pub fn remove_file(&self, _: impl AsRef<Path>) -> io::Result<()> {
         Err(unsupported())
     }
+
+    pub fn open_read(&self, _: impl AsRef<Path>) -> io::Result<std::fs::File> {
+        Err(unsupported())
+    }
+
+    pub fn exists(&self, _: impl AsRef<Path>) -> io::Result<bool> {
+        Err(unsupported())
+    }
+
+    pub fn size(&self, _: impl AsRef<Path>) -> io::Result<u64> {
+        Err(unsupported())
+    }
 }
 
 #[cfg(not(unix))]
@@ -392,6 +459,59 @@ impl FileRoot {
             .await
             .map_err(|error| napi::Error::from_reason(format!("filesystem task failed: {error}")))?
             .map_err(|error| napi::Error::from_reason(format!("rooted mkdir failed: {error}")))
+    }
+
+    /// Return false only when a regular file is missing.
+    #[napi]
+    pub async fn exists(&self, relative_path: String) -> napi::Result<bool> {
+        let root = self.inner.clone();
+        tokio::task::spawn_blocking(move || root.exists(relative_path))
+            .await
+            .map_err(|error| napi::Error::from_reason(format!("filesystem task failed: {error}")))?
+            .map_err(|error| napi::Error::from_reason(format!("rooted exists failed: {error}")))
+    }
+
+    /// Return the size of a regular file.
+    #[napi]
+    pub async fn size(&self, relative_path: String) -> napi::Result<f64> {
+        let root = self.inner.clone();
+        let size = tokio::task::spawn_blocking(move || root.size(relative_path))
+            .await
+            .map_err(|error| napi::Error::from_reason(format!("filesystem task failed: {error}")))?
+            .map_err(|error| napi::Error::from_reason(format!("rooted size failed: {error}")))?;
+        Ok(size as f64)
+    }
+
+    /// Stream a regular file in bounded 64 KiB chunks.
+    #[napi]
+    pub fn stream<'env>(&self, relative_path: String, env: &'env Env) -> napi::Result<ReadableStream<'env, Buffer>> {
+        use futures::StreamExt;
+        use tokio::io::AsyncReadExt;
+        let root = self.inner.clone();
+        let stream = futures::stream::try_unfold(
+            (None::<tokio::fs::File>, root, relative_path),
+            |(file, root, path)| async move {
+                let mut file = match file {
+                    Some(file) => file,
+                    None => {
+                        let root_for_open = root.clone();
+                        let path_for_open = path.clone();
+                        let opened = tokio::task::spawn_blocking(move || root_for_open.open_read(path_for_open))
+                            .await
+                            .map_err(|error| napi::Error::from_reason(format!("filesystem task failed: {error}")))?
+                            .map_err(|error| napi::Error::from_reason(format!("rooted stream open failed: {error}")))?;
+                        tokio::fs::File::from_std(opened)
+                    }
+                };
+                let mut bytes = vec![0; 65536];
+                let count = file.read(&mut bytes).await
+                    .map_err(|error| napi::Error::from_reason(format!("rooted stream read failed: {error}")))?;
+                if count == 0 { return Ok(None); }
+                bytes.truncate(count);
+                Ok(Some((Buffer::from(bytes), (Some(file), root, path))))
+            },
+        ).boxed();
+        ReadableStream::new(env, stream)
     }
 
     /// Remove one file entry. Directories and recursive deletion are not
