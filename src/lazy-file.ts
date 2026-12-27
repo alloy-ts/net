@@ -80,6 +80,7 @@ class RootedBlobSource implements BlobSource {
   async size(): Promise<number> {
     return (await this.stat()).size;
   }
+  get cachedSize(): number | undefined { return this.cachedStat?.size; }
 }
 
 export class LazyBlob implements LazyBlobLike {
@@ -167,7 +168,7 @@ export class LazyFile extends LazyBlob implements LazyFileLike {
     super(source, [], typeHint, maxBytes, canOpen);
   }
   async stat(): Promise<FileStat> { return this.source.stat(); }
-  override get size(): number | undefined { return undefined; }
+  override get size(): number | undefined { return this.source.cachedSize; }
 }
 
 export function createIo(options: IoOptions): Io {
