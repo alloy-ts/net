@@ -382,6 +382,8 @@ describe("ActiveSlot + specificity conformance", () => {
         ["/from-old-stack-2", "old-stack-handle-2"],
         ["/v1/from-old-base", "old-base-handle"],
         ["/v1/from-old-base-2", "old-base-handle-2"],
+        ["/v1/chain-a", "chain-a"],
+        ["/v1/chain-b", "chain-b"],
       ] as const) {
         const network = await fetch(`${base}${path}`);
         const inProcess = await server.request(path);
