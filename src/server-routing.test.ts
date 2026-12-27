@@ -1,7 +1,39 @@
 import { describe, expect, test } from "vite-plus/test";
-import { RegExpRouter, Response, Stack } from "./main.ts";
+import { RegExpRouter, Response, SmartRouter, Stack } from "./main.ts";
 
 describe("Stack routing", () => {
+  test("latest duplicate route wins and static GET outranks a param HEAD route", async () => {
+    const stack = new Stack();
+    stack.get("/duplicate", (c) => c.text("first"));
+    stack.get("/duplicate", (c) => c.text("last"));
+    expect(await (await stack.request("/duplicate")).text()).toBe("last");
+
+    stack.head("/:id", (c) => {
+      c.header("x-selected-route", "head-param");
+      return c.text("head");
+    });
+    stack.get("/users", (c) => {
+      c.header("x-selected-route", "get-static");
+      return c.text("users");
+    });
+    const head = await stack.request("/users", { method: "HEAD" });
+    expect(head.status).toBe(200);
+    expect(head.headers.get("x-selected-route")).toBe("get-static");
+    expect(await head.text()).toBe("");
+  });
+
+  test("SmartRouter trie fallback preserves repeated path separators", async () => {
+    const stack = new Stack({ router: new SmartRouter() });
+    stack.get("/admin", (c) => c.text("single"));
+    // Conflicting parameter expressions force SmartRouter to use its trie.
+    stack.get("/:numeric{[0-9]+}", (c) => c.text("numeric"));
+    stack.get("/:alpha{[a-z]+}", (c) => c.text("alpha"));
+    stack.get("//admin", (c) => c.text("double"));
+
+    expect(await (await stack.request("http://localhost/admin")).text()).toBe("single");
+    expect(await (await stack.request("http://localhost//admin")).text()).toBe("double");
+  });
+
   test("text, json, params, query, headers, and a returned Response", async () => {
     const stack = new Stack();
     stack.get("/", (c) => c.text("Hello World!"));
