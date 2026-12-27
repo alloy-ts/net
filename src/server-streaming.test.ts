@@ -139,6 +139,39 @@ describe("streamed bodies", () => {
     expect(cancels).toBe(1);
   });
 
+  test("HEAD fallback does not claim a suppressed stream has zero length", async () => {
+    let pulls = 0;
+    let cancels = 0;
+    const source = new ReadableStream<Uint8Array>(
+      {
+        pull() {
+          pulls += 1;
+        },
+        cancel() {
+          cancels += 1;
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const stack = new Stack();
+    stack.get("/head-stream", () => new Response(source));
+    const server = stack.serve({ port: 0 });
+    const port = await server.listen();
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/head-stream`, {
+        method: "HEAD",
+      });
+      expect(response.status).toBe(200);
+      expect(response.body).toBeNull();
+      expect(response.headers.get("content-length")).not.toBe("0");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(pulls).toBe(0);
+      expect(cancels).toBe(1);
+    } finally {
+      await server.stop();
+    }
+  });
+
   test("HTTP client disconnect cancels the source and aborts c.signal", async () => {
     let cancelled = false;
     let requestSignal: AbortSignal | undefined;
