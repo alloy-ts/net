@@ -1113,6 +1113,26 @@ mod tests {
     }
 
     #[test]
+    fn aggregate_regexp_budget_rejects_before_mutating_routes() {
+        let mut router = RegExpRouter::<&str>::default();
+        router.add("GET", "/healthy", "healthy").unwrap();
+        router.compiled_pattern_bytes = MAX_TOTAL_COMPILED_PATTERN_BYTES;
+        assert!(router.add("GET", "/new/:id", "new").is_err());
+        assert_eq!(router.match_route("GET", "/healthy")[0].handler, "healthy");
+        assert!(router.match_route("GET", "/new/1").is_empty());
+    }
+
+    #[test]
+    fn aggregate_trie_pattern_budget_rejects_before_mutating_routes() {
+        let mut router = TrieRouter::<&str>::default();
+        router.add("GET", "/healthy", "healthy").unwrap();
+        router.compiled_pattern_bytes = MAX_TOTAL_COMPILED_PATTERN_BYTES;
+        assert!(router.add("GET", "/new/:id{[0-9]+}", "new").is_err());
+        assert_eq!(router.match_route("GET", "/healthy")[0].handler, "healthy");
+        assert!(router.match_route("GET", "/new/1").is_empty());
+    }
+
+    #[test]
     fn specificity_matrix_static_regex_param_optional_wildcard() {
         let mut router = SmartRouter::default();
         // Registered least-specific first on purpose.
