@@ -115,6 +115,32 @@ describe("streamed bodies", () => {
     expect(body).toContain(": heartbeat\n\n");
   });
 
+  test("stop drains an in-flight response before resolving", async () => {
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => { entered = resolve; });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const stack = new Stack();
+    stack.get("/drain", async (c) => {
+      entered();
+      await gate;
+      return c.text("drained");
+    });
+    const server = stack.serve({ port: 0 });
+    const port = await server.listen();
+    const responsePromise = fetch(`http://127.0.0.1:${port}/drain`);
+    await started;
+    let stopped = false;
+    const stopPromise = server.stop().then(() => { stopped = true; });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(stopped).toBe(false);
+    release();
+    const response = await responsePromise;
+    expect(await response.text()).toBe("drained");
+    await stopPromise;
+    expect(stopped).toBe(true);
+  });
+
   test("HEAD cancels a response stream without pulling it", async () => {
     let pulls = 0;
     let cancels = 0;
