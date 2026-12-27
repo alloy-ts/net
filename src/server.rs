@@ -416,6 +416,8 @@ struct Inner {
     timer: StdMutex<Option<JsRef>>,
     /// Handler timeout budget from `timeoutMs` (alias `timeout`).
     timeout: StdMutex<Option<Duration>>,
+    /// Graceful listener drain bound. Defaults to two seconds.
+    drain_timeout: StdMutex<Duration>,
 }
 
 struct LegacyTable {
@@ -760,6 +762,7 @@ impl Stack {
             running: Mutex::new(None),
             timer: StdMutex::new(None),
             timeout: StdMutex::new(timeout),
+            drain_timeout: StdMutex::new(Duration::from_secs(2)),
         });
         *inner.legacy_remote.lock_recover() =
             legacy_remote(&env, &inner, legacy_routes, legacy_fetch)?;
@@ -1147,7 +1150,7 @@ impl Stack {
 impl Server {
     #[napi(
         constructor,
-        ts_args_type = "stack: Stack, options?: { port?: number; host?: string }"
+        ts_args_type = "stack: Stack, options?: { port?: number; host?: string; drainTimeoutMs?: number }"
     )]
     pub fn new(stack: ClassInstance<Stack>, options: Option<Object>) -> Result<Self> {
         Self::from_stack(&stack, options)
@@ -1262,12 +1265,21 @@ impl Server {
         let source = &stack.view.inner;
         let mut port = source.configured_port.load(Ordering::SeqCst);
         let mut host = source.host.lock_recover().clone();
+        let mut drain_timeout = *source.drain_timeout.lock_recover();
         if let Some(options) = options {
             if let Ok(value) = options.get_named_property::<u16>("port") {
                 port = value;
             }
             if let Ok(value) = options.get_named_property::<String>("host") {
                 host = value;
+            }
+            if let Ok(value) = options.get_named_property::<f64>("drainTimeoutMs") {
+                if !value.is_finite() || !(0.0..=60_000.0).contains(&value) {
+                    return Err(Error::from_reason(
+                        "drainTimeoutMs must be a finite number from 0 to 60000",
+                    ));
+                }
+                drain_timeout = Duration::from_secs_f64(value / 1000.0);
             }
         }
         let inner = Arc::new(Inner {
@@ -1284,6 +1296,7 @@ impl Server {
             running: Mutex::new(None),
             timer: StdMutex::new(None),
             timeout: StdMutex::new(*source.timeout.lock_recover()),
+            drain_timeout: StdMutex::new(drain_timeout),
         });
         Ok(Self {
             view: View {
@@ -3360,7 +3373,8 @@ async fn axum_stop(inner: Arc<Inner>) -> Result<()> {
     let mut running = inner.running.lock().await;
     if let Some(mut server) = running.take() {
         let _ = server.shutdown.send(());
-        if tokio::time::timeout(std::time::Duration::from_secs(2), &mut server.task)
+        let drain_timeout = *inner.drain_timeout.lock_recover();
+        if tokio::time::timeout(drain_timeout, &mut server.task)
             .await
             .is_err()
         {
