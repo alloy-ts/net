@@ -333,6 +333,13 @@ describe("ActiveSlot + specificity conformance", () => {
     expect(() => direct.reload({ timeoutMs: 1 })).toThrow(/overlay config base/);
   });
 
+  test("a failed imperative registration is not replayed by reload", () => {
+    const server = new Server();
+    expect(() => server.get("/invalid", null as never)).toThrow();
+    expect(() => server.reload({ timeoutMs: 1000 })).not.toThrow();
+    expect((server.request("/invalid") as unknown)).toBeDefined();
+  });
+
   test("reload keeps old Stack and basePath handles publishing to the listener", async () => {
     const server = serve({
       port: 0,
