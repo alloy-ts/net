@@ -4,14 +4,12 @@ Status: **Provisional design with pure reference functions**. The TypeScript and
 
 ## Decision
 
-Use a net-owned, lazy, Blob-like abstraction. Do not subclass the platform `Blob` or `File`.
-
-A web `Blob` has synchronous `size` and `type` metadata. A remote or capability-gated source may not know its size until asynchronous I/O. Subclassing `Blob` would therefore promise semantics that cannot be upheld for all supported sources.
+Do not model an unknown-size source as a platform `Blob`, `File`, or a Blob-conforming subtype. A web `Blob` has synchronous numeric `size`; a remote or capability-gated source may not know its size until asynchronous I/O. A `size: number | undefined` property is not Blob conformance.
 
 Separate responsibilities:
 
-1. `LazyFile` / `LazyBlob`: immutable JS-facing handles and range views.
-2. `BlobSource`: asynchronous metadata and byte-source contract.
+1. `Source` / `BlobSource`: immutable source handle and range views with asynchronous metadata and byte access; it makes no synchronous Blob-size promise.
+2. `toBlob()`: explicit asynchronous conversion that resolves metadata, reads the complete representation under `maxBytes`, then constructs and returns a native `Blob`.
 3. `Io`: owner of source capabilities, resource limits, caches, and adapter lifetimes.
 4. Adapters: local filesystem, HTTPS, and Git-over-HTTPS implementations.
 
@@ -38,7 +36,7 @@ export interface ByteRange {
   readonly end: number;
 }
 
-export interface BlobSource {
+export interface Source {
   stat(signal?: AbortSignal): Promise<FileStat>;
 
   /**
@@ -79,7 +77,7 @@ export interface LazyFile extends LazyBlob {
 }
 
 export interface FileCapability {
-  open(uri: URL, options?: { signal?: AbortSignal }): Promise<BlobSource>;
+  open(uri: URL, options?: { signal?: AbortSignal }): Promise<Source>;
 }
 
 export interface HttpsCapability {
@@ -123,13 +121,13 @@ export declare function createIo(options: IoOptions): Io;
 
 - `io.file(uri)` parses and validates the URI and returns a handle. It does not open the resource or read bytes.
 - The first `stat()` or read opens the selected capability. Opening is lazy and may fail asynchronously.
-- `size` is a metadata cache/hint, not an operation that triggers I/O. It is `undefined` until known.
+- Source metadata is asynchronous: call `stat()` to obtain a numeric size. Do not expose an unknown size as a Blob `size` property. `SourceView.toBlob()` resolves metadata and materializes the complete view under `maxBytes` before returning a native Blob.
 - `slice()` creates a range view and performs no I/O. Positive offsets can be represented immediately. Negative offsets follow Blob-style semantics and are resolved against size when metadata is available; a read of such a view may therefore perform `stat()` first.
 - `stream()` returns a stream immediately; source opening occurs lazily as the stream is pulled. Errors surface as stream errors, never as clean EOF.
 - `arrayBuffer()` is explicitly buffering and must enforce `maxBytes`.
 - `close()` on `Io` is idempotent, rejects new opens, and initiates cancellation/cleanup of owned sources. Existing streams terminate according to the adapter's documented close behavior.
 
-A `LazyBlob` is a view over a source plus a normalized range. Nested slices compose offsets; they do not create independent source connections or copy bytes.
+A `SourceView` is a view over a source plus a normalized range. Nested slices compose offsets; they do not create independent source connections or copy bytes. Only `toBlob()` creates a platform Blob, after the complete byte length is known and the configured materialization limit has been checked.
 
 ## URI grammar and parsing
 
@@ -197,7 +195,7 @@ use futures_core::Stream;
 
 pub type BoxByteStream =
     Pin<Box<dyn Stream<Item = Result<Bytes, FileError>> + Send + 'static>>;
-pub type SharedBlobSource = Arc<dyn BlobSource>;
+pub type SharedSource = Arc<dyn Source>;
 pub type FileFuture<T> =
     Pin<Box<dyn std::future::Future<Output = T> + Send + 'static>>;
 
@@ -228,7 +226,7 @@ impl ByteRange {
     pub fn is_empty(self) -> bool { self.start == self.end }
 }
 
-pub trait BlobSource: Send + Sync + 'static {
+pub trait Source: Send + Sync + 'static {
     fn stat(&self, cancel: CancellationToken)
         -> FileFuture<Result<FileStat, FileError>>;
 
@@ -245,7 +243,7 @@ pub type SharedFileCapability = Arc<dyn FileCapability>;
 
 pub trait FileCapability: Send + Sync + 'static {
     fn open(&self, uri: ParsedSourceUri, cancel: CancellationToken)
-        -> FileFuture<Result<SharedBlobSource, FileError>>;
+        -> FileFuture<Result<SharedSource, FileError>>;
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -278,13 +276,13 @@ pub struct LazyFile {
 }
 
 #[derive(Clone)]
-pub struct LazyBlob {
+pub struct SourceView {
     source: Arc<dyn LazySource>,
     range: Option<ByteRange>,
     content_type: Option<String>,
 }
 
-pub trait LazySource: Send + Sync + 'static {
+pub trait Source: Send + Sync + 'static {
     fn stat(&self, cancel: CancellationToken)
         -> FileFuture<Result<FileStat, FileError>>;
 
@@ -317,7 +315,7 @@ For example, `file.slice(100, 500).slice(10, 20)` denotes original bytes `[110, 
 ### Git HTTPS
 
 - Resolve repository/ref through an injected Git transport.
-- Pin the resolved commit id for the opened source's lifetime.
+- Resolve the ref once and pin the resolved immutable commit ID for the opened source's lifetime. Cache by repository + resolved commit ID + path, never by mutable branch/tag/ref name.
 - Resolve the repository-relative path against that commit's tree.
 - Use object metadata for size and object content for reads.
 - Never execute hooks or repository-provided code.
@@ -328,7 +326,7 @@ Adapters must not silently fall back across schemes. A failed local open does no
 ## Consistency, cancellation, and ownership
 
 - The source must provide a stable representation across `stat()` and later reads, or detect a change and return `ResourceChanged`.
-- Git achieves this by commit pinning. HTTPS uses validators and conditional range reads. Local sources should retain a stable file handle where supported and document in-place mutation limitations.
+- Git achieves this by commit pinning; both source identity and cache keys use repository + resolved commit ID + path, never the floating ref name. HTTPS uses validators and conditional range reads. Local sources should retain a stable file handle where supported and document in-place mutation limitations.
 - Cancelling one stream cancels that stream's read. It must not cancel unrelated views unless the adapter shares a non-separable transport; such sharing must be explicit.
 - Dropping a JS wrapper must not require synchronous asynchronous cleanup. The `Io` owner tracks and closes adapter resources.
 - `Io.close()` prevents new opens and cancels/cleans owned resources. It is idempotent.
@@ -339,12 +337,12 @@ Adapters must not silently fall back across schemes. A failed local open does no
 
 | Decision | Alternative | Recommendation | Cost / reversibility |
 |---|---|---|---|
-| Public type | Native `Blob`/`File` subclass | Net-owned Blob-like type | Requires explicit conversion for APIs demanding native Blob; public type change later is disruptive. |
+| Public type | Native `Blob`/`File` subclass | Async `Source` plus explicit `toBlob()` | Native Blob is created only after size resolution and bounded materialization; unknown-size sources remain honest. |
 | Open timing | Open in `io.file()` | Lazy on first stat/read | More state/error paths; prevents construction from causing I/O. |
 | Git identity | Floating branch/tag | Pin immutable commit | One ref-resolution step; reverting to floating identity weakens consistency. |
 | Authority | Scheme grants access | Injected capability | More setup; preserves least privilege and testability. |
 | Ranges | Buffer whole source | Native range reads | Adapter complexity; essential for large/remote objects. |
-| Metadata | Synchronous size only | Async `stat()`, optional cached hint | Async call-site cost; supports all source schemes honestly. |
+| Metadata | Synchronous Blob `size` on a lazy remote handle | Async `stat()` on `Source`; bounded async `toBlob()` | Async call-site cost; preserves native Blob semantics. |
 | Cache | Implicit global cache | Bounded `Io`-owned cache | Requires eviction/validator policy; can evolve without public API changes. |
 
 ## Acceptance fixtures
