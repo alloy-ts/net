@@ -9,6 +9,57 @@ import { net } from "../dist/index.js";
 // With a one-chunk queue, this also caps queued + producer-held frame bytes.
 const MAX_SSE_FRAME_BYTES = 16 * 1024;
 
+// Count UTF-8 bytes without allocating an encoded copy of an untrusted
+// field. Stop as soon as the frame budget is exceeded.
+function utf8LengthWithin(value: string, limit: number): number | undefined {
+  let bytes = 0;
+  for (let index = 0; index < value.length; index++) {
+    const unit = value.charCodeAt(index);
+    if (unit <= 0x7f) bytes += 1;
+    else if (unit <= 0x7ff) bytes += 2;
+    else if (unit >= 0xd800 && unit <= 0xdbff) {
+      const next = value.charCodeAt(index + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        index++;
+      } else {
+        bytes += 3; // TextEncoder replaces an unpaired surrogate.
+      }
+    } else {
+      bytes += 3;
+    }
+    if (bytes > limit) return undefined;
+  }
+  return bytes;
+}
+
+function sseFrameWithinLimit(event: SSEEventInit): Uint8Array {
+  let size = 1; // final blank-line terminator
+  const addField = (value: string | undefined, prefix: number): void => {
+    if (value === undefined) return;
+    const bytes = utf8LengthWithin(value, MAX_SSE_FRAME_BYTES - size - prefix - 1);
+    if (bytes === undefined) throw new RangeError("SSE frame exceeds MAX_SSE_FRAME_BYTES");
+    size += prefix + bytes + 1;
+  };
+
+  addField(event.id, 4); // "id: " + newline
+  addField(event.event, 7); // "event: " + newline
+  if (event.retry !== undefined) addField(String(Math.max(0, event.retry)), 7);
+  if (event.data !== undefined) {
+    const dataBytes = utf8LengthWithin(event.data, MAX_SSE_FRAME_BYTES - size);
+    if (dataBytes === undefined) throw new RangeError("SSE frame exceeds MAX_SSE_FRAME_BYTES");
+    let lines = 1;
+    for (let index = 0; index < event.data.length; index++) {
+      if (event.data.charCodeAt(index) === 10) lines++;
+    }
+    size += dataBytes + lines * 7; // each "data: " line plus newline
+  }
+  if (size > MAX_SSE_FRAME_BYTES) {
+    throw new RangeError("SSE frame exceeds MAX_SSE_FRAME_BYTES");
+  }
+  return new TextEncoder().encode(net.sseFrame(event));
+}
+
 /** One Server-Sent Event. */
 export interface SSEEventInit {
   data?: string;
@@ -149,21 +200,9 @@ export function streamSSE(
     signal: aborter.signal,
     writeSSE(event) {
       return write(() => {
-        // Bound serializer input before constructing the complete frame.
-        // SSE line prefixes/UTF-8 expansion are conservatively budgeted at
-        // eight output bytes per UTF-16 code unit plus fixed framing.
-        const inputUnits =
-          (event.data?.length ?? 0) +
-          (event.event?.length ?? 0) +
-          (event.id?.length ?? 0);
-        if (inputUnits > Math.floor((MAX_SSE_FRAME_BYTES - 256) / 8)) {
-          throw new RangeError("SSE event fields exceed the frame input budget");
-        }
-        const frame = net.sseFrame(event);
-        if (frame.length > MAX_SSE_FRAME_BYTES) {
-          throw new RangeError("SSE frame exceeds MAX_SSE_FRAME_BYTES");
-        }
-        return new TextEncoder().encode(frame);
+        // Enforce the actual encoded frame budget before allocating the
+        // complete serialized frame; ordinary 2 KiB ASCII events remain valid.
+        return sseFrameWithinLimit(event);
       });
     },
     heartbeat() {
