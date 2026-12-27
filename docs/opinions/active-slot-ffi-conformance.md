@@ -390,3 +390,37 @@ The implementation changes already pushed are useful defensive hardening, but th
 - stress jobs report bounded memory and zero unexpected unhandled rejections.
 
 This is an opinion/review verdict, not a certification report: the repository was not built or tested as part of authoring this document, and the missing canonical spec prevents clause-by-clause conformance claims.
+
+
+---
+
+## 9. Adversarial follow-up review (2026-12-27)
+
+This follow-up inspected the implementation files on the feature branch, not just the earlier review text. It found additional defects and distinguishes code changes from risks that remain open.
+
+### Fixed in the follow-up commits
+
+| Area | Defect | Change |
+|---|---|---|
+| `JsRef::unref` | On an N-API unref/delete error, ordinary scope exit would run `JsRefInner::drop` and attempt to release the same reference again. | Wrap the uniquely owned inner value in `ManuallyDrop` before the first release attempt. This prevents a second release attempt on an ambiguous error path. The error path intentionally leaks the Rust wrapper rather than risking double-unref. |
+| Typed-array copying | `copy_bytes` silently clamped an invalid `byteOffset + byteLength` to the backing buffer and returned truncated data. | Use checked addition and reject views outside the backing ArrayBuffer. Valid views still copy exactly the view window. |
+| SSE terminal error | A producer error could error the ReadableStream while a writer was asleep on the capacity waiter; the writer then remained pending forever. | Store terminal error, abort the producer signal, wake the waiter, and make the blocked write reject. |
+| SSE cancellation | A blocked writer needed a deterministic wakeup when the consumer cancelled. | Centralize capacity-waiter wakeup and invoke it on cancellation. |
+| SSE frame memory | A one-chunk high-water mark was only a chunk-count bound; an arbitrarily large frame could occupy unbounded bytes. Concurrent rejected calls could also encode large frames before writer admission. | Cap frames at 16 KiB, perform single-writer admission before encoding, and retain a one-frame queue. This bounds adapter-controlled queued + in-flight encoded frame memory to at most two capped frames (plus the producer's input event data and JS/runtime overhead). |
+
+### Still not fixed — do not claim full closure
+
+1. **HTTP disconnect → JS cancellation remains unproven and unwired.** `axum_dispatch` converts the response stream to an Axum body, but there is no explicit disconnect token passed into `JsEnv.signal_controller` or the adopted JS reader. Dropping the Rust stream is not evidence that the JS reader's `cancel()` method ran.
+2. **HEAD → source cancellation remains incomplete.** The current dispatch path marks the wire as HEAD and Axum suppresses the response body, but the JS response stream may already have been adopted and a reader created. No explicit JS `reader.cancel()` is issued by the HEAD branch.
+3. **Timeout cleanup remains incomplete.** `signal_object` installs an unref'd timer that aborts the controller at the deadline, but the timer is not cleared when dispatch finishes early. This can retain the timer closure and its rooted controller until the deadline.
+4. **Timeout vs disconnect has no common terminal arbiter.** Timeout, HTTP disconnect, stream completion, and reader cancellation are not yet coordinated through one atomic state machine. Exactly-once terminal reason and cleanup are not proven.
+5. **`to_static` remains.** The helper still transmutes N-API handles to `'static` in `server.rs`. Several inspected paths use the widened values immediately in the same callback, but this is not a complete lifetime audit and must not be described as eliminated. Each remaining call needs proof that it cannot escape the current N-API handle scope.
+6. **Off-thread cleanup failure accounting remains weak.** A failed nonblocking TSFN enqueue abandons the `napi_ref`; this avoids an illegal cross-thread release but is not instrumented. The cleanup hook registration failure path also needs a deliberate teardown policy rather than an undocumented lifetime assumption.
+7. **Abandoned-promise sink is not a general task supervisor.** SSE write promises now get a synchronous rejection observer, but the implementation cannot determine whether a caller will later await a returned promise. A general explicit `join`/`detach` ownership API is still needed for arbitrary handler-created promises.
+8. **Strict process-wide memory bound is not claimed.** The SSE adapter bounds its own queued and in-flight encoded frames. It cannot bound producer-owned event payloads, arbitrary promises, or transport/runtime buffering outside this adapter.
+
+### Updated verdict
+
+The follow-up fixes several real local defects, but **the original review's major cancellation and lifetime findings are not all fixed**. Status remains **not yet Gate A/B/C conformant**. The highest-priority next engineering work is (a) a transport cancellation token with an owner-thread JS abort/cancel bridge, (b) explicit HEAD cancellation before pulling/adopting the body, (c) timer handle cleanup, (d) a scoped N-API handle audit, and (e) deterministic integration tests exercising real addon + HTTP disconnect races.
+
+No Rust, TypeScript, native-addon, or stress test command was executed during this follow-up. The new tests are committed but remain unverified until CI runs.
