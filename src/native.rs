@@ -53,6 +53,7 @@ pub fn router<E: Send + Sync + 'static>(stack: Stack<E>, env: E) -> Router {
 pub struct Server<E> {
     core: Arc<CoreServer<E, ServeOptions<E>>>,
     env: Arc<E>,
+    drain_timeout: std::time::Duration,
 }
 
 impl<E: Send + Sync + 'static> Server<E> {
@@ -60,6 +61,7 @@ impl<E: Send + Sync + 'static> Server<E> {
         Self {
             core: Arc::new(CoreServer::new(stack.snapshot(), None, host, port)),
             env: Arc::new(env),
+            drain_timeout: std::time::Duration::from_secs(2),
         }
     }
 
@@ -77,7 +79,15 @@ impl<E: Send + Sync + 'static> Server<E> {
                 port,
             )),
             env: Arc::new(env),
+            drain_timeout: std::time::Duration::from_secs(2),
         }
+    }
+
+    /// Set the maximum graceful-drain duration after shutdown is signalled.
+    /// A zero duration drops the serve future immediately after signalling.
+    pub fn drain_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.drain_timeout = timeout;
+        self
     }
 
     pub fn version(&self) -> u64 {
@@ -255,15 +265,15 @@ impl<E: Send + Sync + 'static> Server<E> {
         // Scope the serve future so it is dropped before lifecycle
         // returns to Idle. Otherwise a concurrent start could observe
         // Idle while the old listener future still owns the socket.
+        let drain_timeout = self.drain_timeout;
         let result = {
             let serve = axum::serve(listener, app).with_graceful_shutdown(shutdown);
             tokio::pin!(serve);
-            // Match the N-API adapter's two-second graceful-drain bound.
-            // If requests have not drained by then, dropping the serve
-            // future closes remaining connections rather than hanging stop.
+            // After the configured graceful-drain bound, dropping the
+            // serve future closes remaining connections rather than hanging stop.
             let drain_deadline = async move {
                 let _ = stopping_rx.await;
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                tokio::time::sleep(drain_timeout).await;
             };
             tokio::select! {
                 result = &mut serve => result,
@@ -475,6 +485,16 @@ mod tests {
         assert_eq!(head_content_length(Some(0), None), Some(0));
         assert_eq!(head_content_length(None, Some(12)), Some(12));
         assert_eq!(head_content_length(Some(8), Some(12)), Some(8));
+    }
+
+    #[test]
+    fn native_server_drain_timeout_can_be_overridden() {
+        let server = Server::new(Stack::<()>::new(), (), "127.0.0.1", 0);
+        assert_eq!(server.drain_timeout, std::time::Duration::from_secs(2));
+        let server = server.drain_timeout(std::time::Duration::from_millis(75));
+        assert_eq!(server.drain_timeout, std::time::Duration::from_millis(75));
+        let server = server.drain_timeout(std::time::Duration::ZERO);
+        assert_eq!(server.drain_timeout, std::time::Duration::ZERO);
     }
 
     #[tokio::test]
