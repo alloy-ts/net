@@ -2396,14 +2396,10 @@ fn adopt_js_response_stream(
     let reader = readable.read()?;
     let cancel = reader.cancel_handle();
     if registry.head {
+        // Keep a stream-shaped body until the core HEAD adapter strips it.
+        // Its length is unknown, unlike Body::empty()'s known zero length;
+        // dropping it cancels the unread JS reader without issuing a pull.
         registry.abort_once("HEAD response body suppressed");
-        drop(reader);
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
-                let _ = cancel.cancel(Some("HEAD response body suppressed".to_owned())).await;
-            });
-        }
-        return Ok(net::Body::empty());
     }
     let chunks = reader.map(|chunk| {
         chunk
@@ -2413,7 +2409,7 @@ fn adopt_js_response_stream(
     let stream = CancelOnDropStream {
         inner: Box::pin(chunks),
         cancel: Some(cancel),
-        abort: registry.abort.lock_recover().clone(),
+        abort: if registry.head { None } else { registry.abort.lock_recover().clone() },
         terminal: registry.terminal.clone(),
     };
     Ok(net::Body::stream(Box::pin(stream)))
