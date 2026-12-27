@@ -81,6 +81,14 @@ describe("Stack routing", () => {
     expect((await stack.request("//admin")).status).toBe(404);
   });
 
+  test("duplicate route ties are resolved by first registration", async () => {
+    const stack = new Stack();
+    stack.get("/duplicate", (c) => c.text("first"));
+    stack.get("/duplicate", (c) => c.text("second"));
+    const response = await stack.request("/duplicate");
+    expect(await response.text()).toBe("first");
+  });
+
   test("HEAD fallback compares route specificity before method fallback", async () => {
     const stack = new Stack();
     stack.get("/users", (c) => {
