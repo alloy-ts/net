@@ -38,6 +38,9 @@ pub struct DeleteOptions {
 }
 
 /// Web & Bun compatible File object pointing to disk paths.
+///
+/// @deprecated This class uses ambient filesystem paths. Prefer RootedFs,
+/// which requires an explicit root capability and rejects symlink traversal.
 #[napi(namespace = "net")]
 pub struct File {
     path: PathBuf,

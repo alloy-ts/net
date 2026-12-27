@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, test } from "vite-plus/test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { File, Blob, Response } from "../main.ts";
+import { File, Blob, Response, RootedFs } from "../main.ts";
 let dir: string;
 beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), "alloy-file-"));
@@ -84,4 +84,62 @@ test("native File and Blob return real Web streams", async () => {
   expect(await new globalThis.Response(file.stream()).text()).toBe("native stream");
   const blob = new native.net.Blob(["native blob"]);
   expect(await new globalThis.Response(blob.stream()).text()).toBe("native blob");
+});
+
+
+describe("RootedFs capability", () => {
+  test("keeps reads, atomic writes, and deletes beneath the granted directory", async () => {
+    const rootPath = join(dir, "root");
+    const outsidePath = join(dir, "outside");
+    await mkdir(rootPath);
+    await mkdir(outsidePath);
+    await mkdir(join(rootPath, "nested"));
+    await writeFile(join(outsidePath, "secret.txt"), "secret");
+
+    const rooted = new RootedFs(rootPath);
+    await rooted.write("nested/data.txt", "inside");
+    expect(new TextDecoder().decode(await rooted.read("nested/data.txt"))).toBe("inside");
+    expect(await rooted.size("nested/data.txt")).toBe(6);
+    expect(await rooted.exists("nested/data.txt")).toBe(true);
+    expect(await rooted.exists("nested/missing.txt")).toBe(false);
+    expect(await new Response(rooted.stream("nested/data.txt")).text()).toBe("inside");
+
+    await expect(rooted.read("../outside/secret.txt")).rejects.toThrow();
+    await expect(rooted.read("/etc/passwd")).rejects.toThrow();
+    await expect(rooted.read("nested/../data.txt")).rejects.toThrow();
+
+    await symlink(join(outsidePath, "secret.txt"), join(rootPath, "leaf-link"));
+    await symlink(outsidePath, join(rootPath, "parent-link"), "dir");
+    await expect(rooted.read("leaf-link")).rejects.toThrow();
+    await expect(rooted.read("parent-link/secret.txt")).rejects.toThrow();
+    await expect(rooted.write("parent-link/overwrite.txt", "bad")).rejects.toThrow();
+    expect(await readFile(join(outsidePath, "secret.txt"), "utf8")).toBe("secret");
+
+    await symlink(join(outsidePath, "secret.txt"), join(rootPath, "replace-link"));
+    await rooted.write("replace-link", "safe");
+    expect(await readFile(join(outsidePath, "secret.txt"), "utf8")).toBe("secret");
+    expect(await readFile(join(rootPath, "replace-link"), "utf8")).toBe("safe");
+
+    await symlink(join(outsidePath, "secret.txt"), join(rootPath, "delete-link"));
+    await rooted.delete("delete-link");
+    expect(await readFile(join(outsidePath, "secret.txt"), "utf8")).toBe("secret");
+  });
+
+  test("rejects symlinked root entries and does not recursively delete directories", async () => {
+    const rootPath = join(dir, "root");
+    const outsidePath = join(dir, "outside");
+    await mkdir(rootPath);
+    await mkdir(outsidePath);
+    await writeFile(join(rootPath, "file.txt"), "x");
+    expect(() => new RootedFs(".")).toThrow();
+    const rooted = new RootedFs(rootPath);
+    await mkdir(join(rootPath, "directory"));
+    await writeFile(join(rootPath, "directory", "kept.txt"), "kept");
+    await expect(rooted.delete("directory")).rejects.toThrow();
+    expect(await readFile(join(rootPath, "directory", "kept.txt"), "utf8")).toBe("kept");
+    await expect(rooted.delete("")).rejects.toThrow();
+    await expect(rooted.delete("..")).rejects.toThrow();
+    await expect(rooted.delete("nested/")).rejects.toThrow();
+    await expect(rooted.delete("file.txt/child")).rejects.toThrow();
+  });
 });

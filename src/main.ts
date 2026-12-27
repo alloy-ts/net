@@ -14,8 +14,9 @@ export type { SSEEventInit, SSEStream, SSECContext } from "./streaming.ts";
 // captured native listener: `new Server(stackOrHandler, options?)`,
 // not listening until listen()/start().
 export const Stack = net.Stack;
-export const { RegExpRouter, TrieRouter, SmartRouter, AbortFlag } = net;
+export const { RegExpRouter, TrieRouter, SmartRouter, AbortFlag, RootedFile } = net;
 export type Stack = net.Stack;
+export type RootedFile = InstanceType<typeof net.RootedFile>;
 export { Client } from "./client.ts";
 export type { ClientOptions } from "./client.ts";
 // Declarative overlay: serve(options) compiles routes into a Stack
@@ -42,6 +43,9 @@ export type HeaderPair = net.HeaderPair;
 // built-ins; this file only re-exports them and names their types.
 const web = net.web();
 export const { Request, Response, File, Blob, Headers, fetch } = web;
+/** Explicit filesystem capability; paths are relative to its granted root. */
+export const RootedFs = net.RootedFs;
+export type RootedFs = InstanceType<typeof net.RootedFs>;
 export type Request = InstanceType<typeof web.Request>;
 export type Response = InstanceType<typeof web.Response>;
 export type File = InstanceType<typeof web.File>;
