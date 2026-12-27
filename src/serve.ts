@@ -183,6 +183,7 @@ type Lifecycle = "idle" | "binding" | "listening" | "stopping";
  */
 export class Server extends NativeServer {
   #current: Stack;
+  #stackHandle: Stack | undefined;
   #options: ServeOptions;
   #direct: boolean;
   #imperative: Imperative[] = [];
@@ -281,7 +282,7 @@ export class Server extends NativeServer {
 
   /** Stable delegating handle; registrations always target the latest generation. */
   get stack(): Stack {
-    return this.#stackView([]);
+    return (this.#stackHandle ??= this.#stackView([]));
   }
 
   override get version(): bigint {
