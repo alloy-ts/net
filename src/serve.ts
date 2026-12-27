@@ -550,6 +550,14 @@ export class Server extends NativeServer {
       throw new TypeError("reload cannot clear port or host");
     }
     const merged: ServeOptions = { ...this.#options };
+    // host and hostname are aliases, not independent settings. A patch
+    // through either spelling replaces the canonical value instead of
+    // conflicting with the stale spelling retained from the base config.
+    const patchedHost = patch.host !== undefined ? patch.host : patch.hostname;
+    if (patchedHost !== undefined && patchedHost !== null) {
+      merged.host = patchedHost;
+      delete merged.hostname;
+    }
     for (const [key, value] of Object.entries(patch)) {
       if (value === undefined) continue;
       if (value === null) {
