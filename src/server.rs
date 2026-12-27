@@ -1564,7 +1564,7 @@ fn store_fn_raw(_env: &Env, reference: &UserFn) -> Result<UserFn> {
 fn borrow_fn<'env>(
     env: &'env Env,
     reference: &UserFn,
-) -> Result<Function<CallArgs<(Unknown<'env>, Unknown<'env>)>, Unknown<'env>>> {
+) -> Result<Function<'env, CallArgs<(Unknown<'env>, Unknown<'env>)>, Unknown<'env>>> {
     let value = reference.get(env)?;
     unsafe { Function::from_napi_value(env.raw(), value.raw()) }
 }
