@@ -340,6 +340,8 @@ describe("ActiveSlot + specificity conformance", () => {
         .get("/stale-stack", (c) => c.text("stale-stack"));
       oldBase.get("/a", async (_c, next) => next()).get((c) => c.text("base-a"));
       server.get("/after-reload", (c) => c.text("late"));
+      // Replay must preserve each basePath view's implicit path state.
+      server.reload({ timeoutMs: 1000 });
 
       for (const [path, body] of [
         ["/current", "current"],
