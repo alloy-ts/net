@@ -116,7 +116,12 @@ export interface Io {
   close(): Promise<void>;
 }
 
-export declare function createIo(options: IoOptions): Io;\n\n// Local Node adapter supplied by PR #7:\nexport class RootedFileCapability implements FileCapability {\n  constructor(root: import(\"../main.ts\").FileRoot);\n}
+export declare function createIo(options: IoOptions): Io;
+
+// Local Node adapter supplied by PR #7:
+export class RootedFileCapability implements FileCapability {
+  constructor(root: import("../main.ts").FileRoot);
+}
 ```
 
 ### Semantics
