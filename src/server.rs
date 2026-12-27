@@ -149,6 +149,31 @@ impl StreamRegistry {
     }
 }
 
+/// Aborts the per-request JS signal if the dispatch future is dropped
+/// before it completes (for example, when the client disconnects).
+struct DispatchAbortGuard {
+    streams: Arc<StreamRegistry>,
+    armed: bool,
+}
+
+impl DispatchAbortGuard {
+    fn new(streams: Arc<StreamRegistry>) -> Self {
+        Self { streams, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for DispatchAbortGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.streams.abort_once("Request cancelled");
+        }
+    }
+}
+
 impl StreamRegistry {
     fn register(&self, body: net::Body) -> u32 {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -2667,6 +2692,7 @@ async fn dispatch_inner(
         ..JsState::default()
     }));
     let streams = Arc::new(StreamRegistry::for_request(head, deadline.is_some()));
+    let mut abort_guard = DispatchAbortGuard::new(streams.clone());
     let env = Arc::new(JsEnv {
         env_value,
         state: state.clone(),
@@ -2679,6 +2705,7 @@ async fn dispatch_inner(
     request.headers = prepared.headers;
     request.body = prepared.body.clone();
     let response = generation_stack.dispatch(request, env).await;
+    abort_guard.disarm();
     streams.timeout_active.store(false, Ordering::SeqCst);
     let response = guard_response(response, lease);
     let (execution, timeout_cleanup) = {
