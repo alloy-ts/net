@@ -619,6 +619,10 @@ pub struct Stack<E = ()> {
     base_path: String,
 }
 
+/// Backwards-compatible application builder name. A Server is a Stack;
+/// the native/HTTP adapter is provided separately by crate::native.
+pub type Server<E = ()> = Stack<E>;
+
 
 impl<E> Clone for Stack<E> {
     fn clone(&self) -> Self {
@@ -737,6 +741,12 @@ impl<E> Stack<E> {
         self.try_add_middleware(path, Arc::new(handler))
             .unwrap_or_else(|error| panic!("{error}"));
         self.clone()
+    }
+
+    /// Register a composable layer. This is an alias for middleware
+    /// registration and keeps the Rust application-builder vocabulary.
+    pub fn layer(&self, path: &str, handler: impl Handler<E> + 'static) -> Self {
+        self.use_(path, handler)
     }
 
     pub fn all(&self, path: &str, handler: impl Handler<E> + 'static) -> Self {
