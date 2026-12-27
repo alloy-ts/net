@@ -44,6 +44,7 @@ dependencies = [
  "futures-core",
  "futures-util",
  "http-request",
+ "libc",
  "napi",
  "napi-build",
  "napi-derive",
