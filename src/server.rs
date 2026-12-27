@@ -198,6 +198,21 @@ struct RegistryGuard {
     legacy: bool,
 }
 
+/// If the HTTP adapter drops a dispatch future before it produces a
+/// response, notify the JS request signal as well as dropping Rust state.
+struct DispatchCancellationGuard {
+    streams: Arc<StreamRegistry>,
+    completed: bool,
+}
+
+impl Drop for DispatchCancellationGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.streams.abort_once("HTTP request cancelled before response");
+        }
+    }
+}
+
 impl Drop for RegistryGuard {
     fn drop(&mut self) {
         if self.legacy {
@@ -2667,6 +2682,10 @@ async fn dispatch_inner(
         ..JsState::default()
     }));
     let streams = Arc::new(StreamRegistry::for_request(head, deadline.is_some()));
+    let mut dispatch_guard = DispatchCancellationGuard {
+        streams: streams.clone(),
+        completed: false,
+    };
     let env = Arc::new(JsEnv {
         env_value,
         state: state.clone(),
@@ -2679,6 +2698,7 @@ async fn dispatch_inner(
     request.headers = prepared.headers;
     request.body = prepared.body.clone();
     let response = generation_stack.dispatch(request, env).await;
+    dispatch_guard.completed = true;
     streams.timeout_active.store(false, Ordering::SeqCst);
     let response = guard_response(response, lease);
     let (execution, timeout_cleanup) = {
