@@ -272,6 +272,22 @@ describe("ActiveSlot + specificity conformance", () => {
     expect(() => new Server({ routes: { "/x": new Response("body") } })).toThrow(/factory/);
   });
 
+  test("route method maps reject Stack API names instead of invoking them", () => {
+    const handler = () => new Response("unexpected");
+    expect(() => new Server({
+      routes: { "/unsafe": { fire: handler } } as never,
+    })).toThrow(/unsupported route method key/);
+    expect(() => new Server({
+      routes: { "/unsafe": { use: handler } } as never,
+    })).toThrow(/unsupported route method key/);
+  });
+
+  test("failed imperative registration is not replayed by later reloads", () => {
+    const server = new Server();
+    expect(() => server.get("/bad", undefined as never)).toThrow();
+    expect(() => server.reload({ timeoutMs: 1 })).not.toThrow();
+  });
+
   test("imperative survives reload Keep; failed reload keeps live; direct throws", async () => {
     const server = serve({
       port: 0,
