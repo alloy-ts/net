@@ -2939,6 +2939,7 @@ async fn call_legacy(
                 body: stream,
                 head: prepared.method.eq_ignore_ascii_case("HEAD"),
                 head_content_length: None,
+                head_stream_suppressed: streams.head_stream_suppressed.load(Ordering::SeqCst),
                 execution: None,
             }))
         }
