@@ -177,6 +177,20 @@ impl File {
         Ok(bytes.len() as u32)
     }
 
+    #[cfg(test)]
+    #[test]
+    fn size_reports_missing_metadata_instead_of_empty_file() {
+        let path = std::env::temp_dir().join(format!(
+            "alloy-net-file-size-missing-{}",
+            std::process::id()
+        ));
+        let file = File {
+            path,
+            mime_type: "text/plain".to_owned(),
+        };
+        assert!(file.size().is_err());
+    }
+
     /// Delete file or directory.
     #[napi]
     pub fn delete(&self, options: Option<DeleteOptions>) -> napi::Result<()> {
