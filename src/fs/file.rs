@@ -180,20 +180,6 @@ impl File {
         Ok(bytes.len() as u32)
     }
 
-    #[cfg(test)]
-    #[test]
-    fn size_preserves_missing_file_semantics() {
-        let path = std::env::temp_dir().join(format!(
-            "alloy-net-file-size-missing-{}",
-            std::process::id()
-        ));
-        let file = File {
-            path,
-            mime_type: "text/plain".to_owned(),
-        };
-        assert_eq!(file.size().unwrap(), 0.0);
-    }
-
     /// Delete file or directory.
     #[napi]
     pub fn delete(&self, options: Option<DeleteOptions>) -> napi::Result<()> {
@@ -214,5 +200,23 @@ impl File {
             })?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::File;
+
+    #[test]
+    fn size_preserves_missing_file_semantics() {
+        let path = std::env::temp_dir().join(format!(
+            "alloy-net-file-size-missing-{}",
+            std::process::id()
+        ));
+        let file = File {
+            path,
+            mime_type: "text/plain".to_owned(),
+        };
+        assert_eq!(file.size().unwrap(), 0.0);
     }
 }
