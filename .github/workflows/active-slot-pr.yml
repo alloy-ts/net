@@ -1,0 +1,50 @@
+name: Active-slot PR verification
+
+on:
+  push:
+    branches:
+      - fix/active-slot-live-builder-pr23
+  pull_request:
+    branches:
+      - feat/activeslot-specificity
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Linux build, static checks, and tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Install JavaScript dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Build native addon and package
+        run: npm run build
+
+      - name: Lint and type-check
+        run: npx vp check --no-fmt
+
+      - name: Check generated TypeScript declarations
+        run: npm run check:types
+
+      - name: Check Rust targets
+        run: cargo check --all-targets
+
+      - name: Run JavaScript and Rust tests
+        run: npm test
