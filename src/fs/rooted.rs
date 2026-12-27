@@ -15,7 +15,7 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
@@ -218,7 +218,7 @@ impl RootedFs {
         let root = self.root.clone();
         let file = tokio::task::spawn_blocking(move || root.open_read(&path))
             .await.map_err(napi_error)?.map_err(napi_error)?;
-        Ok(RootedFile { file: Arc::new(file), closed: Arc::new(AtomicBool::new(false)) })
+        Ok(RootedFile { file: Mutex::new(Some(Arc::new(file))), closed: Arc::new(AtomicBool::new(false)) })
     }
 
     /// Read a regular file beneath the granted root.
@@ -308,7 +308,7 @@ impl RootedFs {
 /// An opened file pinned to the identity selected by RootedFs.open().
 #[napi(namespace = "net")]
 pub struct RootedFile {
-    file: Arc<StdFile>,
+    file: Mutex<Option<Arc<StdFile>>>,
     closed: Arc<AtomicBool>,
 }
 
@@ -317,13 +317,16 @@ impl RootedFile {
     #[napi(getter)]
     pub fn size(&self) -> napi::Result<f64> {
         if self.closed.load(Ordering::Acquire) { return Err(napi::Error::from_reason("RootedFile is closed")); }
-        let size = self.file.metadata().map_err(napi_error)?.len();
+        let file = self.file.lock().unwrap_or_else(|e| e.into_inner()).as_ref().cloned()
+            .ok_or_else(|| napi::Error::from_reason("RootedFile is closed"))?;
+        let size = file.metadata().map_err(napi_error)?.len();
         if size > 9_007_199_254_740_991 { return Err(napi::Error::from_reason("file size exceeds JavaScript safe integer range")); }
         Ok(size as f64)
     }
     #[napi]
     pub fn close(&self) -> napi::Result<()> {
         self.closed.store(true, Ordering::Release);
+        self.file.lock().unwrap_or_else(|e| e.into_inner()).take();
         Ok(())
     }
 
@@ -337,7 +340,8 @@ impl RootedFile {
         if self.closed.load(Ordering::Acquire) { return Err(napi::Error::from_reason("RootedFile is closed")); }
         let start = start as u64;
         let end = end as u64;
-        let file = self.file.clone();
+        let file = self.file.lock().unwrap_or_else(|e| e.into_inner()).as_ref().cloned()
+            .ok_or_else(|| napi::Error::from_reason("RootedFile is closed"))?;
         let bytes = tokio::task::spawn_blocking(move || {
             use std::os::unix::fs::FileExt;
             let size = file.metadata()?.len();
