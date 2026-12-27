@@ -5,8 +5,12 @@ const hang = () => new Promise<never>(() => {});
 
 describe("handler timeout", () => {
   test("hung handler returns 504 via request(), fast handler unaffected", async () => {
+    let timedOutSignal: AbortSignal | undefined;
     const stack = new Stack({ timeoutMs: 30 });
-    stack.get("/hang", hang);
+    stack.get("/hang", (c) => {
+      timedOutSignal = c.signal;
+      return hang();
+    });
     stack.get("/fast", (c) => c.text("ok"));
     stack.get("/slow", async (c) => {
       await new Promise((resolve) => setTimeout(resolve, 10));
@@ -18,6 +22,8 @@ describe("handler timeout", () => {
     expect(timedOut.status).toBe(504);
     expect(await timedOut.text()).toBe("Gateway Timeout");
     expect(Date.now() - started).toBeLessThan(2000);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(timedOutSignal?.aborted).toBe(true);
 
     expect((await stack.request("/fast")).status).toBe(200);
     const slow = await stack.request("/slow");

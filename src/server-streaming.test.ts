@@ -114,13 +114,21 @@ describe("streamed bodies", () => {
     expect(body).toContain("data: two\n\n");
     expect(body).toContain(": heartbeat\n\n");
   });
+
   test("HEAD cancels a response stream without pulling it", async () => {
     let pulls = 0;
     let cancels = 0;
-    const source = new ReadableStream<Uint8Array>({
-      pull() { pulls += 1; },
-      cancel() { cancels += 1; },
-    }, { highWaterMark: 0 });
+    const source = new ReadableStream<Uint8Array>(
+      {
+        pull() {
+          pulls += 1;
+        },
+        cancel() {
+          cancels += 1;
+        },
+      },
+      { highWaterMark: 0 },
+    );
     const stack = new Stack();
     stack.head("/head", () => new Response(source));
     const response = await stack.request("/head");
@@ -138,9 +146,15 @@ describe("streamed bodies", () => {
     stack.get("/disconnect", (c) => {
       requestSignal = c.signal;
       const source = new ReadableStream<Uint8Array>({
-        start(controller) { controller.enqueue(new TextEncoder().encode("first")); },
-        pull() { return new Promise<void>(() => {}); },
-        cancel() { cancelled = true; },
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode("first"));
+        },
+        pull() {
+          return new Promise<void>(() => {});
+        },
+        cancel() {
+          cancelled = true;
+        },
       });
       return c.body(source);
     });

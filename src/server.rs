@@ -255,7 +255,10 @@ impl JsHandler {
                 Ok(outcome) => outcome,
                 // Guard removes the entry: late JS pickup finds
                 // nothing, late results are discarded with the promise.
-                Err(_) => return Err(net::Error::timeout()),
+                Err(_) => {
+                    ctx.env.streams.abort_once("Handler timeout");
+                    return Err(net::Error::timeout());
+                },
             },
             None => call.await,
         };
@@ -1681,7 +1684,7 @@ fn signal_object(env: &Env, ctx: &NetContext<JsEnv>) -> Result<Unknown<'static>>
                 let object: Object =
                     unsafe { Object::from_napi_value(ctx.env.raw(), controller.raw())? };
                 if let Ok(abort) = object.get_named_property::<Function<String, Unknown>>("abort") {
-                    let _ = abort.call(reason);
+                    let _ = abort.apply(object, reason);
                 }
             }
             Ok(())
@@ -1716,18 +1719,20 @@ fn signal_object(env: &Env, ctx: &NetContext<JsEnv>) -> Result<Unknown<'static>>
             timer_fn,
             remaining.as_millis().min(u32::MAX as u128) as u32,
         )))?;
-        let timer_ref = create_js_ref(env, &timer)?;
+        let timer_ref = StdMutex::new(Some(create_js_ref(env, &timer)?));
         let cleanup_fn: Function<(), ()> = env.create_function_from_closure(
             "clearRequestTimeout",
             move |ctx| {
-                if let Ok(global) = ctx.env.get_global()
-                    && let Ok(clear) =
-                        global.get_named_property::<Function<Unknown, Unknown>>("clearTimeout")
-                    && let Ok(value) = timer_ref.get(ctx.env)
-                {
-                    let _ = clear.call(value);
+                if let Some(timer_ref) = timer_ref.lock_recover().take() {
+                    if let Ok(global) = ctx.env.get_global()
+                        && let Ok(clear) =
+                            global.get_named_property::<Function<Unknown, Unknown>>("clearTimeout")
+                        && let Ok(value) = timer_ref.get(ctx.env)
+                    {
+                        let _ = clear.call(value);
+                    }
+                    let _ = timer_ref.unref(ctx.env);
                 }
-                let _ = timer_ref.unref(ctx.env);
                 Ok(())
             },
         )?;
