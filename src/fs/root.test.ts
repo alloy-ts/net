@@ -31,19 +31,6 @@ if (process.platform !== "win32") {
       expect(await root.exists("nested/child/data.bin")).toBe(false);
     });
 
-    test("bounds whole-file reads while preserving streaming for larger files", async () => {
-    const root = new FileRoot(dir);
-    const bytes = new Uint8Array(16 * 1024 * 1024 + 1);
-    await root.write("large.bin", bytes);
-    await expect(root.read("large.bin")).rejects.toThrow(/16 MiB whole-file limit/);
-
-    const reader = root.stream("large.bin").getReader();
-    const first = await reader.read();
-    expect(first.done).toBe(false);
-    expect(first.value!.byteLength).toBeLessThanOrEqual(64 * 1024);
-    await reader.cancel();
-  });
-
   test("rejects absolute paths and traversal before filesystem access", async () => {
       const root = new FileRoot(dir);
       await expect(root.read("../outside")).rejects.toThrow();
@@ -99,3 +86,28 @@ if (process.platform !== "win32") {
     expect(() => new FileRoot(dir)).toThrow(/not implemented on this platform/);
   });
 }
+
+
+describe("FileRoot whole-file read limit and streaming", () => {
+  test("rejects over-limit whole-file reads on every supported platform and streams the complete file", async () => {
+    const root = new FileRoot(dir);
+    const expectedSize = 16 * 1024 * 1024 + 1;
+    const bytes = new Uint8Array(expectedSize);
+    bytes.fill(0x5a);
+    await root.write("large.bin", bytes);
+
+    await expect(root.read("large.bin")).rejects.toThrow(/16 MiB whole-file limit/);
+
+    const reader = root.stream("large.bin").getReader();
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      expect(value.byteLength).toBeGreaterThan(0);
+      expect(value.byteLength).toBeLessThanOrEqual(64 * 1024);
+      for (const byte of value) expect(byte).toBe(0x5a);
+      total += value.byteLength;
+    }
+    expect(total).toBe(expectedSize);
+  });
+});
