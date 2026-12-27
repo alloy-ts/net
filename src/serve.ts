@@ -183,6 +183,7 @@ type Lifecycle = "idle" | "binding" | "listening" | "stopping";
  */
 export class Server extends NativeServer {
   #current: Stack;
+  #stackHandle!: Stack;
   #options: ServeOptions;
   #direct: boolean;
   #imperative: Imperative[] = [];
@@ -225,6 +226,7 @@ export class Server extends NativeServer {
       host: options.host ?? options.hostname,
     });
     this.#current = current;
+    this.#stackHandle = this.#makeStackHandle();
     this.#direct = isStack;
     this.#options = isHandler
       ? { ...options, fetch: stackOrHandlerOrOptions as ServeHandler }
@@ -244,9 +246,12 @@ export class Server extends NativeServer {
     this.#ready.catch(() => undefined);
   }
 
-  /** Current stack snapshot builder; identity changes on reload. */
+  /**
+   * Stable, server-owned Stack facade. A saved handle always resolves
+   * methods against the current builder, including after reload.
+   */
   get stack(): Stack {
-    return this.#current;
+    return this.#stackHandle;
   }
 
   override get version(): bigint {
@@ -254,17 +259,95 @@ export class Server extends NativeServer {
   }
 
   #publish(): void {
-    // The overlay's current Stack owns a builder separate from the
-    // listener's ActiveSlot after reload. Publish every imperative
-    // mutation through the listener, not only explicit reloads.
+    // Every mutation of the server-owned builder is published as one
+    // listener generation. In-flight requests retain their old lease.
     (this as unknown as { replaceStack(stack: Stack): number }).replaceStack(this.#current);
   }
 
   #record(kind: ImperativeKind, apply: (stack: Stack) => void): this {
-    this.#imperative.push({ kind, apply });
+    // Apply before recording: a rejected registration must not poison
+    // every later reload by remaining in the replay log.
     apply(this.#current);
     this.#publish();
+    this.#imperative.push({ kind, apply });
     return this;
+  }
+
+  #makeStackHandle(resolveView: (stack: Stack) => Stack = (stack) => stack): Stack {
+    const server = this;
+    const kinds: Record<string, ImperativeKind> = {
+      get: "route", post: "route", put: "route", delete: "route",
+      patch: "route", head: "route", options: "route", query: "route",
+      all: "route", on: "route", route: "route",
+      use: "middleware", notFound: "notFound", onError: "error",
+    };
+    const target = resolveView(this.#current);
+    return new Proxy(target, {
+      get(_target, property) {
+        const current = resolveView(server.#current);
+        if (property === "basePath") {
+          return (path: string) =>
+            server.#makeStackHandle((stack) => resolveView(stack).basePath(path));
+        }
+        const value = Reflect.get(current, property, current) as unknown;
+        if (typeof value !== "function") return value;
+        const method = String(property);
+        if (kinds[method]) {
+          return (...args: unknown[]) => {
+            server.#record(kinds[method], (stack) => {
+              const view = resolveView(stack);
+              const register = Reflect.get(view, property, view) as (...values: unknown[]) => unknown;
+              register.apply(view, args);
+            });
+            return proxy;
+          };
+        }
+        return (...args: unknown[]) => {
+          const view = resolveView(server.#current);
+          const callable = Reflect.get(view, property, view) as (...values: unknown[]) => unknown;
+          const result = callable.apply(view, args);
+          // Stack methods are fluent. Keep the stable facade through a
+          // chain rather than leaking a generation-bound native handle.
+          return result instanceof net.Stack ? proxy : result;
+        };
+      },
+    }) as Stack;
+
+    function proxyTarget(): never {
+      throw new Error("unreachable");
+    }
+    // The closure is assigned after Proxy construction so method
+    // wrappers can return the exact same stable facade.
+    const proxy = new Proxy(target, {
+      get(_target, property) {
+        const current = resolveView(server.#current);
+        if (property === "basePath") {
+          return (path: string) =>
+            server.#makeStackHandle((stack) => resolveView(stack).basePath(path));
+        }
+        const value = Reflect.get(current, property, current) as unknown;
+        if (typeof value !== "function") return value;
+        const method = String(property);
+        if (kinds[method]) {
+          return (...args: unknown[]) => {
+            server.#record(kinds[method], (stack) => {
+              const view = resolveView(stack);
+              const register = Reflect.get(view, property, view) as (...values: unknown[]) => unknown;
+              register.apply(view, args);
+            });
+            return proxy;
+          };
+        }
+        return (...args: unknown[]) => {
+          const view = resolveView(server.#current);
+          const callable = Reflect.get(view, property, view) as (...values: unknown[]) => unknown;
+          const result = callable.apply(view, args);
+          return result instanceof net.Stack ? proxy : result;
+        };
+      },
+    });
+    void proxyTarget;
+    return proxy;
   }
 
   get(...args: Parameters<Stack["get"]>): this {
@@ -304,31 +387,9 @@ export class Server extends NativeServer {
     return this.#record("route", (stack) => stack.route(path, sub));
   }
 
-  /** Prefixed Stack view, not a Server: no listener is manufactured.
-   * Registrations on the view are imperative entries of this server
-   * and survive reload on Keep. */
+  /** A prefixed view that remains attached to this Server across reloads. */
   basePath(path: string): Stack {
-    const view = this.#current.basePath(path);
-    const kinds: Record<string, ImperativeKind> = {
-      get: "route", post: "route", put: "route", delete: "route",
-      patch: "route", head: "route", options: "route", query: "route",
-      all: "route", on: "route", route: "route",
-      use: "middleware", notFound: "notFound", onError: "error",
-    };
-    for (const [method, kind] of Object.entries(kinds)) {
-      const original = (view as unknown as Record<string, Function>)[method]!.bind(view);
-      (view as unknown as Record<string, Function>)[method] = (...args: unknown[]) => {
-        this.#imperative.push({
-          kind,
-          apply: (stack) =>
-            (stack.basePath(path) as unknown as Record<string, Function>)[method]!(...args),
-        });
-        const result = original(...args);
-        this.#publish();
-        return result;
-      };
-    }
-    return view;
+    return this.#makeStackHandle((stack) => stack.basePath(path));
   }
 
   notFound(...args: Parameters<Stack["notFound"]>): this {
