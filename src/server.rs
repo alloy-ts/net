@@ -3097,7 +3097,7 @@ fn finish_wire(env: &Env, wire: Wire) -> Result<Unknown<'static>> {
             .iter()
             .any(|(key, _)| key.eq_ignore_ascii_case("content-length"))
             && let Some(length) = wire.head_content_length.or_else(|| {
-                if head_unknown_length { None } else { wire.body.len() }
+                if wire.head_stream_suppressed { None } else { wire.body.len() }
             })
         {
             headers.push(("content-length".into(), length.to_string()));
@@ -3445,7 +3445,7 @@ async fn axum_dispatch(
     }
     if wire.head && status != StatusCode::NO_CONTENT && status != StatusCode::NOT_MODIFIED {
         if let Some(length) = declared_length.or(wire.head_content_length).or_else(|| {
-            if wire.head_stream_suppressed { None } else { wire.body.len() }
+            if head_unknown_length { None } else { wire.body.len() }
         }) {
             response = response.header(axum::http::header::CONTENT_LENGTH, length.to_string());
         }
