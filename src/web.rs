@@ -46,7 +46,7 @@ impl JsValuesTupleIntoVec for Args {
 
 type FnRef = FunctionRef<Args, Js>;
 
-fn own(value: Unknown) -> Js {
+fn own<'env>(value: Unknown<'env>) -> Js {
     // Same env, same handle scope as the caller; the 'static is a lie the
     // rest of this module contains by never storing these across calls
     // without a napi_ref (see JsRef / FnRef).
@@ -80,7 +80,7 @@ fn is_nullish(value: &Js) -> bool {
     )
 }
 
-fn as_object(env: &Env, value: Js) -> Result<Object<'static>> {
+fn as_object<'env>(env: &'env Env, value: Js) -> Result<Object<'env>> {
     Ok(unsafe { Object::from_napi_value(env.raw(), value.raw())? })
 }
 
@@ -143,7 +143,7 @@ fn set_prototype_of(env: &Env, object: Js, prototype: Js) -> Result<()> {
     Ok(())
 }
 
-fn define_property(env: &Env, object: Js, key: Js, descriptor: Object) -> Result<()> {
+fn define_property<'env>(env: &'env Env, object: Js, key: Js, descriptor: Object<'env>) -> Result<()> {
     let object_ctor = global(env, "Object")?;
     let define = get(env, object_ctor, "defineProperty")?;
     call(
@@ -166,7 +166,7 @@ fn define_value(env: &Env, object: Js, name: &str, value: Js) -> Result<()> {
 
 fn define_getter<F>(env: &Env, object: Js, name: &str, getter: F) -> Result<()>
 where
-    F: 'static + Fn(FunctionCallContext) -> Result<Js>,
+    F: 'static + for<'env> Fn(FunctionCallContext<'env>) -> Result<Js>,
 {
     let function: Function<Args, Js> = env.create_function_from_closure(name, getter)?;
     let mut descriptor = Object::new(env)?;
@@ -178,7 +178,7 @@ where
 
 fn define_method<F>(env: &Env, object: Js, name: &str, method: F) -> Result<()>
 where
-    F: 'static + Fn(FunctionCallContext) -> Result<Js>,
+    F: 'static + for<'env> Fn(FunctionCallContext<'env>) -> Result<Js>,
 {
     let function: Function<Args, Js> = env.create_function_from_closure(name, method)?;
     define_value(env, object, name, own(function.to_unknown()))
@@ -282,7 +282,7 @@ fn make_subclass<F>(
     constructor: F,
 ) -> Result<Js>
 where
-    F: 'static + Fn(FunctionCallContext) -> Result<Js>,
+    F: 'static + for<'env> Fn(FunctionCallContext<'env>) -> Result<Js>,
 {
     let super_ctor = global(env, super_name)?;
     let ctor: Function<Args, Js> = env.create_function_from_closure(name, constructor)?;
@@ -306,7 +306,7 @@ fn prototype_of(env: &Env, ctor: Js) -> Result<Js> {
 
 fn build_request(env: &Env, shared: &Arc<Shared>) -> Result<Js> {
     let ctor_shared = shared.clone();
-    let ctor = make_subclass(env, "Request", "Request", 1, &shared.request, move |ctx| {
+    let ctor = make_subclass(env, "Request", "Request", 1, &shared.request, move |ctx: FunctionCallContext<'_>| {
         let args = ctx.arguments::<Js>()?;
         let super_ctor = global(ctx.env, "Request")?;
         let new_target = ctor_shared.request_ctor(ctx.env)?;
@@ -315,13 +315,13 @@ fn build_request(env: &Env, shared: &Arc<Shared>) -> Result<Js> {
     let prototype = prototype_of(env, ctor)?;
 
     let start_shared = shared.clone();
-    define_method(env, prototype, "start", move |ctx| {
+    define_method(env, prototype, "start", move |ctx: FunctionCallContext<'_>| {
         let this: Js = ctx.this()?;
         web_fetch(ctx.env, &start_shared, vec![this])
     })?;
 
     let clone_shared = shared.clone();
-    define_method(env, prototype, "clone", move |ctx| {
+    define_method(env, prototype, "clone", move |ctx: FunctionCallContext<'_>| {
         let this: Js = ctx.this()?;
         // super.clone(): the global prototype method, so bodyUsed and
         // one-shot semantics are the runtime's.
@@ -360,7 +360,7 @@ fn build_response(env: &Env, shared: &Arc<Shared>) -> Result<Js> {
         "Response",
         0,
         &shared.response,
-        move |ctx| {
+        move |ctx: FunctionCallContext<'_>| {
             let mut args = ctx.arguments::<Js>()?;
             // A File body streams from disk instead of buffering. The web
             // File is not a #[napi] class, so it is recognized by its
@@ -380,7 +380,7 @@ fn build_response(env: &Env, shared: &Arc<Shared>) -> Result<Js> {
 
     // Static redirect with the facade's validation; `json` / `error` are
     // inherited from the global constructor via the prototype chain.
-    define_method(env, ctor, "redirect", move |ctx| {
+    define_method(env, ctor, "redirect", move |ctx: FunctionCallContext<'_>| {
         let url: Js = ctx.get(0)?;
         let status: f64 = if ctx.length() > 1 {
             ctx.get::<f64>(1).unwrap_or(302.0)
@@ -428,7 +428,7 @@ fn native_file(path: &str, mime_type: &str) -> Result<crate::fs::File> {
     )
 }
 
-fn this_file_state(ctx: &FunctionCallContext, shared: &Shared) -> Result<(Js, String, String)> {
+fn this_file_state(ctx: &FunctionCallContext<'_>, shared: &Shared) -> Result<(Js, String, String)> {
     let this: Js = ctx.this()?;
     let Some((path, mime_type)) = file_state(ctx.env, shared, this) else {
         // Built-ins throw TypeError for incompatible receivers.
@@ -443,7 +443,7 @@ fn this_file_state(ctx: &FunctionCallContext, shared: &Shared) -> Result<(Js, St
 
 fn build_file(env: &Env, shared: &Arc<Shared>) -> Result<Js> {
     let ctor_shared = shared.clone();
-    let ctor = make_subclass(env, "File", "File", 2, &shared.file, move |ctx| {
+    let ctor = make_subclass(env, "File", "File", 2, &shared.file, move |ctx: FunctionCallContext<'_>| {
         let env: &Env = ctx.env;
         let input: Js = ctx.get(0)?;
         let options: Js = if ctx.length() > 1 {
@@ -526,7 +526,7 @@ fn build_file(env: &Env, shared: &Arc<Shared>) -> Result<Js> {
 
     // Lazy disk getters shadowing the global File/Blob prototype getters.
     let getter_shared = shared.clone();
-    define_getter(env, prototype, "name", move |ctx| {
+    define_getter(env, prototype, "name", move |ctx: FunctionCallContext<'_>| {
         let (_, path, _) = this_file_state(&ctx, &getter_shared)?;
         let name = Path::new(&path)
             .file_name()
@@ -535,7 +535,7 @@ fn build_file(env: &Env, shared: &Arc<Shared>) -> Result<Js> {
         js_string(ctx.env, &name)
     })?;
     let getter_shared = shared.clone();
-    define_getter(env, prototype, "size", move |ctx| {
+    define_getter(env, prototype, "size", move |ctx: FunctionCallContext<'_>| {
         let (_, path, _) = this_file_state(&ctx, &getter_shared)?;
         let size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
         let raw = unsafe { ToNapiValue::to_napi_value(ctx.env.raw(), size as f64)? };
@@ -544,12 +544,12 @@ fn build_file(env: &Env, shared: &Arc<Shared>) -> Result<Js> {
         }))
     })?;
     let getter_shared = shared.clone();
-    define_getter(env, prototype, "type", move |ctx| {
+    define_getter(env, prototype, "type", move |ctx: FunctionCallContext<'_>| {
         let (_, _, mime_type) = this_file_state(&ctx, &getter_shared)?;
         js_string(ctx.env, &mime_type)
     })?;
     let getter_shared = shared.clone();
-    define_getter(env, prototype, "lastModified", move |ctx| {
+    define_getter(env, prototype, "lastModified", move |ctx: FunctionCallContext<'_>| {
         let (_, path, _) = this_file_state(&ctx, &getter_shared)?;
         let millis = std::fs::metadata(&path)
             .and_then(|meta| meta.modified())
@@ -562,13 +562,13 @@ fn build_file(env: &Env, shared: &Arc<Shared>) -> Result<Js> {
             Unknown::from_napi_value(ctx.env.raw(), raw)?
         }))
     })?;
-    define_getter(env, prototype, "webkitRelativePath", move |ctx| {
+    define_getter(env, prototype, "webkitRelativePath", move |ctx: FunctionCallContext<'_>| {
         js_string(ctx.env, "")
     })?;
 
     for name in ["exists", "exist"] {
         let method_shared = shared.clone();
-        define_method(env, prototype, name, move |ctx| {
+        define_method(env, prototype, name, move |ctx: FunctionCallContext<'_>| {
             let (_, path, mime_type) = this_file_state(&ctx, &method_shared)?;
             let file = native_file(&path, &mime_type)?;
             let promise = ctx.env.spawn_future(async move { file.exists().await })?;
@@ -577,7 +577,7 @@ fn build_file(env: &Env, shared: &Arc<Shared>) -> Result<Js> {
     }
 
     let method_shared = shared.clone();
-    define_method(env, prototype, "write", move |ctx| {
+    define_method(env, prototype, "write", move |ctx: FunctionCallContext<'_>| {
         let (_, path, mime_type) = this_file_state(&ctx, &method_shared)?;
         let data: Js = ctx.get(0)?;
         let bytes = if data.get_type().ok() == Some(ValueType::String) {
@@ -593,7 +593,7 @@ fn build_file(env: &Env, shared: &Arc<Shared>) -> Result<Js> {
     })?;
 
     let method_shared = shared.clone();
-    define_method(env, prototype, "delete", move |ctx| {
+    define_method(env, prototype, "delete", move |ctx: FunctionCallContext<'_>| {
         let (_, path, mime_type) = this_file_state(&ctx, &method_shared)?;
         let recursive = if ctx.length() > 0 {
             let options: Js = ctx.get(0)?;
@@ -609,7 +609,7 @@ fn build_file(env: &Env, shared: &Arc<Shared>) -> Result<Js> {
     })?;
 
     let method_shared = shared.clone();
-    define_method(env, prototype, "bytes", move |ctx| {
+    define_method(env, prototype, "bytes", move |ctx: FunctionCallContext<'_>| {
         let (_, path, mime_type) = this_file_state(&ctx, &method_shared)?;
         let file = native_file(&path, &mime_type)?;
         let promise = ctx.env.spawn_future_with_callback(
@@ -627,12 +627,12 @@ fn build_file(env: &Env, shared: &Arc<Shared>) -> Result<Js> {
     })?;
 
     let method_shared = shared.clone();
-    define_method(env, prototype, "arrayBuffer", move |ctx| {
+    define_method(env, prototype, "arrayBuffer", move |ctx: FunctionCallContext<'_>| {
         let (this, _, _) = this_file_state(&ctx, &method_shared)?;
         let bytes_promise = call_method(ctx.env, this, "bytes", Vec::new())?;
         let then: Function<Args, Js> =
             ctx.env
-                .create_function_from_closure("arrayBuffer", move |ctx| {
+                .create_function_from_closure("arrayBuffer", move |ctx: FunctionCallContext<'_>| {
                     let bytes: Js = ctx.get(0)?;
                     get(ctx.env, bytes, "buffer")
                 })?;
@@ -640,7 +640,7 @@ fn build_file(env: &Env, shared: &Arc<Shared>) -> Result<Js> {
     })?;
 
     let method_shared = shared.clone();
-    define_method(env, prototype, "text", move |ctx| {
+    define_method(env, prototype, "text", move |ctx: FunctionCallContext<'_>| {
         let (_, path, mime_type) = this_file_state(&ctx, &method_shared)?;
         let file = native_file(&path, &mime_type)?;
         let promise = ctx.env.spawn_future(async move { file.text().await })?;
@@ -648,7 +648,7 @@ fn build_file(env: &Env, shared: &Arc<Shared>) -> Result<Js> {
     })?;
 
     let method_shared = shared.clone();
-    define_method(env, prototype, "json", move |ctx| {
+    define_method(env, prototype, "json", move |ctx: FunctionCallContext<'_>| {
         let (_, path, mime_type) = this_file_state(&ctx, &method_shared)?;
         let file = native_file(&path, &mime_type)?;
         let promise = ctx
@@ -658,7 +658,7 @@ fn build_file(env: &Env, shared: &Arc<Shared>) -> Result<Js> {
     })?;
 
     let method_shared = shared.clone();
-    define_method(env, prototype, "stream", move |ctx| {
+    define_method(env, prototype, "stream", move |ctx: FunctionCallContext<'_>| {
         let (_, path, mime_type) = this_file_state(&ctx, &method_shared)?;
         let file = native_file(&path, &mime_type)?;
         let stream = file.stream(ctx.env)?;
@@ -666,7 +666,7 @@ fn build_file(env: &Env, shared: &Arc<Shared>) -> Result<Js> {
     })?;
 
     let method_shared = shared.clone();
-    define_method(env, prototype, "slice", move |ctx| {
+    define_method(env, prototype, "slice", move |ctx: FunctionCallContext<'_>| {
         let (_, path, _) = this_file_state(&ctx, &method_shared)?;
         // A slice is a snapshot; opening the source File itself remains lazy.
         let bytes = std::fs::read(&path)
@@ -709,7 +709,7 @@ fn with_metadata(
 ) -> Result<Js> {
     let clone_shared = shared.clone();
     let clone_url = url.clone();
-    let clone: Function<Args, Js> = env.create_function_from_closure("clone", move |ctx| {
+    let clone: Function<Args, Js> = env.create_function_from_closure("clone", move |ctx: FunctionCallContext<'_>| {
         let original: Js = ctx.this()?;
         let super_ctor = global(ctx.env, "Response")?;
         let super_prototype = prototype_of(ctx.env, super_ctor)?;
@@ -817,7 +817,7 @@ fn web_fetch_inner(env: &Env, shared: &Arc<Shared>, args: Vec<Js>) -> Result<Js>
     let flag_listener_ref = if !flag.load(Ordering::SeqCst) {
         let abort_flag = flag.clone();
         let listener: Function<Args, Js> =
-            env.create_function_from_closure("abort", move |ctx| {
+            env.create_function_from_closure("abort", move |ctx: FunctionCallContext<'_>| {
                 abort_flag.store(true, Ordering::SeqCst);
                 undefined(ctx.env)
             })?;
@@ -852,7 +852,7 @@ fn web_fetch_inner(env: &Env, shared: &Arc<Shared>, args: Vec<Js>) -> Result<Js>
     let signal_ref = JsRef::new(env, &signal.to_unknown())?;
     let then_shared = shared.clone();
     let on_body: Function<Args, Js> =
-        env.create_function_from_closure("fetchBody", move |ctx| {
+        env.create_function_from_closure("fetchBody", move |ctx: FunctionCallContext<'_>| {
             let env: &Env = ctx.env;
             let signal = signal_ref.get(env)?;
             call_method(env, signal, "throwIfAborted", Vec::new())?;
@@ -867,7 +867,7 @@ fn web_fetch_inner(env: &Env, shared: &Arc<Shared>, args: Vec<Js>) -> Result<Js>
             let collected = Arc::new(StdMutex::new(Vec::<(String, String)>::new()));
             let collect = collected.clone();
             let for_each: Function<Args, Js> =
-                env.create_function_from_closure("forEach", move |ctx| {
+                env.create_function_from_closure("forEach", move |ctx: FunctionCallContext<'_>| {
                     let value: String = ctx.get(0)?;
                     let key: String = ctx.get(1)?;
                     collect.lock_recover().push((key, value));
@@ -951,7 +951,7 @@ fn web_fetch_inner(env: &Env, shared: &Arc<Shared>, args: Vec<Js>) -> Result<Js>
     let operation_ref = JsRef::new(env, &operation.to_unknown())?;
     let outer_signal_ref = JsRef::new(env, &signal.to_unknown())?;
     let executor: Function<Args, Js> =
-        env.create_function_from_closure("fetchExecutor", move |ctx| {
+        env.create_function_from_closure("fetchExecutor", move |ctx: FunctionCallContext<'_>| {
             let env: &Env = ctx.env;
             let resolve: Js = ctx.get(0)?;
             let reject: Js = ctx.get(1)?;
@@ -961,7 +961,7 @@ fn web_fetch_inner(env: &Env, shared: &Arc<Shared>, args: Vec<Js>) -> Result<Js>
             let abort_signal_ref = JsRef::new(env, &signal.to_unknown())?;
             let reject_ref = JsRef::new(env, &reject.to_unknown())?;
             let abort: Function<Args, Js> =
-                env.create_function_from_closure("abort", move |ctx| {
+                env.create_function_from_closure("abort", move |ctx: FunctionCallContext<'_>| {
                     let signal = abort_signal_ref.get(ctx.env)?;
                     let reason = get(ctx.env, signal, "reason")?;
                     let reject = reject_ref.get(ctx.env)?;
@@ -986,7 +986,7 @@ fn web_fetch_inner(env: &Env, shared: &Arc<Shared>, args: Vec<Js>) -> Result<Js>
             let abort_ref = JsRef::new(env, &abort_js.to_unknown())?;
             let flag_listener = flag_listener_ref.clone();
             let cleanup: Function<Args, Js> =
-                env.create_function_from_closure("cleanup", move |ctx| {
+                env.create_function_from_closure("cleanup", move |ctx: FunctionCallContext<'_>| {
                     let signal = cleanup_signal_ref.get(ctx.env)?;
                     let abort = abort_ref.get(ctx.env)?;
                     call_method(
@@ -1052,7 +1052,7 @@ pub fn web<'env>(env: &'env Env) -> Result<Object<'env>> {
     let file = build_file(env, &shared)?;
 
     let fetch_shared = shared.clone();
-    let fetch: Function<Args, Js> = env.create_function_from_closure("fetch", move |ctx| {
+    let fetch: Function<Args, Js> = env.create_function_from_closure("fetch", move |ctx: FunctionCallContext<'_>| {
         web_fetch(ctx.env, &fetch_shared, ctx.arguments::<Js>()?)
     })?;
     *shared.fetch.lock_recover() = Some(Arc::new(fetch.create_ref()?));
