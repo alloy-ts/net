@@ -577,7 +577,9 @@ export class Server extends NativeServer {
     const entries = Object.entries(patch);
     if (entries.length === 0) return this;
     if (entries.some(([, value]) => value === undefined)) {
-      throw new TypeError("reload fields must be omitted for Keep; undefined is not a patch operation");
+      throw new TypeError(
+        "reload fields must be omitted for Keep; undefined is not a patch operation",
+      );
     }
     if (this.#direct) {
       throw new Error(
