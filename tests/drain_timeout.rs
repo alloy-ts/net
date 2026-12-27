@@ -29,7 +29,7 @@ async fn request(port: u16) -> Vec<u8> {
         .await
         .expect("connect to test server");
     stream
-        .write_all(b"GET /wait HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n")
+        .write_all(b"GET /wait HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
         .await
         .expect("write request");
     let mut response = Vec::new();
@@ -57,33 +57,44 @@ async fn native_server_drains_active_request_before_deadline() {
         }
     });
 
-    let server = Server::new(stack, (), "127.0.0.1", 0)
-        .drain_timeout(Duration::from_millis(500));
+    let server = Arc::new(
+        Server::new(stack, (), "127.0.0.1", 0)
+            .drain_timeout(Duration::from_millis(500)),
+    );
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
-    let server_task = tokio::spawn(async move {
-        server
+    let running_server = server.clone();
+    let mut server_task = tokio::spawn(async move {
+        running_server
             .start_with_shutdown(async move {
                 let _ = shutdown_rx.await;
             })
             .await
     });
-    // Keep a handle for observing completion while the request is in flight.
-    let port = tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            // The listener's ephemeral port is observable through the server
-            // before ownership moves into the task only if we retain a clone;
-            // this test uses a separately shared signal below instead.
-            tokio::task::yield_now().await;
-            break;
-        }
-    })
-    .await
-    .expect("listener startup");
-    let _ = port;
-    drop(server_task);
-    drop(shutdown_tx);
-    drop(entered);
-    drop(release);
+    let port = bound_port(&server).await;
+    let request_task = tokio::spawn(request(port));
+    entered.notified().await;
+
+    let _ = shutdown_tx.send(());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), &mut server_task)
+            .await
+            .is_err(),
+        "server must keep draining while the active handler is unfinished",
+    );
+
+    release.notify_one();
+    let response = tokio::time::timeout(Duration::from_secs(1), request_task)
+        .await
+        .expect("request should finish inside the drain window")
+        .expect("request task should not panic");
+    let response = String::from_utf8_lossy(&response);
+    assert!(response.contains("200 OK"), "unexpected response: {response}");
+    assert!(response.contains("drained"), "unexpected response: {response}");
+    tokio::time::timeout(Duration::from_secs(1), server_task)
+        .await
+        .expect("server should finish after the request drains")
+        .expect("server task should not panic")
+        .expect("server should stop cleanly");
 }
 
 #[tokio::test]
@@ -91,31 +102,44 @@ async fn native_server_enforces_drain_deadline_for_stuck_request() {
     let entered = Arc::new(Notify::new());
     let stack = Stack::<()>::new();
     let handler_entered = entered.clone();
-    stack.get("/wait", move |_c: Context<()>, _next: Next<()>| {
+    stack.get("/wait", move |c: Context<()>, _next: Next<()>| {
         let entered = handler_entered.clone();
         async move {
             entered.notify_one();
             std::future::pending::<()>().await;
             #[allow(unreachable_code)]
-            Ok(alloy_net::net::Response::new(200))
+            Ok(c.text("unreachable", 200))
         }
     });
 
-    let server = Server::new(stack, (), "127.0.0.1", 0)
-        .drain_timeout(Duration::from_millis(40));
+    let server = Arc::new(
+        Server::new(stack, (), "127.0.0.1", 0)
+            .drain_timeout(Duration::from_millis(40)),
+    );
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let running_server = server.clone();
     let server_task = tokio::spawn(async move {
-        server
+        running_server
             .start_with_shutdown(async move {
                 let _ = shutdown_rx.await;
             })
             .await
     });
+    let port = bound_port(&server).await;
+    let request_task = tokio::spawn(request(port));
     entered.notified().await;
     let _ = shutdown_tx.send(());
+
     tokio::time::timeout(Duration::from_millis(500), server_task)
         .await
         .expect("server should stop at the configured drain deadline")
         .expect("server task should not panic")
         .expect("server should stop cleanly");
+    // Dropping the serve future closes the connection associated with the
+    // unfinished request rather than leaving the client hanging indefinitely.
+    tokio::time::timeout(Duration::from_secs(1), request_task)
+        .await
+        .expect("stuck request connection should be closed at the deadline")
+        .expect("request task should not panic")
+        .expect("client read should complete");
 }
