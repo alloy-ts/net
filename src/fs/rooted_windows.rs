@@ -205,8 +205,8 @@ fn rename_relative(file: &StdFile, parent: &StdFile, name: &str) -> io::Result<(
     // SAFETY: storage is suitably aligned and large enough for the fixed header and UTF-16 name.
     unsafe {
         ptr::write_unaligned(base.add(std::mem::offset_of!(FileRenameInformation, replace_if_exists)), 1u8);
-        ptr::write_unaligned(base.add(std::mem::offset_of!(FileRenameInformation, root_directory)), parent.as_raw_handle() as Handle);
-        ptr::write_unaligned(base.add(std::mem::offset_of!(FileRenameInformation, file_name_length)), name_bytes);
+        ptr::write_unaligned(base.add(std::mem::offset_of!(FileRenameInformation, root_directory)) as *mut Handle, parent.as_raw_handle() as Handle);
+        ptr::write_unaligned(base.add(std::mem::offset_of!(FileRenameInformation, file_name_length)) as *mut u32, name_bytes);
         ptr::copy_nonoverlapping(wide.as_ptr(), base.add(offset) as *mut u16, wide.len());
     }
     let mut status_block = IoStatusBlock { status: 0, information: 0 };
@@ -233,7 +233,7 @@ impl Root {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "filesystem root must be an absolute path"));
         }
         let directory = OpenOptions::new().read(true)
-            .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT) as i32)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
         let metadata = directory.metadata()?;
         use std::os::windows::fs::MetadataExt;
