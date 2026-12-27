@@ -6,7 +6,8 @@
 
 use std::path::{Path, PathBuf};
 
-use alloy_net::net::{Context, Next, Response, Server};
+use alloy_net::net::{Context, Next, Response};
+use alloy_net::Server;
 
 struct Env {
     root: PathBuf,
