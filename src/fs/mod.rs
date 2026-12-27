@@ -10,10 +10,14 @@ pub use file::*;
 
 #[cfg(unix)]
 pub mod rooted;
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub mod rooted_windows;
+#[cfg(not(any(unix, windows)))]
 pub mod rooted_unsupported;
 
 #[cfg(unix)]
 pub use rooted::*;
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub use rooted_windows::*;
+#[cfg(not(any(unix, windows)))]
 pub use rooted_unsupported::*;
