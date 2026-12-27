@@ -200,6 +200,7 @@ export class Server extends NativeServer {
   #readyResolve!: (port: number) => void;
   #readyReject!: (error: unknown) => void;
   #readySettled = false;
+  #stackHandle: { generation: Stack; view: Stack } | undefined;
 
   constructor(
     stackOrHandlerOrOptions?: Stack | ServeHandler | ServeOptions,
@@ -250,9 +251,93 @@ export class Server extends NativeServer {
     this.#ready.catch(() => undefined);
   }
 
-  /** Current stack snapshot builder; identity changes on reload. */
+  /** Stable registration handle; its writes always target the current generation. */
   get stack(): Stack {
-    return this.#current;
+    if (this.#stackHandle?.generation === this.#current) {
+      return this.#stackHandle.view;
+    }
+    const view = this.#trackedView([]);
+    this.#stackHandle = { generation: this.#current, view };
+    return view;
+  }
+
+  #trackedView(prefixes: string[]): Stack {
+    const routeMethods = new Set([
+      "get", "post", "put", "delete", "patch", "head", "options", "query", "all", "on",
+    ]);
+    const kinds: Record<string, ImperativeKind> = {
+      get: "route", post: "route", put: "route", delete: "route",
+      patch: "route", head: "route", options: "route", query: "route",
+      all: "route", on: "route", route: "route",
+      use: "middleware", notFound: "notFound", onError: "error",
+    };
+    let generation = this.#current;
+    let live = prefixes.reduce((current, prefix) => current.basePath(prefix), generation);
+    let lastPath = "/";
+    // During reload each recorded operation receives the same candidate
+    // stack. Reuse its view so implicit route-path state survives replay.
+    const replayViews = new WeakMap<Stack, { view: Stack; lastPath: string }>();
+    const applyOperation = (stack: Stack, method: string, args: unknown[]): void => {
+      let state = replayViews.get(stack);
+      if (!state) {
+        state = {
+          view: prefixes.reduce((current, prefix) => current.basePath(prefix), stack),
+          lastPath: "/",
+        };
+      }
+      const callArgs = [...args];
+      if (routeMethods.has(method)) {
+        const pathIndex = method === "on" ? 1 : 0;
+        if (typeof callArgs[pathIndex] === "string") {
+          state.lastPath = String(callArgs[pathIndex]);
+        } else if (method !== "on") {
+          callArgs.unshift(state.lastPath);
+        }
+      }
+      const target = state.view as unknown as Record<string, (...values: unknown[]) => Stack>;
+      state.view = target[method](...callArgs);
+      replayViews.set(stack, state);
+    };
+    const proxy = new Proxy(live, {
+      get: (target, property) => {
+        if (property === "basePath") {
+          return (path: string) => this.#trackedView([...prefixes, path]);
+        }
+        if (typeof property !== "string" || !(property in kinds)) {
+          const value = Reflect.get(target, property, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        }
+        return (...args: unknown[]) => {
+          if (generation !== this.#current) {
+            generation = this.#current;
+            live = prefixes.reduce((current, prefix) => current.basePath(prefix), generation);
+            // Restore only the implicit path state; the current generation
+            // already contains this handle's earlier registrations.
+            live = live.use(lastPath);
+          }
+          const callArgs = [...args];
+          if (routeMethods.has(property)) {
+            const pathIndex = property === "on" ? 1 : 0;
+            if (typeof callArgs[pathIndex] === "string") {
+              lastPath = String(callArgs[pathIndex]);
+            } else if (property !== "on") {
+              callArgs.unshift(lastPath);
+            }
+          }
+          const targetView = live as unknown as Record<string, (...values: unknown[]) => Stack>;
+          live = targetView[property](...callArgs);
+          const kind = kinds[property]!;
+          const recordedArgs = [...args];
+          this.#imperative.push({
+            kind,
+            apply: (stack) => applyOperation(stack, property, recordedArgs),
+          });
+          this.#publish();
+          return proxy;
+        };
+      },
+    });
+    return proxy as Stack;
   }
 
   override get version(): bigint {
@@ -312,31 +397,9 @@ export class Server extends NativeServer {
     return this.#record("route", (stack) => stack.route(path, sub));
   }
 
-  /** Prefixed Stack view, not a Server: no listener is manufactured.
-   * Registrations on the view are imperative entries of this server
-   * and survive reload on Keep. */
+  /** Prefixed stable Stack view; every write is recorded on this Server. */
   basePath(path: string): Stack {
-    const view = this.#current.basePath(path);
-    const kinds: Record<string, ImperativeKind> = {
-      get: "route", post: "route", put: "route", delete: "route",
-      patch: "route", head: "route", options: "route", query: "route",
-      all: "route", on: "route", route: "route",
-      use: "middleware", notFound: "notFound", onError: "error",
-    };
-    for (const [method, kind] of Object.entries(kinds)) {
-      const original = (view as unknown as Record<string, Function>)[method]!.bind(view);
-      (view as unknown as Record<string, Function>)[method] = (...args: unknown[]) => {
-        this.#imperative.push({
-          kind,
-          apply: (stack) =>
-            (stack.basePath(path) as unknown as Record<string, Function>)[method]!(...args),
-        });
-        const result = original(...args);
-        this.#publish();
-        return result;
-      };
-    }
-    return view;
+    return this.#trackedView([path]);
   }
 
   notFound(...args: Parameters<Stack["notFound"]>): this {
