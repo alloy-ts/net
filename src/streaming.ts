@@ -33,6 +33,14 @@ function utf8LengthWithin(value: string, limit: number): number | undefined {
   return bytes;
 }
 
+function retryText(retry: number): string {
+  if (Number.isNaN(retry) || retry <= 0) return "0";
+  if (!Number.isFinite(retry) || retry >= 18_446_744_073_709_551_616) {
+    return "18446744073709551615";
+  }
+  return Math.trunc(retry).toString();
+}
+
 function sseFrameWithinLimit(event: SSEEventInit): Uint8Array {
   let size = 1; // final blank-line terminator
   const addField = (value: string | undefined, prefix: number): void => {
@@ -44,7 +52,7 @@ function sseFrameWithinLimit(event: SSEEventInit): Uint8Array {
 
   addField(event.id, 4); // "id: " + newline
   addField(event.event, 7); // "event: " + newline
-  if (event.retry !== undefined) addField(String(Math.max(0, event.retry)), 7);
+  if (event.retry !== undefined) addField(retryText(event.retry), 7);
   if (event.data !== undefined) {
     const dataBytes = utf8LengthWithin(event.data, MAX_SSE_FRAME_BYTES - size);
     if (dataBytes === undefined) throw new RangeError("SSE frame exceeds MAX_SSE_FRAME_BYTES");
