@@ -149,6 +149,7 @@ describe("streamed bodies", () => {
     const response = await stack.request("/head");
     expect(response.status).toBe(200);
     expect(response.body).toBeNull();
+    expect(response.headers.get("content-length")).toBeNull();
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(pulls).toBe(0);
     expect(cancels).toBe(1);
