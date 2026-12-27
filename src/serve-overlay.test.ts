@@ -190,10 +190,14 @@ describe("Server application surface", () => {
     expect(boom.status).toBe(500);
     expect(await boom.text()).toBe("err:boom");
     // env passes through fetch(request, env, ctx).
-    server.get("/env", (c) => c.text(String((c.env as { TOKEN?: string }).TOKEN)));
-    expect(
-      await (await server.fetch(new Request("http://localhost/env"), { TOKEN: "s3cret" })).text(),
-    ).toBe("s3cret");
+    server.get("/env", (c) => {
+      const bindings = c.env as { TOKEN?: string; readToken?: () => string };
+      return c.text(`${bindings.TOKEN}:${bindings.readToken?.()}`);
+    });
+    const bindings = { TOKEN: "before", readToken: () => "from-function" };
+    const pending = server.fetch(new Request("http://localhost/env"), bindings);
+    bindings.TOKEN = "after";
+    expect(await (await pending).text()).toBe("after:from-function");
   });
 
   test("start() blocks until stop(); ready gives the bound port", async () => {
