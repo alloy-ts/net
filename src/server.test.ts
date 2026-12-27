@@ -116,9 +116,14 @@ test("request bindings preserve JavaScript object identity and prototypes", asyn
   const bindings = new Bindings();
   const stack = new Stack();
   stack.get("/bindings", (context) => {
-    const env = context.env as Bindings;
+    const env = context.env as unknown as Bindings;
     return context.text(
-      String(env === bindings && env instanceof Bindings && env.marker === bindings.marker && env.read() === "same-object"),
+      String(
+        env === bindings &&
+          env instanceof Bindings &&
+          env.marker === bindings.marker &&
+          env.read() === "same-object",
+      ),
     );
   });
 
