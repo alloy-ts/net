@@ -203,8 +203,8 @@ pub struct RootedFs {
 #[napi(namespace = "net")]
 impl RootedFs {
     #[napi(constructor)]
-    pub fn new(root: String) -> napi::Result<Self> {
-        Root::open(&root).map(|root| Self { root, root_path: root.clone() }).map_err(napi_error)
+    pub fn new(root_path: String) -> napi::Result<Self> {
+        Root::open(&root_path).map(|root| Self { root, root_path }).map_err(napi_error)
     }
 
     /// Original absolute root path, used only to map file: URIs into this capability.
@@ -321,7 +321,7 @@ impl RootedFile {
     #[napi(js_name = "readRange")]
     pub async fn read_range(&self, start: f64, end: f64) -> napi::Result<Buffer> {
         if !start.is_finite() || !end.is_finite() || start < 0.0 || end < start
-            || start.fract() != 0.0 || end.fract() != 0.0 || end > u64::MAX as f64 {
+            || start.fract() != 0.0 || end.fract() != 0.0 || end >= u64::MAX as f64 {
             return Err(napi::Error::from_reason("invalid byte range"));
         }
         let start = start as u64;
