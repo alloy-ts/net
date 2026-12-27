@@ -14,6 +14,10 @@ use napi_derive::napi;
 use std::io;
 use std::path::Path;
 
+/// Maximum size accepted by the convenience whole-file read API.
+/// Large files must use the bounded streaming or pinned range-source APIs.
+const MAX_ROOT_READ_BYTES: u64 = 16 * 1024 * 1024;
+
 #[cfg(unix)]
 mod imp {
     use super::*;
@@ -70,9 +74,15 @@ mod imp {
 
         /// Read a regular file beneath this root without following symlinks.
         pub fn read(&self, relative: impl AsRef<Path>) -> io::Result<Vec<u8>> {
-            let mut file = self.open_read(relative)?;
+            let file = self.open_read(relative)?;
             let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes)?;
+            file.take(MAX_ROOT_READ_BYTES + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > MAX_ROOT_READ_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "rooted read exceeds the 16 MiB whole-file limit; use stream or openSource",
+                ));
+            }
             Ok(bytes)
         }
 
@@ -453,9 +463,15 @@ mod windows_impl {
         }
 
         pub fn read(&self, relative: impl AsRef<Path>) -> io::Result<Vec<u8>> {
-            let mut file = self.open_read(relative)?;
+            let file = self.open_read(relative)?;
             let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes)?;
+            file.take(MAX_ROOT_READ_BYTES + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > MAX_ROOT_READ_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "rooted read exceeds the 16 MiB whole-file limit; use stream or openSource",
+                ));
+            }
             Ok(bytes)
         }
 
