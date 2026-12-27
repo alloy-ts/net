@@ -23,6 +23,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
+      # This repository uses Git's SHA-256 object format. Configure init
+      # before actions/checkout creates its local repository, otherwise Git
+      # initializes SHA-1 and rejects the SHA-256 remote during fetch.
+      - name: Configure Git SHA-256 object format
+        run: git config --global init.defaultObjectFormat sha256
+
       - name: Check out source
         uses: actions/checkout@v4
         with:
