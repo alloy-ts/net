@@ -158,13 +158,13 @@ fn append_vary(response: &mut Response, value: &str) {
 // CORS
 // ---------------------------------------------------------------------
 
-/// CORS options. Defaults mirror Hono's `cors()`:
-/// any origin (`*`), the usual methods, request headers reflected.
+/// CORS options. Defaults allow any origin only for non-credentialed
+/// requests. Credentialed responses require an explicit matching origin.
 #[derive(Clone, Debug)]
 pub struct CorsOptions {
-    /// Allowed origins. `None` allows any origin (`*`, or the request
-    /// origin reflected when credentials are enabled, since `*` is
-    /// invalid with credentials).
+    /// Allowed origins. `None` allows any origin only when credentials
+    /// are disabled. With credentials enabled, an explicit origin match
+    /// is required; wildcard never authorizes reflection.
     pub origin: Option<Vec<String>>,
     pub allow_methods: Vec<String>,
     /// `None` reflects `Access-Control-Request-Headers`.
@@ -196,19 +196,16 @@ pub fn cors<E: Send + Sync + 'static>(options: CorsOptions) -> Middleware<E> {
         async move {
             let request_origin = ctx.req.header("origin").map(str::to_owned);
             let allowed_origin = match (&options.origin, &request_origin) {
-                (None, _) if options.allow_credentials => request_origin.clone(),
+                // Credentialed CORS must be backed by an explicit allow-list
+                // match. An omitted list or wildcard is not permission to
+                // reflect an arbitrary Origin.
+                (None, _) if options.allow_credentials => None,
                 (None, _) => Some("*".to_owned()),
                 (Some(list), Some(origin)) if list.iter().any(|allowed| allowed == origin) => {
                     Some(origin.clone())
                 }
-                // "*" is invalid with credentials: reflect the
-                // request origin instead (Vary: Origin is set below).
-                (Some(list), _) if list.iter().any(|allowed| allowed == "*") => {
-                    if options.allow_credentials {
-                        request_origin.clone()
-                    } else {
-                        Some("*".to_owned())
-                    }
+                (Some(list), _) if !options.allow_credentials && list.iter().any(|allowed| allowed == "*") => {
+                    Some("*".to_owned())
                 }
                 _ => None,
             };
@@ -891,7 +888,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cors_credentials_never_emits_star() {
+    async fn cors_wildcard_does_not_authorize_credentials() {
         let app = layered(cors(CorsOptions {
             origin: Some(vec!["*".to_owned()]),
             allow_credentials: true,
@@ -910,12 +907,25 @@ mod tests {
         )
         .await;
         assert_eq!(preflight.status, 204);
-        assert_eq!(
-            header(&preflight, "access-control-allow-origin"),
-            Some("https://example.com"),
-            "credentials reflect the origin, never *"
-        );
+        assert_eq!(header(&preflight, "access-control-allow-origin"), None);
+        assert_eq!(header(&preflight, "access-control-allow-credentials"), None);
         assert!(header(&preflight, "vary").unwrap().contains("Origin"));
+    }
+
+    #[tokio::test]
+    async fn cors_credentials_without_allow_list_does_not_reflect_origin() {
+        let app = layered(cors(CorsOptions {
+            allow_credentials: true,
+            ..Default::default()
+        }));
+        let response = dispatch(
+            &app,
+            request("GET", "/hello", &[("origin", "https://untrusted.example")]),
+        )
+        .await;
+        assert_eq!(response.status, 200);
+        assert_eq!(header(&response, "access-control-allow-origin"), None);
+        assert_eq!(header(&response, "access-control-allow-credentials"), None);
     }
 
     #[tokio::test]
