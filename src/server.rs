@@ -2755,12 +2755,12 @@ async fn dispatch_inner(
         ..JsState::default()
     }));
     let streams = Arc::new(StreamRegistry::for_request(head, deadline.is_some()));
+    let active_id = inner.pending.next_id.fetch_add(1, Ordering::Relaxed);
+    let (cancel, cancel_rx) = oneshot::channel();
     {
         let mut active = inner.active.lock_recover();
-        let id = inner.pending.next_id.fetch_add(1, Ordering::Relaxed);
-        let (cancel, cancel_rx) = oneshot::channel();
         active.push(ActiveDispatch {
-            id,
+            id: active_id,
             cancel,
             streams: Arc::downgrade(&streams),
         });
@@ -2776,7 +2776,6 @@ async fn dispatch_inner(
     request.path = prepared.path;
     request.headers = prepared.headers;
     request.body = prepared.body.clone();
-    let active_id = inner.pending.next_id.load(Ordering::Relaxed).wrapping_sub(1);
     let response = tokio::select! {
         response = generation_stack.dispatch(request, env) => response,
         _ = cancel_rx => {
