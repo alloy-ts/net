@@ -343,6 +343,80 @@ describe("ActiveSlot + specificity conformance", () => {
     }
   });
 
+  test("post-reload registrations through Server and stale handles stay on one generation", async () => {
+    const server = serve({
+      port: 0,
+      host: "127.0.0.1",
+      routes: { "/initial": (c) => c.text("initial") },
+    });
+    try {
+      const port = await server.ready;
+      const base = `http://127.0.0.1:${port}`;
+      const staleStack = server.stack;
+      const staleBase = server.basePath("/v1");
+
+      server.reload({ routes: { "/current": (c) => c.text("current") } });
+
+      // Register each non-route kind after reload through a handle captured
+      // before reload. These registrations must publish to the listener too.
+      staleStack
+        .use(async (c, next) => {
+          await next();
+          c.header("x-after-reload", "middleware");
+        })
+        .notFound((c) => c.text("late-not-found", 404))
+        .onError((_error, c) => c.text("late-error", 500))
+        .get("/from-stale-stack", (c) => c.text("stale-stack"));
+
+      staleBase.get("/from-stale-base", (c) => c.text("stale-base"));
+      server.get("/late", (c) => c.text("late"));
+      server.get("/throws", () => {
+        throw new Error("expected");
+      });
+
+      for (const [path, expected] of [
+        ["/current", "current"],
+        ["/late", "late"],
+        ["/from-stale-stack", "stale-stack"],
+        ["/v1/from-stale-base", "stale-base"],
+      ] as const) {
+        const network = await fetch(`${base}${path}`);
+        const inProcess = await server.request(path);
+        expect(network.status).toBe(200);
+        expect(await network.text()).toBe(expected);
+        expect(inProcess.status).toBe(200);
+        expect(await inProcess.text()).toBe(expected);
+        expect(network.headers.get("x-after-reload")).toBe("middleware");
+        expect(inProcess.headers.get("x-after-reload")).toBe("middleware");
+      }
+
+      for (const request of [
+        fetch(`${base}/missing`),
+        server.request("/missing"),
+      ]) {
+        const response = await request;
+        expect(response.status).toBe(404);
+        expect(await response.text()).toBe("late-not-found");
+        expect(response.headers.get("x-after-reload")).toBe("middleware");
+      }
+
+      for (const request of [
+        fetch(`${base}/throws`),
+        server.request("/throws"),
+      ]) {
+        const response = await request;
+        expect(response.status).toBe(500);
+        expect(await response.text()).toBe("late-error");
+        expect(response.headers.get("x-after-reload")).toBe("middleware");
+      }
+
+      expect((await fetch(`${base}/initial`)).status).toBe(404);
+      expect((await server.request("/initial")).status).toBe(404);
+    } finally {
+      await server.stop();
+    }
+  });
+
   test("middleware registration preserves the implicit route path on stable Stack handles", async () => {
     const server = new Server();
     const stack = server.stack;
