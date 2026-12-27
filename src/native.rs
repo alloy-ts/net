@@ -11,6 +11,7 @@
 //! with a 413 before dispatch, and a body that grows past the cap
 //! without declaring it fails the stream.
 
+use std::future::IntoFuture;
 use std::sync::Arc;
 
 use axum::Router;
@@ -270,7 +271,9 @@ impl<E: Send + Sync + 'static> Server<E> {
         // Idle while the old listener future still owns the socket.
         let drain_timeout = self.drain_timeout;
         let result = {
-            let serve = axum::serve(listener, app).with_graceful_shutdown(shutdown);
+            let serve = axum::serve(listener, app)
+                .with_graceful_shutdown(shutdown)
+                .into_future();
             tokio::pin!(serve);
             // After the configured graceful-drain bound, dropping the
             // serve future closes remaining connections rather than hanging stop.
