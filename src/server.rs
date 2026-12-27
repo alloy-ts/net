@@ -3519,18 +3519,22 @@ async fn axum_stop(inner: Arc<Inner>) -> Result<()> {
         let _ = server.shutdown.send(());
         let drain_timeout = *inner.drain_timeout.lock_recover();
         let active = inner.active.lock_recover().clone();
-        if tokio::time::timeout(drain_timeout, active.wait_empty())
-            .await
-            .is_err()
-        {
+        // Wait for both the Axum serve task and every request body to
+        // finish. Either one alone can complete while the other still owns
+        // an active request or response stream.
+        let graceful = tokio::time::timeout(drain_timeout, async {
+            let _ = tokio::join!(&mut server.task, active.wait_empty());
+        })
+        .await;
+        if graceful.is_err() {
             // Axum serves each connection independently of the accept loop.
             // Broadcast before aborting the listener task so in-flight
             // dispatch futures and response streams are dropped as well.
             inner.drain.lock_recover().cancel();
             let _ = tokio::time::timeout(Duration::from_secs(1), active.wait_empty()).await;
             server.task.abort();
+            let _ = server.task.await;
         }
-        let _ = server.task.await;
     }
     inner.listening.store(false, Ordering::SeqCst);
     inner.bound_port.store(0, Ordering::SeqCst);
