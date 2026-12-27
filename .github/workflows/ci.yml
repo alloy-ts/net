@@ -4,6 +4,8 @@ on:
   pull_request:
     branches:
       - proposal/lazy-file-blob-source
+      - 'fix/**'
+      - 'feat/**'
   push:
     branches:
       - fix/**
@@ -61,6 +63,6 @@ jobs:
 
       # scripts/ci.ts runs the repository's canonical build, check, and test
       # stages: native N-API build, vp/type checks + cargo check/clippy/fmt,
-      # TypeScript tests, and cargo test (including tests/drain_timeout.rs).
+      # TypeScript tests, and cargo tests.
       - name: Build, check, and test
         run: npm run ci -- build check test
