@@ -1,6 +1,6 @@
 # Rooted filesystem capability
 
-Status: **implemented on Unix targets; Windows fails closed**.
+Status: **implemented on Unix and Windows targets; other platforms fail closed**.
 
 ## API
 
@@ -35,8 +35,25 @@ The root constructor is the authority-granting operation and uses the process am
 
 ## Platform and compatibility limits
 
-The descriptor-relative implementation is currently available on Unix targets. Other targets expose the same class but its constructor and methods fail closed with an unsupported-platform error; no path-based fallback is used.
+The Unix backend uses openat/renameat/unlinkat relative to pinned directory descriptors. The Windows backend uses NtCreateFile relative to pinned directory handles, OBJ_DONT_REPARSE, FILE_OPEN_REPARSE_POINT, and handle-relative rename/disposition operations. Both backends reject reparse/symlink traversal and avoid path-based fallback. Other targets expose the same class but fail closed.
 
-The existing File Web facade remains for compatibility and is marked deprecated because it accepts ambient paths. It is not made safe by RootedFs; callers must migrate explicitly. The unrestricted File API remains a known compatibility/security limitation until a breaking release can remove or change it.
+The existing File Web facade remains for compatibility and is marked deprecated because it accepts ambient paths. RootedFs.open(path) returns a pinned RootedFile handle with stat-like size, bounded readRange, streaming, and explicit close operations. It is not made safe by RootedFs; callers must migrate explicitly. The unrestricted File API remains a known compatibility/security limitation until a breaking release can remove or change it.
 
 Hard links are ordinary directory entries and are not distinguishable from files created under the root. The capability prevents path traversal and symlink escapes; it does not prevent an actor with write access to the root filesystem from placing hard links or other content there.
+
+## LazyFile integration
+
+Use createIo with a RootedFs instance to bind file: URIs to the granted root:
+
+```ts
+import { createIo, RootedFs } from "@alloy-ts/net";
+import { pathToFileURL } from "node:url";
+
+const io = createIo({ file: new RootedFs("/srv/app-data"), maxBytes: 16 * 1024 * 1024 });
+const file = io.file(pathToFileURL("/srv/app-data/uploads/avatar.bin"));
+const metadata = await file.stat();
+const preview = await file.slice(0, 1024).arrayBuffer();
+await io.close();
+```
+
+The adapter maps the absolute file URI to a relative path under the configured root, opens the file lazily once, and retains that opened handle for range reads. Nested slices compose as half-open ranges. Streams read bounded 64 KiB chunks with backpressure; explicit arrayBuffer/text buffering is limited by maxBytes. Io.close prevents further opens and closes opened RootedFile handles. This initial adapter supports only file: URIs; HTTPS and Git HTTPS remain separate capabilities and are not inferred from URI parsing.
