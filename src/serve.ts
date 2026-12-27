@@ -145,7 +145,10 @@ export function compileServeOptions(options: ServeOptions): Stack {
         // Never index the Stack prototype with an untrusted method key:
         // values such as "constructor" and "toString" are callable but
         // are not HTTP verb registration methods.
-        if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(method)) {
+        if (
+          !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(method) ||
+          ["constructor", "toString", "valueOf", "__defineGetter__", "__defineSetter__", "__lookupGetter__", "__lookupSetter__"].includes(method.toLowerCase())
+        ) {
           throw new TypeError(`invalid HTTP method token: ${method}`);
         }
         const verb = method.toUpperCase();
