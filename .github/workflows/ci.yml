@@ -34,8 +34,11 @@ jobs:
     timeout-minutes: 45
     steps:
       # Configure Git SHA-256 before checkout initializes the local repository.
-      - name: Configure Git SHA-256 object format
-        run: git config --global init.defaultObjectFormat sha256
+      - name: Configure Git SHA-256 object format and stable line endings
+        run: |
+          git config --global init.defaultObjectFormat sha256
+          git config --global core.autocrlf false
+          git config --global core.eol lf
 
       - name: Check out source
         uses: actions/checkout@v4
