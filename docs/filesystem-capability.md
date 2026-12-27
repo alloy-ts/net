@@ -14,7 +14,7 @@ const bytes = await files.read("uploads/report.txt");
 await files.removeFile("uploads/report.txt");
 ```
 
-All child paths are relative to the root selected at construction. The implementation retains an open directory descriptor and resolves each path component with descriptor-relative `openat` calls. Intermediate and final symlinks are rejected with `O_NOFOLLOW`. The implementation does not authorize by joining strings, calling `canonicalize` on a request path, and reopening the result.
+All child paths are relative to the root selected at construction. The implementation retains an open directory handle and never authorizes a request by joining it to an ambient path and reopening the result. Unix resolves each component with descriptor-relative `openat` calls and rejects symlinks with `O_NOFOLLOW`. Windows uses cap-std's handle-relative directory operations, which prevent reparse-point resolution from escaping the root; in-root reparse points may be followed.
 
 ## Security contract and limits
 
