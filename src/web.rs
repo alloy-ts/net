@@ -518,7 +518,7 @@ fn build_file(env: &Env, shared: &Arc<Shared>) -> Result<Js> {
         let mut descriptor = Object::new(env)?;
         descriptor.set_named_property("value", state)?;
         descriptor.set_named_property("configurable", true)?;
-        let symbol = ctor_shared.file_state.get(env)?;
+        let symbol = own(ctor_shared.file_state.get(env)?);
         define_property(env, instance, symbol, own(descriptor.to_unknown()))?;
         Ok(instance)
     })?;
@@ -955,8 +955,8 @@ fn web_fetch_inner(env: &Env, shared: &Arc<Shared>, args: Vec<Js>) -> Result<Js>
             let env: &Env = ctx.env;
             let resolve: Js = ctx.get(0)?;
             let reject: Js = ctx.get(1)?;
-            let signal = outer_signal_ref.get(env)?;
-            let operation = operation_ref.get(env)?;
+            let signal = own(outer_signal_ref.get(env)?);
+            let operation = own(operation_ref.get(env)?);
 
             let abort_signal_ref = JsRef::new(env, &signal.to_unknown())?;
             let reject_ref = JsRef::new(env, &reject.to_unknown())?;
