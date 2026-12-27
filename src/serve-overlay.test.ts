@@ -309,6 +309,7 @@ describe("ActiveSlot + specificity conformance", () => {
       const port = await server.ready;
       const base = `http://127.0.0.1:${port}`;
       const staleStack = server.stack;
+      expect(staleStack).toBeInstanceOf(Stack);
       const staleBase = server.basePath("/v1");
 
       server.reload({ routes: { "/current": (c) => c.text("current") } });
