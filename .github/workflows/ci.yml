@@ -4,6 +4,7 @@ on:
   pull_request:
     branches:
       - proposal/lazy-file-blob-source
+      - fix/**
   push:
     branches:
       - fix/**
