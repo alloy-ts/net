@@ -107,9 +107,23 @@ fn get_bool(env: &Env, object: Js, name: &str) -> bool {
 }
 
 fn call(env: &Env, function: Js, this: Js, args: Vec<Js>) -> Result<Js> {
-    let function: Function<Args, Js> =
-        unsafe { Function::from_napi_value(env.raw(), function.raw())? };
-    function.apply(this, Args(args))
+    // Use the raw N-API call boundary here. Function::apply ties the
+    // Function handle's Rust lifetime to the environment borrow; our Js
+    // handles are deliberately scope-local erased handles and must not make
+    // a callback's FunctionCallContext appear to escape its invocation.
+    let argv: Vec<sys::napi_value> = args.iter().map(|value| value.raw()).collect();
+    let mut result = std::ptr::null_mut();
+    check_status!(unsafe {
+        sys::napi_call_function(
+            env.raw(),
+            this.raw(),
+            function.raw(),
+            argv.len(),
+            argv.as_ptr(),
+            &mut result,
+        )
+    })?;
+    Ok(own(unsafe { Unknown::from_napi_value(env.raw(), result)? }))
 }
 
 fn call_method(env: &Env, object: Js, name: &str, args: Vec<Js>) -> Result<Js> {
