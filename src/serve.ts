@@ -289,6 +289,7 @@ export class Server extends NativeServer {
       use: "middleware", notFound: "notFound", onError: "error",
     };
     const target = resolveView(this.#current);
+    let lastPath = "/";
     let proxy!: Stack;
     proxy = new Proxy(target, {
       get(_target, property) {
@@ -302,10 +303,19 @@ export class Server extends NativeServer {
         const method = String(property);
         if (kinds[method]) {
           return (...args: unknown[]) => {
+            const effectiveArgs = [...args];
+            const pathIndex = method === "on" ? 1 : 0;
+            if (["get", "post", "put", "delete", "patch", "head", "options", "query", "all", "on", "route", "use"].includes(method)) {
+              if (typeof effectiveArgs[pathIndex] === "string") {
+                lastPath = effectiveArgs[pathIndex] as string;
+              } else {
+                effectiveArgs.splice(pathIndex, 0, lastPath);
+              }
+            }
             server.#record(kinds[method], (stack) => {
               const view = resolveView(stack);
               const register = Reflect.get(view, property, view) as (...values: unknown[]) => unknown;
-              register.apply(view, args);
+              register.apply(view, effectiveArgs);
             });
             return proxy;
           };
