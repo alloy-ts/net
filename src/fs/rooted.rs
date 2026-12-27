@@ -317,7 +317,9 @@ impl RootedFile {
     #[napi(getter)]
     pub fn size(&self) -> napi::Result<f64> {
         if self.closed.load(Ordering::Acquire) { return Err(napi::Error::from_reason("RootedFile is closed")); }
-        Ok(self.file.metadata().map_err(napi_error)?.len() as f64)
+        let size = self.file.metadata().map_err(napi_error)?.len();
+        if size > 9_007_199_254_740_991 { return Err(napi::Error::from_reason("file size exceeds JavaScript safe integer range")); }
+        Ok(size as f64)
     }
     #[napi]
     pub fn close(&self) -> napi::Result<()> {
@@ -329,7 +331,7 @@ impl RootedFile {
     #[napi(js_name = "readRange")]
     pub async fn read_range(&self, start: f64, end: f64) -> napi::Result<Buffer> {
         if !start.is_finite() || !end.is_finite() || start < 0.0 || end < start
-            || start.fract() != 0.0 || end.fract() != 0.0 || end >= u64::MAX as f64 {
+            || start.fract() != 0.0 || end.fract() != 0.0 || start > 9_007_199_254_740_991.0 || end > 9_007_199_254_740_991.0 {
             return Err(napi::Error::from_reason("invalid byte range"));
         }
         if self.closed.load(Ordering::Acquire) { return Err(napi::Error::from_reason("RootedFile is closed")); }
