@@ -6,6 +6,9 @@
 
 import { net } from "../dist/index.js";
 
+// With a one-chunk queue, this also caps queued + producer-held frame bytes.
+const MAX_SSE_FRAME_BYTES = 16 * 1024;
+
 /** One Server-Sent Event. */
 export interface SSEEventInit {
   data?: string;
@@ -78,14 +81,36 @@ export function streamSSE(
     { highWaterMark: 1 },
   );
 
-  const write = async (bytes: Uint8Array): Promise<void> => {
-    if (cancelled || closing) throw new Error("SSE stream is closed");
+  const observeWrite = (promise: Promise<void>): Promise<void> => {
+    // Attach a rejection observer synchronously. Returning the original
+    // promise preserves rejection for callers that await it.
+    void promise.catch((error) => {
+      if (!cancelled && !terminalError) {
+        try {
+          console.error("Unobserved SSE write rejection; await writeSSE/heartbeat", error);
+        } catch {
+          // Diagnostics must never create a second failure path.
+        }
+      }
+    });
+    return promise;
+  };
+
+  const write = (bytes: Uint8Array): Promise<void> => {
+    if (cancelled || closing) {
+      return observeWrite(Promise.reject(new Error("SSE stream is closed")));
+    }
     if (writePending) {
-      throw new Error("await each SSE write before writing the next frame");
+      return observeWrite(Promise.reject(
+        new Error("await each SSE write before writing the next frame"),
+      ));
     }
     writePending = true;
     inFlight = (async () => {
       try {
+        if (bytes.byteLength > MAX_SSE_FRAME_BYTES) {
+          throw new RangeError("SSE frame exceeds MAX_SSE_FRAME_BYTES");
+        }
         while (!cancelled && !terminalError && controller && (controller.desiredSize ?? 0) <= 0) {
           await new Promise<void>((resolve) => {
             capacityWaiter = resolve;
@@ -98,18 +123,7 @@ export function streamSSE(
         writePending = false;
       }
     })();
-    // Observe detached writes immediately without changing the promise
-    // returned to a caller that correctly awaits it.
-    void inFlight.catch((error) => {
-      if (!cancelled && !terminalError) {
-        try {
-          console.error("Unobserved SSE write rejection; await writeSSE/heartbeat", error);
-        } catch {
-          // Diagnostics must never create a second failure path.
-        }
-      }
-    });
-    return inFlight;
+    return observeWrite(inFlight);
   };
 
   const close = (): void => {
