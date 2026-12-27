@@ -17,7 +17,7 @@
 1. **N-API adapter behavior coverage has now been added.** `src/serve-overlay.test.ts` exercises completion within the grace period, forced close at the configured deadline, and zero-duration termination through the public N-API-backed `Server` surface. These tests are committed but have not yet been executed.
 2. **Native Rust adapter behavior was also untested.** This PR adds real-listener integration tests for (a) graceful completion of an in-flight request before the deadline, (b) closing a stuck request at the configured deadline, and (c) zero-duration immediate cutoff. These tests are committed but have not been executed in this environment.
 3. **Execution remains unverified for both adapters.** The N-API suite now includes the zero-duration case; neither the N-API tests nor the native Rust integration tests have been run in this environment.
-4. **Exact-head CI is not yet verified.** No Cargo or TypeScript test execution is claimed here; check the latest pushed head for workflow runs and required status checks before sign-off.
+4. **CI workflow manifest has been added, but no run is visible yet.** `.github/workflows/ci.yml` defines a Linux Node 24 + Rust stable job running `npm ci --ignore-scripts` and `npm run ci -- build check test`. GitHub currently reports no workflow runs or commit statuses for the manifest commit; test execution and required checks remain unverified.
 
 ## Code assessment
 
@@ -30,4 +30,4 @@ No additional production-code change is justified by the reviewed diff alone. Th
 
 ## Disposition
 
-Keep PR #5 draft. Do not merge it until the N-API tests and native Rust integration tests pass on the exact combined head, and the repository's normal TypeScript/Rust checks complete successfully. This verdict concerns PR #5 only; PR #1 retains its separate unresolved security, cancellation, specification, and integration findings.
+Keep PR #5 draft. Do not merge it until the new CI workflow runs on the exact combined head and the N-API tests, native Rust integration tests, and repository TypeScript/Rust checks all pass. This verdict concerns PR #5 only; PR #1 retains its separate unresolved security, cancellation, specification, and integration findings.
