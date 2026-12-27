@@ -56,23 +56,18 @@ export interface Source {
   close(): Promise<void>;
 }
 
-export interface LazyBlob {
-  /** Undefined until metadata has been resolved. */
-  readonly size: number | undefined;
-  readonly type: string;
-
-  slice(start?: number, end?: number, contentType?: string): LazyBlob;
+export interface SourceView {
+  slice(start?: number, end?: number): SourceView;
   stream(options?: { signal?: AbortSignal }): ReadableStream<Uint8Array>;
-  arrayBuffer(options?: { signal?: AbortSignal }): Promise<ArrayBuffer>;
-  text(options?: { signal?: AbortSignal }): Promise<string>;
+  arrayBuffer(options?: { signal?: AbortSignal; maxBytes?: number }): Promise<ArrayBuffer>;
+  text(options?: { signal?: AbortSignal; maxBytes?: number }): Promise<string>;
+  /** Materializes the complete view after async size resolution and maxBytes validation. */
+  toBlob(options?: { signal?: AbortSignal; maxBytes?: number; type?: string }): Promise<Blob>;
 }
 
-export interface LazyFile extends LazyBlob {
+export interface LazyFile extends SourceView {
   readonly uri: string;
   readonly name: string;
-  /** Undefined until metadata has been resolved or supplied as a hint. */
-  readonly lastModified: number | undefined;
-
   stat(options?: { signal?: AbortSignal }): Promise<FileStat>;
 }
 
@@ -84,13 +79,13 @@ export interface HttpsCapability {
   open(uri: URL, options?: {
     signal?: AbortSignal;
     headers?: HeadersInit;
-  }): Promise<BlobSource>;
+  }): Promise<Source>;
 }
 
 export interface GitHttpsCapability {
   open(uri: ParsedGitHttpsSource, options?: {
     signal?: AbortSignal;
-  }): Promise<BlobSource>;
+  }): Promise<Source>;
 }
 
 export interface IoOptions {
@@ -282,96 +277,10 @@ pub struct SourceView {
     content_type: Option<String>,
 }
 
-pub trait Source: Send + Sync + 'static {
+pub trait LazySource: Send + Sync + 'static {
     fn stat(&self, cancel: CancellationToken)
         -> FileFuture<Result<FileStat, FileError>>;
 
     fn read(&self, range: Option<ByteRange>, cancel: CancellationToken)
         -> FileFuture<Result<BoxByteStream, FileError>>;
 }
-```
-
-For example, `file.slice(100, 500).slice(10, 20)` denotes original bytes `[110, 120)`. Range arithmetic must use checked addition and reject overflow. A requested range outside the source size follows Blob-style clamping after size is known; invalid negative/overflowing numeric inputs are rejected.
-
-## Capability adapters
-
-### Local filesystem
-
-- Require an explicitly granted root/directory capability.
-- Resolve and validate paths against that root; account for symlinks and platform path semantics.
-- Prefer an opened file handle for subsequent metadata and range reads rather than re-opening a mutable path for every slice.
-- Enforce per-file and aggregate read limits.
-- Do not infer access from the `file:` scheme.
-
-### HTTPS
-
-- Use an injected HTTP client and explicit host/redirect policy.
-- Use `HEAD` only as an optimization; support a bounded metadata fallback when servers do not implement it correctly.
-- Use byte-range requests where available.
-- Verify status and `Content-Range`; never treat a server's ignored Range request as a successful slice.
-- Pin validators (ETag or equivalent) across metadata and reads. If the entity changes, fail with `ResourceChanged`.
-- Enforce redirect count, response size, timeouts, and cancellation.
-
-### Git HTTPS
-
-- Resolve repository/ref through an injected Git transport.
-- Resolve the ref once and pin the resolved immutable commit ID for the opened source's lifetime. Cache by repository + resolved commit ID + path, never by mutable branch/tag/ref name.
-- Resolve the repository-relative path against that commit's tree.
-- Use object metadata for size and object content for reads.
-- Never execute hooks or repository-provided code.
-- Enforce repository, object-size, and transfer limits.
-
-Adapters must not silently fall back across schemes. A failed local open does not become an HTTPS request; a failed Git lookup does not become a generic URL fetch.
-
-## Consistency, cancellation, and ownership
-
-- The source must provide a stable representation across `stat()` and later reads, or detect a change and return `ResourceChanged`.
-- Git achieves this by commit pinning; both source identity and cache keys use repository + resolved commit ID + path, never the floating ref name. HTTPS uses validators and conditional range reads. Local sources should retain a stable file handle where supported and document in-place mutation limitations.
-- Cancelling one stream cancels that stream's read. It must not cancel unrelated views unless the adapter shares a non-separable transport; such sharing must be explicit.
-- Dropping a JS wrapper must not require synchronous asynchronous cleanup. The `Io` owner tracks and closes adapter resources.
-- `Io.close()` prevents new opens and cancels/cleans owned resources. It is idempotent.
-- Backpressure must propagate to the underlying source. Adapters must not buffer an unbounded response.
-- Stream read failure is an error, not EOF.
-
-## Decisions, costs, and reversibility
-
-| Decision | Alternative | Recommendation | Cost / reversibility |
-|---|---|---|---|
-| Public type | Native `Blob`/`File` subclass | Async `Source` plus explicit `toBlob()` | Native Blob is created only after size resolution and bounded materialization; unknown-size sources remain honest. |
-| Open timing | Open in `io.file()` | Lazy on first stat/read | More state/error paths; prevents construction from causing I/O. |
-| Git identity | Floating branch/tag | Pin immutable commit | One ref-resolution step; reverting to floating identity weakens consistency. |
-| Authority | Scheme grants access | Injected capability | More setup; preserves least privilege and testability. |
-| Ranges | Buffer whole source | Native range reads | Adapter complexity; essential for large/remote objects. |
-| Metadata | Synchronous Blob `size` on a lazy remote handle | Async `stat()` on `Source`; bounded async `toBlob()` | Async call-site cost; preserves native Blob semantics. |
-| Cache | Implicit global cache | Bounded `Io`-owned cache | Requires eviction/validator policy; can evolve without public API changes. |
-
-## Acceptance fixtures
-
-A conforming adapter should pass the same fixture suite:
-
-1. URI parser accepts each canonical scheme and rejects unsupported schemes, malformed escapes, duplicate Git keys, credentials, remote file authorities, traversal, NUL, and encoded separator traversal.
-2. `io.file()` performs no source open; first `stat()` opens exactly once.
-3. Empty file reports size zero and streams zero bytes.
-4. Nested slices compose correctly, including empty and clamped ranges.
-5. Out-of-range and overflow ranges never wrap or return unrelated bytes.
-6. Range-unsupported HTTPS fails clearly or uses only an explicitly configured bounded fallback.
-7. Ignored/malformed HTTP Range responses fail; they do not return the full entity as the slice.
-8. Source mutation between stat and slice is detected or excluded by a pinned immutable identity.
-9. Cancellation stops reads and releases resources; unrelated streams remain live.
-10. Read errors propagate as stream errors, not clean EOF.
-11. `arrayBuffer()` respects `maxBytes`; streaming remains backpressured and bounded.
-12. Missing capability produces `PermissionDenied`; URI parsing alone never grants access.
-13. `Io.close()` is idempotent, prevents new opens, and terminates owned resources.
-
-## Implementation order
-
-1. Pure URI parser and adversarial parser fixtures.
-2. In-memory `BlobSource` and range-view arithmetic.
-3. Rust `LazyFile`/ `LazyBlob` semantics.
-4. Rooted local filesystem capability.
-5. HTTPS adapter with validator, range, redirect, and cancellation tests.
-6. Git HTTPS adapter with immutable commit pinning.
-7. N-API wrapper and JS stream-lifetime conformance.
-8. Shared adapter fixtures across native and Worker integrations.
-
-The smallest first implementation is the parser, in-memory source, and range-view implementation. This validates the public semantics before filesystem and network adapters add security and operational complexity.
