@@ -282,43 +282,8 @@ export class Server extends NativeServer {
       use: "middleware", notFound: "notFound", onError: "error",
     };
     const target = resolveView(this.#current);
-    return new Proxy(target, {
-      get(_target, property) {
-        const current = resolveView(server.#current);
-        if (property === "basePath") {
-          return (path: string) =>
-            server.#makeStackHandle((stack) => resolveView(stack).basePath(path));
-        }
-        const value = Reflect.get(current, property, current) as unknown;
-        if (typeof value !== "function") return value;
-        const method = String(property);
-        if (kinds[method]) {
-          return (...args: unknown[]) => {
-            server.#record(kinds[method], (stack) => {
-              const view = resolveView(stack);
-              const register = Reflect.get(view, property, view) as (...values: unknown[]) => unknown;
-              register.apply(view, args);
-            });
-            return proxy;
-          };
-        }
-        return (...args: unknown[]) => {
-          const view = resolveView(server.#current);
-          const callable = Reflect.get(view, property, view) as (...values: unknown[]) => unknown;
-          const result = callable.apply(view, args);
-          // Stack methods are fluent. Keep the stable facade through a
-          // chain rather than leaking a generation-bound native handle.
-          return result instanceof net.Stack ? proxy : result;
-        };
-      },
-    }) as Stack;
-
-    function proxyTarget(): never {
-      throw new Error("unreachable");
-    }
-    // The closure is assigned after Proxy construction so method
-    // wrappers can return the exact same stable facade.
-    const proxy = new Proxy(target, {
+    let proxy!: Stack;
+    proxy = new Proxy(target, {
       get(_target, property) {
         const current = resolveView(server.#current);
         if (property === "basePath") {
@@ -346,7 +311,6 @@ export class Server extends NativeServer {
         };
       },
     });
-    void proxyTarget;
     return proxy;
   }
 
