@@ -370,6 +370,7 @@ describe("ActiveSlot + specificity conformance", () => {
       // route table or publish a stale snapshot.
       savedStack.get("/after", (c) => c.text("after"));
       savedBase.get("/a", (c) => c.text("a")).get("/b", (c) => c.text("b"));
+      savedBase.get("/chain", (c) => c.text("chain-first")).get((c) => c.text("chain-second"));
       savedStack.use("/guarded/*", async (c, next) => {
         c.header("x-live-builder", "yes");
         await next();
@@ -382,6 +383,7 @@ describe("ActiveSlot + specificity conformance", () => {
         ["/after", 200, "after"],
         ["/v1/a", 200, "a"],
         ["/v1/b", 200, "b"],
+        ["/v1/chain", 200, "chain-first"],
         ["/guarded/no-route", 404, "custom missing"],
       ] as const;
       for (const [path, status, body] of cases) {
