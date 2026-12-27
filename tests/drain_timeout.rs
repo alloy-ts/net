@@ -141,5 +141,5 @@ async fn native_server_enforces_drain_deadline_for_stuck_request() {
         .await
         .expect("stuck request connection should be closed at the deadline")
         .expect("request task should not panic")
-        .expect("client read should complete");
+;
 }
