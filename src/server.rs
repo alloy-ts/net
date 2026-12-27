@@ -1150,13 +1150,14 @@ impl Server {
         execution: Option<Unknown>,
     ) -> Result<Unknown<'static>> {
         let prepared = prepare_request(&env, &request)?;
-        let env_value = bindings
-            .map(|value| create_js_ref(&env, &value))
-            .transpose()?;
+        let inner = self.view.inner.clone();
+        let env_value = match bindings {
+            Some(value) => Some(create_js_ref(&env, &value)?),
+            None => inner.env.lock_recover().clone(),
+        };
         let execution = execution
             .map(|value| create_js_ref(&env, &value))
             .transpose()?;
-        let inner = self.view.inner.clone();
         let get_path = inner.get_path.lock_recover().clone();
         dispatch_prepared_inner(&env, inner, get_path, prepared, env_value, execution)
     }
