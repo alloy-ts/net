@@ -217,7 +217,7 @@ impl Root {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "filesystem root must be an absolute path"));
         }
         let directory = OpenOptions::new().read(true)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT) as i32)
             .open(path)?;
         let metadata = directory.metadata()?;
         use std::os::windows::fs::MetadataExt;
