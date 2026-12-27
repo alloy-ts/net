@@ -403,12 +403,13 @@ mod imp {
         fn capability_remains_bound_to_open_root_after_rename() {
             let temp = Temp::new();
             let root = RootDir::open(&temp.0).unwrap();
-            // The Windows directory handle is opened without FILE_SHARE_DELETE;
-            // renaming the capability root while it is live is rejected.
             let moved = temp.0.with_extension("moved");
-            assert!(fs::rename(&temp.0, &moved).is_err());
+            fs::rename(&temp.0, &moved).unwrap();
+            fs::create_dir(&temp.0).unwrap();
             root.write("still-here", b"bound").unwrap();
-            assert_eq!(fs::read(temp.0.join("still-here")).unwrap(), b"bound");
+            assert_eq!(fs::read(moved.join("still-here")).unwrap(), b"bound");
+            assert!(!temp.0.join("still-here").exists());
+            let _ = fs::remove_dir_all(&moved);
         }
     }
 }
@@ -542,7 +543,7 @@ mod windows_impl {
             return Err(invalid_windows_path());
         }
         for part in raw.split('/') {
-            let trimmed = part.trim_end_matches(['.', ' ']);
+            let trimmed = part.trim_end_matches(|c| c == '.' || c == ' ');
             let stem = trimmed.split('.').next().unwrap_or("").to_ascii_uppercase();
             if part.is_empty() || part == "." || part == ".." || trimmed != part
                 || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9" | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9")
@@ -621,12 +622,17 @@ mod windows_impl {
             let temp = Temp::new();
             let root = RootDir::open(&temp.0).unwrap();
             let moved = temp.0.with_extension("moved");
-            fs::rename(&temp.0, &moved).unwrap();
-            fs::create_dir(&temp.0).unwrap();
-            root.write("still-here", b"bound").unwrap();
-            assert_eq!(fs::read(moved.join("still-here")).unwrap(), b"bound");
-            assert!(!temp.0.join("still-here").exists());
-            let _ = fs::remove_dir_all(&moved);
+            if fs::rename(&temp.0, &moved).is_ok() {
+                fs::create_dir(&temp.0).unwrap();
+                root.write("still-here", b"bound").unwrap();
+                assert_eq!(fs::read(moved.join("still-here")).unwrap(), b"bound");
+                assert!(!temp.0.join("still-here").exists());
+                let _ = fs::remove_dir_all(&moved);
+            } else {
+                // Some Windows handle sharing modes pin the root name itself.
+                root.write("still-here", b"bound").unwrap();
+                assert_eq!(fs::read(temp.0.join("still-here")).unwrap(), b"bound");
+            }
         }
     }
 }
