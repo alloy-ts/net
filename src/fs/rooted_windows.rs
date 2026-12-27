@@ -229,36 +229,69 @@ fn rename_relative(file: &StdFile, parent: &StdFile, name: &str) -> io::Result<(
 #[derive(Clone)]
 struct Root {
     directory: Arc<StdFile>,
+    writable_directory: Option<Arc<StdFile>>,
 }
 impl Root {
     fn open(path: &str) -> io::Result<Self> {
         if !Path::new(path).is_absolute() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "filesystem root must be an absolute path"));
         }
-        // Retain the directory rights needed for safe relative opens and
-        // atomic child replacement. The handle is the authority boundary for
-        // every later NtCreateFile/NtSetInformationFile operation.
-        let directory = OpenOptions::new()
-            .access_mode(
-                FILE_LIST_DIRECTORY
-                    | FILE_TRAVERSE
-                    | FILE_ADD_FILE
-                    | FILE_DELETE_CHILD
-                    | FILE_READ_ATTRIBUTES
-                    | SYNCHRONIZE,
-            )
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)?;
+        let read_access =
+            FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+        let write_access = read_access | FILE_ADD_FILE | FILE_DELETE_CHILD;
+        let open_directory = |access| {
+            OpenOptions::new()
+                .access_mode(access)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)
+        };
+        // A read-only root remains a valid read capability. Retain the
+        // stronger handle only when the caller's ACL permits child writes.
+        let (directory, writable_directory) = match open_directory(write_access) {
+            Ok(directory) => {
+                let directory = Arc::new(directory);
+                (directory.clone(), Some(directory))
+            }
+            Err(_) => (Arc::new(open_directory(read_access)?), None),
+        };
         let metadata = directory.metadata()?;
         use std::os::windows::fs::MetadataExt;
         if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "filesystem root must be a non-reparse directory"));
         }
-        Ok(Self { directory: Arc::new(directory) })
+        Ok(Self { directory, writable_directory })
     }
     fn parent(&self, path: &str) -> io::Result<(StdFile, String)> {
         let parts = components(path)?;
         let mut current = self.directory.try_clone()?;
+        for component in &parts[..parts.len() - 1] {
+            let next = open_relative(
+                &current,
+                component,
+                FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                FILE_OPEN,
+                FILE_DIRECTORY_FILE,
+                0,
+            )?;
+            let metadata = next.metadata()?;
+            use std::os::windows::fs::MetadataExt;
+            if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "reparse or non-directory parent component"));
+            }
+            current = next;
+        }
+        Ok((current, parts[parts.len() - 1].to_owned()))
+    }
+    fn parent_for_write(&self, path: &str) -> io::Result<(StdFile, String)> {
+        let parts = components(path)?;
+        let mut current = if parts.len() == 1 {
+            self.writable_directory
+                .as_ref()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "root directory is not writable"))?
+                .try_clone()?
+        } else {
+            self.directory.try_clone()?
+        };
         for component in &parts[..parts.len() - 1] {
             let next = open_relative(
                 &current,
@@ -314,7 +347,7 @@ impl Root {
         Ok(bytes)
     }
     fn write_file(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
-        let (parent, destination) = self.parent(path)?;
+        let (parent, destination) = self.parent_for_write(path)?;
         let mut temp = None;
         for _ in 0..32 {
             let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
