@@ -64,7 +64,7 @@ impl<A: ToNapiValue, B: ToNapiValue, C: ToNapiValue> JsValuesTupleIntoVec for Ca
     }
 }
 
-type UserFn = FunctionRef<CallArgs<(Unknown<'static>, Unknown<'static>)>, Unknown<'static>>;
+type UserFn = JsRef;
 /// Plain-data handler result: (kind, status, headers, body, stream id).
 /// kind is "response", "stream", "empty", or "miss" (legacy fallback
 /// only). The body is empty for a streamed reply; the stream id points
@@ -1458,7 +1458,7 @@ fn own<'a>(value: Unknown<'a>) -> Unknown<'static> {
 }
 
 fn store_fn(env: &Env, value: Unknown) -> Result<UserFn> {
-    unsafe { FunctionRef::from_napi_value(env.raw(), value.raw()) }
+    JsRef::new(env, &value)
 }
 
 fn make_handler(env: &Env, value: Unknown, inner: &Arc<Inner>) -> Result<Arc<JsHandler>> {
@@ -1478,9 +1478,18 @@ fn make_handler(env: &Env, value: Unknown, inner: &Arc<Inner>) -> Result<Arc<JsH
     }))
 }
 
-fn store_fn_raw(env: &Env, reference: &UserFn) -> Result<UserFn> {
-    let value = reference.borrow_back(env)?;
-    unsafe { FunctionRef::from_napi_value(env.raw(), value.raw()) }
+fn store_fn_raw(_env: &Env, reference: &UserFn) -> Result<UserFn> {
+    // The adapter and the Context.notFound path share one thread-safe
+    // rooted reference. Its final drop is routed to the owning JS thread.
+    Ok(reference.clone())
+}
+
+fn borrow_fn(
+    env: &Env,
+    reference: &UserFn,
+) -> Result<Function<CallArgs<(Unknown<'static>, Unknown<'static>)>, Unknown<'static>>> {
+    let value = reference.get(env)?;
+    unsafe { Function::from_napi_value(env.raw(), value.raw()) }
 }
 
 fn function_to_unknown(
@@ -1549,7 +1558,7 @@ fn invoke_handler(
         return Err(Error::from_reason("request finished"));
     };
     let context = build_context(ctx.env, &invocation.ctx)?;
-    let func = handler.borrow_back(ctx.env)?;
+    let func = borrow_fn(ctx.env, handler)?;
     let result = match &invocation.kind {
         InvocationKind::Error(message) => {
             let error = js_error(ctx.env, message)?;
@@ -1823,7 +1832,7 @@ fn attach_context_methods(env: &Env, object: &mut Object, ctx: &NetContext<JsEnv
                 return web_response(ctx.env, 404, Vec::new(), b"404 Not Found".to_vec());
             };
             let context = build_context(ctx.env, &not_found_ctx)?;
-            let func = handler.direct.borrow_back(ctx.env)?;
+            let func = borrow_fn(ctx.env, &handler.direct)?;
             let missing = undefined(ctx.env)?;
             Ok(own(func.call(CallArgs((
                 to_static(context.to_unknown()),
@@ -2425,7 +2434,7 @@ fn dispatch_prepared(
             &prepared.headers,
             &prepared.body,
         )?;
-        if let Ok(borrowed) = func.borrow_back(env) {
+        if let Ok(borrowed) = borrow_fn(env, func) {
             let missing = undefined(env)?;
             if let Ok(path) = borrowed.call(CallArgs((to_static(request), to_static(missing)))) {
                 let mut coerced = std::ptr::null_mut();
@@ -2598,7 +2607,7 @@ fn dispatch_legacy(
     }
     if let Some(fetch) = table.fetch.as_ref() {
         let request = legacy_request(env, prepared, &HashMap::new())?;
-        let func = fetch.borrow_back(env)?;
+        let func = borrow_fn(env, fetch)?;
         let missing = undefined(env)?;
         return promise_reply(
             env,
