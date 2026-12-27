@@ -1,9 +1,6 @@
 name: Active-slot PR verification
 
 on:
-  push:
-    branches:
-      - fix/active-slot-live-builder-pr23
   pull_request:
     branches:
       - feat/activeslot-specificity
@@ -23,7 +20,7 @@ jobs:
       - name: Download exact PR head
         env:
           GH_TOKEN: ${{ github.token }}
-          SOURCE_REF: ${{ github.event.pull_request.head.sha || github.sha }}
+          SOURCE_REF: ${{ github.event.pull_request.head.sha }}
         run: |
           curl --fail --location --retry 3 \
             -H "Authorization: Bearer $GH_TOKEN" \
