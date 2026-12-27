@@ -1,6 +1,8 @@
 # Review of PR #7: rooted filesystem capability
 
-Reviewed head: a6621d06d42183f08d850a9aac24ac6172db024f4da5ed05880bc0e22aba0991
+Reviewed initial head: a6621d06d42183f08d850a9aac24ac6172db024f4da5ed05880bc0e22aba0991
+
+Follow-up review head: 26ba50a9c2c7e82e7fe4b2bc83f7a2766605da7c928c9a0d8fbf6f76b1f2666e
 
 ## Verdict
 
@@ -8,13 +10,13 @@ Reviewed head: a6621d06d42183f08d850a9aac24ac6172db024f4da5ed05880bc0e22aba0991
 
 ## Findings
 
-### Important: writes are not atomic
+### Resolved in the current head: atomic writes
 
-RootDir::write opens the destination with O_TRUNC and writes in place. A short write, process crash, or I/O error can leave the prior file truncated or partially replaced. PR #9's same-directory exclusive temporary file followed by descriptor-relative rename is a stronger replacement model and should be preferred; PR #10 carries that model to Windows using handle-relative rename.
+The current PR #7 head no longer opens the destination with O_TRUNC. It writes an exclusive temporary file and renames it relative to the pinned parent directory. This resolves the original partial-write finding on Unix; Windows also uses a temporary file and cap-std directory-relative rename.
 
-### Important: whole-file reads are unbounded
+### Important: whole-file reads are still unbounded
 
-RootDir::read reads the entire file into a Vec, and the N-API method returns it as one Buffer. A caller can request a very large file and exhaust process memory. Add a configured maximum for explicit buffering and make streaming/range reads the scalable path. PR #10 caps RootedFs.read at 16 MiB and adds pinned RootedFile range/stream access.
+RootDir::read on both Unix and Windows reads the entire file into a Vec, and the N-API method returns it as one Buffer. A caller can request a very large file and exhaust process memory. Add a configured maximum for explicit buffering and make streaming/range reads the scalable path. PR #10 caps RootedFs.read at 16 MiB and adds pinned RootedFile range/stream access.
 
 ### Integration gap: no LazyFile / BlobSource adapter
 
@@ -31,11 +33,12 @@ The non-Unix implementation fails closed. Windows handle-relative operations are
 ## Positive findings
 
 - The Unix implementation retains an opened root directory descriptor.
-- Intermediate and final child components are opened without following symlinks.
-- Child path validation rejects absolute paths, traversal, dot, empty, NUL, and backslash components.
-- removeFile unlinks one directory entry and does not recurse.
-- Rust tests cover several traversal, symlink, and root-rename invariants.
+- The current head uses an exclusive temporary file and atomic rename for replacement writes.
+- It adds exists(), size(), and bounded 64 KiB stream() methods.
+- It adds a native openSource()/FileRootSource object with pinned handle, stat, range streaming, and close.
+- Windows now uses cap-std directory handles and documents its distinct reparse/root-rename behavior.
+- Rust tests cover traversal, symlink, atomic replacement, stream, and root-handle invariants.
 
 ## Recommendation
 
-Supersede the duplicate FileRoot API with the consolidated RootedFs API in the PR #9 → #10 stack. That stack now includes atomic replacement writes, bounded buffering, pinned-file range/stream access, and a Windows handle-relative backend. Exact-head Unix/Windows CI remains mandatory before removing draft status.
+Consolidate on one public API rather than merging both FileRoot and RootedFs. Before merging current PR #7: regenerate Cargo.lock for cap-std, cap RootDir.read buffering, decide whether its native FileRootSource will be wired into LazyFile or superseded by PR #10's adapter, and pass exact-head Unix/Windows CI. The PR #9 → #10 line currently provides the RootedFs naming surface and a JS LazyFile adapter, but it too remains unverified.
