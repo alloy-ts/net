@@ -231,6 +231,7 @@ impl<E: Send + Sync + 'static> Server<E> {
             guard.state = LifecycleState::Listening;
         }
         let core = self.core.clone();
+        let (stopping_tx, stopping_rx) = tokio::sync::oneshot::channel();
         let shutdown = async move {
             shutdown.await;
             let mut guard = core
@@ -240,6 +241,7 @@ impl<E: Send + Sync + 'static> Server<E> {
             if guard.state == LifecycleState::Listening {
                 guard.state = LifecycleState::Stopping;
             }
+            let _ = stopping_tx.send(());
         };
         let app = Router::new()
             .fallback(any(dispatch::<E>))
@@ -247,9 +249,19 @@ impl<E: Send + Sync + 'static> Server<E> {
                 core: self.core.clone(),
                 env: self.env.clone(),
             }));
-        let result = axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown)
-            .await;
+        let serve = axum::serve(listener, app).with_graceful_shutdown(shutdown);
+        tokio::pin!(serve);
+        // Match the N-API adapter's two-second graceful-drain bound.
+        // If requests have not drained by then, dropping the serve
+        // future closes remaining connections rather than hanging stop.
+        let drain_deadline = async move {
+            let _ = stopping_rx.await;
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        };
+        let result = tokio::select! {
+            result = &mut serve => result,
+            _ = drain_deadline => Ok(()),
+        };
         let mut guard = self
             .core
             .lifecycle
@@ -363,14 +375,10 @@ async fn dispatch<E: Send + Sync + 'static>(
         };
         builder = builder.header(name, value);
     }
-    if head && status != StatusCode::NO_CONTENT && status != StatusCode::NOT_MODIFIED {
-        builder = builder.header(
-            axum::http::header::CONTENT_LENGTH,
-            declared_length
-                .or(response.head_content_length)
-                .unwrap_or(0)
-                .to_string(),
-        );
+    if head && status != StatusCode::NO_CONTENT && status != StatusCode::NOT_MODIFIED
+        && let Some(length) = declared_length.or(response.head_content_length)
+    {
+        builder = builder.header(axum::http::header::CONTENT_LENGTH, length.to_string());
     }
     // The response body is written as it is produced.
     let body = match response.body {
