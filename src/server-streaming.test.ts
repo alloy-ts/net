@@ -97,9 +97,9 @@ describe("streamed bodies", () => {
     const stack = new Stack();
     stack.get("/sse", (c) =>
       streamSSE(c, async (stream) => {
-        stream.writeSSE({ data: "one", event: "tick", id: "1", retry: 1000 });
-        stream.writeSSE({ data: "two" });
-        stream.heartbeat();
+        await stream.writeSSE({ data: "one", event: "tick", id: "1", retry: 1000 });
+        await stream.writeSSE({ data: "two" });
+        await stream.heartbeat();
       }),
     );
     const response = await stack.request("/sse");
