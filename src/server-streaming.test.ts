@@ -155,6 +155,46 @@ describe("streamed bodies", () => {
     expect(cancels).toBe(1);
   });
 
+  test("HTTP client disconnect before response headers aborts c.signal", async () => {
+    let signal: AbortSignal | undefined;
+    let markStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    const stack = new Stack();
+    stack.get("/disconnect-before-headers", async (c) => {
+      signal = c.signal;
+      markStarted();
+      await new Promise((resolve) => setTimeout(resolve, 5000));
+      return c.text("too late");
+    });
+    const server = stack.serve({ port: 0 });
+    const port = await server.listen();
+    try {
+      const client = connect(port, "127.0.0.1");
+      client.write(
+        "GET /disconnect-before-headers HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: keep-alive\\r\\n\\r\\n",
+      );
+      await started;
+      client.destroy();
+      await Promise.race([
+        new Promise((resolve) => {
+          const check = () => {
+            if (signal?.aborted) resolve(undefined);
+            else setTimeout(check, 10);
+          };
+          check();
+        }),
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error("request signal was not aborted")), 1000),
+        ),
+      ]);
+      expect(signal?.aborted).toBe(true);
+    } finally {
+      await server.stop();
+    }
+  });
+
   test("HTTP client disconnect cancels the source and aborts c.signal", async () => {
     let cancelled = false;
     let requestSignal: AbortSignal | undefined;
