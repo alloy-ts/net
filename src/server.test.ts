@@ -101,6 +101,11 @@ describe("Rocket Stack", () => {
   });
 });
 
+test("drain timeout is capped at thirty seconds", () => {
+  expect(() => new Server({ drainTimeoutMs: 30_001 })).toThrow(/30000/);
+  expect(() => new Server({ drainTimeoutMs: 30_000 })).not.toThrow();
+});
+
 test("direct Stack empty reload is a no-op and undefined is not Keep", () => {
   const server = new Server(new Stack(), { port: 0 });
   expect(server.reload({})).toBe(server);
