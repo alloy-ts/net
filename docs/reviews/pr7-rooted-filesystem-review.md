@@ -4,6 +4,8 @@ Reviewed initial head: a6621d06d42183f08d850a9aac24ac6172db024f4da5ed05880bc0e22
 
 Follow-up review head: 26ba50a9c2c7e82e7fe4b2bc83f7a2766605da7c928c9a0d8fbf6f76b1f2666e
 
+Latest re-review head: eac7a20695a84701e880cf698346ad8fc094f28d9a2252384a4cf9a83cefa7b7
+
 ## Verdict
 
 **Keep draft; do not merge alongside PR #9.** Both PRs introduce a public rooted-filesystem capability with overlapping but different names and contracts: PR #7 adds FileRoot / RootDir, while PR #9 adds RootedFs. Merge should follow consolidation on one capability and one public API, not combine both implementations.
@@ -41,4 +43,4 @@ The non-Unix implementation fails closed. Windows handle-relative operations are
 
 ## Recommendation
 
-Consolidate on one public API rather than merging both FileRoot and RootedFs. Before merging current PR #7: regenerate Cargo.lock for cap-std, cap RootDir.read buffering, decide whether its native FileRootSource will be wired into LazyFile or superseded by PR #10's adapter, and pass exact-head Unix/Windows CI. The PR #9 → #10 line currently provides the RootedFs naming surface and a JS LazyFile adapter, but it too remains unverified.
+Consolidate on one public API rather than merging both FileRoot and RootedFs. Before merging current PR #7: regenerate Cargo.lock for cap-std, cap RootDir.read buffering, document the in-place mutation caveat for pinned FileRootSource, update the stale PR description, and pass exact-head Unix/Windows CI. PR #7 now contains its own TypeScript LazyFile/Io adapter; PR #9 → #10 contains a competing RootedFs adapter and should not be merged as a second public capability.
