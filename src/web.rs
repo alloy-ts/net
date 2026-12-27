@@ -19,6 +19,7 @@
 //! the native buffered classes under `net.Request` etc. are unchanged.
 
 use std::collections::HashMap;
+use std::ffi::CString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -91,18 +92,22 @@ fn global(env: &Env, name: &str) -> Result<Js> {
 }
 
 fn get(env: &Env, object: Js, name: &str) -> Result<Js> {
-    Ok(own(
-        as_object(env, object)?.get_named_property::<Unknown>(name)?
-    ))
+    let name = CString::new(name).map_err(|error| Error::from_reason(error.to_string()))?;
+    let mut value = std::ptr::null_mut();
+    check_status!(unsafe {
+        sys::napi_get_named_property(env.raw(), object.raw(), name.as_ptr(), &mut value)
+    })?;
+    Ok(own(unsafe { Unknown::from_napi_value(env.raw(), value)? }))
 }
 
 fn get_string(env: &Env, object: Js, name: &str) -> Result<String> {
-    as_object(env, object)?.get_named_property::<String>(name)
+    let value = get(env, object, name)?;
+    unsafe { String::from_napi_value(env.raw(), value.raw()) }
 }
 
 fn get_bool(env: &Env, object: Js, name: &str) -> bool {
-    as_object(env, object)
-        .and_then(|object| object.get_named_property::<bool>(name))
+    get(env, object, name)
+        .and_then(|value| unsafe { bool::from_napi_value(env.raw(), value.raw()) })
         .unwrap_or(false)
 }
 
@@ -157,15 +162,10 @@ fn set_prototype_of(env: &Env, object: Js, prototype: Js) -> Result<()> {
     Ok(())
 }
 
-fn define_property<'env>(env: &'env Env, object: Js, key: Js, descriptor: Object<'env>) -> Result<()> {
+fn define_property(env: &Env, object: Js, key: Js, descriptor: Js) -> Result<()> {
     let object_ctor = global(env, "Object")?;
     let define = get(env, object_ctor, "defineProperty")?;
-    call(
-        env,
-        define,
-        object_ctor,
-        vec![object, key, own(descriptor.to_unknown())],
-    )?;
+    call(env, define, object_ctor, vec![object, key, descriptor])?;
     Ok(())
 }
 
@@ -175,7 +175,7 @@ fn define_value(env: &Env, object: Js, name: &str, value: Js) -> Result<()> {
     descriptor.set_named_property("writable", true)?;
     descriptor.set_named_property("configurable", true)?;
     descriptor.set_named_property("enumerable", false)?;
-    define_property(env, object, js_string(env, name)?, descriptor)
+    define_property(env, object, js_string(env, name)?, own(descriptor.to_unknown()))
 }
 
 fn define_getter<F>(env: &Env, object: Js, name: &str, getter: F) -> Result<()>
@@ -187,7 +187,7 @@ where
     descriptor.set_named_property("get", function)?;
     descriptor.set_named_property("configurable", true)?;
     descriptor.set_named_property("enumerable", false)?;
-    define_property(env, object, js_string(env, name)?, descriptor)
+    define_property(env, object, js_string(env, name)?, own(descriptor.to_unknown()))
 }
 
 fn define_method<F>(env: &Env, object: Js, name: &str, method: F) -> Result<()>
@@ -310,7 +310,7 @@ where
     let mut descriptor = Object::new(env)?;
     descriptor.set_named_property("value", length)?;
     descriptor.set_named_property("configurable", true)?;
-    define_property(env, ctor_js, js_string(env, "length")?, descriptor)?;
+    define_property(env, ctor_js, js_string(env, "length")?, own(descriptor.to_unknown()))?;
     Ok(ctor_js)
 }
 
@@ -534,7 +534,7 @@ fn build_file(env: &Env, shared: &Arc<Shared>) -> Result<Js> {
         descriptor.set_named_property("value", state)?;
         descriptor.set_named_property("configurable", true)?;
         let symbol = ctor_shared.file_state.get(env)?;
-        define_property(env, instance, symbol, descriptor)?;
+        define_property(env, instance, symbol, own(descriptor.to_unknown()))?;
         Ok(instance)
     })?;
     let prototype = prototype_of(env, ctor)?;
