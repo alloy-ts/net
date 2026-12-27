@@ -428,7 +428,7 @@ fn native_file(path: &str, mime_type: &str) -> Result<crate::fs::File> {
     )
 }
 
-fn this_file_state(ctx: &FunctionCallContext, shared: &Shared) -> Result<(Js, String, String)> {
+fn this_file_state(ctx: &FunctionCallContext<'_>, shared: &Shared) -> Result<(Js, String, String)> {
     let this: Js = ctx.this()?;
     let Some((path, mime_type)) = file_state(ctx.env, shared, this) else {
         // Built-ins throw TypeError for incompatible receivers.
