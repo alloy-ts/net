@@ -70,7 +70,7 @@ if (process.platform !== "win32") {
 
       const nested = file.slice(2, 12).slice(1, 5);
       await root.write("source.bin", "replacement");
-      expect(await nested.text()).toBe("igin");
+      expect(await nested.text()).toBe("gina");
       await io.close();
       await expect(file.text()).rejects.toThrow(/closed/);
     });
