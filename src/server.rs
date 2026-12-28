@@ -3289,9 +3289,7 @@ async fn axum_dispatch(
     let mut response = HttpResponse::builder().status(status);
     for (name, value) in &wire.headers {
         if name.eq_ignore_ascii_case("content-length") {
-            if wire.head {
-                response = response.header(axum::http::header::CONTENT_LENGTH, value.as_str());
-            }
+            response = response.header(axum::http::header::CONTENT_LENGTH, value.as_str());
             continue;
         }
         if matches!(
