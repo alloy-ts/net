@@ -955,6 +955,10 @@ impl<E> Stack<E> {
     where
         E: Send + Sync + 'static,
     {
+        if !crate::router::has_valid_percent_encoding(&req.path) {
+            return Response::new(400, b"Bad Request".to_vec())
+                .header("content-type", "text/plain; charset=UTF-8");
+        }
         req.path = self.adjust_path(&req.path);
         let raw_method = req.method.to_ascii_uppercase();
         let head = raw_method == "HEAD";
