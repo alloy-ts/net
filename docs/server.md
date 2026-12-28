@@ -200,7 +200,11 @@ Semantics:
   the old generation serving. Direct-stack servers throw on
   reload: no overlay base to merge against. Calls made during
   Binding or Stopping are applied in invocation order and coalesced
-  into one final generation publication after the transition settles. `server.stack` is a
+  into one final generation publication after the transition settles.
+  Once a core reload has entered compilation, additional reload calls
+  fail fast with `TransitionInProgress` until publication completes;
+  this avoids deadlock when a build callback waits for a worker that
+  attempts a nested reload on the same server. `server.stack` is a
   stable delegating handle: its identity survives reload, and
   registrations through a captured handle always target the
   latest generation.
