@@ -52,6 +52,7 @@ describe("Rocket Stack", () => {
         ).json(),
       ).toEqual({ created: true, title: "post" });
       expect((await globalThis.fetch(`${base}/api/unknown`)).status).toBe(404);
+      expect((await globalThis.fetch(`${base}/bad%GG`)).status).toBe(400);
       expect(
         (await globalThis.fetch(`${base}/blog/hello`, { redirect: "manual" })).headers.get(
           "location",
