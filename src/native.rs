@@ -200,62 +200,27 @@ impl<E: Send + Sync + 'static> Server<E> {
         &self,
         shutdown: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> std::io::Result<()> {
-        let snapshot = {
-            let mut guard = self
-                .core
-                .lifecycle
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.state != LifecycleState::Idle {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::AlreadyExists,
-                    "server already started",
-                ));
-            }
-            if guard.address_reload_pending {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::WouldBlock,
-                    "reload in progress; retry start",
-                ));
-            }
-            guard.state = LifecycleState::Binding;
-            guard.clone()
-        };
+        let snapshot = self.core.begin_binding().map_err(|state| {
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("server cannot start while lifecycle is {state:?}"),
+            )
+        })?;
         let listener =
             match tokio::net::TcpListener::bind((snapshot.host.as_str(), snapshot.configured_port))
                 .await
             {
                 Ok(listener) => listener,
                 Err(error) => {
-                    let mut guard = self
-                        .core
-                        .lifecycle
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    guard.state = LifecycleState::Idle;
-                    guard.bound_port = None;
+                    self.core.binding_failed();
                     return Err(error);
                 }
             };
-        {
-            let mut guard = self
-                .core
-                .lifecycle
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.bound_port = listener.local_addr().ok().map(|addr| addr.port());
-            guard.state = LifecycleState::Listening;
-        }
+        self.core.binding_succeeded(listener.local_addr().ok().map(|addr| addr.port()));
         let core = self.core.clone();
         let shutdown = async move {
             shutdown.await;
-            let mut guard = core
-                .lifecycle
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.state == LifecycleState::Listening {
-                guard.state = LifecycleState::Stopping;
-            }
+            core.begin_stopping();
         };
         let app = Router::new()
             .fallback(any(dispatch::<E>))
@@ -277,13 +242,7 @@ impl<E: Send + Sync + 'static> Server<E> {
                 tokio::time::sleep(self.drain_timeout).await;
             } => Ok(()),
         };
-        let mut guard = self
-            .core
-            .lifecycle
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.state = LifecycleState::Idle;
-        guard.bound_port = None;
+        self.core.finish_stopping();
         result
     }
 }

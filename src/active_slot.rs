@@ -16,7 +16,7 @@
 use std::fmt;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 use std::task::{Context as TaskContext, Poll};
 
 use bytes::Bytes;
@@ -296,6 +296,11 @@ impl ListenerConfig {
 pub struct CoreServer<E, C = ()> {
     pub slot: Arc<ActiveSlot<E, C>>,
     pub lifecycle: Mutex<ListenerConfig>,
+    transition_gate: Mutex<()>,
+    lifecycle_changed: Condvar,
+    next_reload_ticket: AtomicU64,
+    serving_reload_ticket: Mutex<u64>,
+    reload_queue_changed: Condvar,
 }
 
 impl<E, C> CoreServer<E, C> {
@@ -303,6 +308,11 @@ impl<E, C> CoreServer<E, C> {
         Self {
             slot: Arc::new(ActiveSlot::new(stack, config)),
             lifecycle: Mutex::new(ListenerConfig::new(host, port)),
+            transition_gate: Mutex::new(()),
+            lifecycle_changed: Condvar::new(),
+            next_reload_ticket: AtomicU64::new(0),
+            serving_reload_ticket: Mutex::new(0),
+            reload_queue_changed: Condvar::new(),
         }
     }
 
@@ -311,6 +321,60 @@ impl<E, C> CoreServer<E, C> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// Begin the listener bind transition. Reload publication and
+    /// lifecycle transitions share a short gate so neither can cross
+    /// the other's commit boundary.
+    pub fn begin_binding(&self) -> Result<ListenerConfig, LifecycleState> {
+        let _transition = self.transition_gate.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.lifecycle.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.state != LifecycleState::Idle {
+            return Err(guard.state);
+        }
+        guard.state = LifecycleState::Binding;
+        Ok(guard.clone())
+    }
+
+    /// Complete a successful bind and wake reloads queued during Binding.
+    pub fn binding_succeeded(&self, bound_port: Option<u16>) {
+        let _transition = self.transition_gate.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.lifecycle.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.bound_port = bound_port;
+        guard.state = LifecycleState::Listening;
+        drop(guard);
+        self.lifecycle_changed.notify_all();
+    }
+
+    /// Complete a failed bind and wake queued reloads.
+    pub fn binding_failed(&self) {
+        let _transition = self.transition_gate.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.lifecycle.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.state = LifecycleState::Idle;
+        guard.bound_port = None;
+        drop(guard);
+        self.lifecycle_changed.notify_all();
+    }
+
+    /// Enter graceful shutdown after any in-progress reload commits.
+    pub fn begin_stopping(&self) {
+        let _transition = self.transition_gate.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.lifecycle.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.state == LifecycleState::Listening {
+            guard.state = LifecycleState::Stopping;
+        }
+        drop(guard);
+        self.lifecycle_changed.notify_all();
+    }
+
+    /// Complete graceful shutdown and wake reloads queued during Stopping.
+    pub fn finish_stopping(&self) {
+        let _transition = self.transition_gate.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.lifecycle.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.state = LifecycleState::Idle;
+        guard.bound_port = None;
+        drop(guard);
+        self.lifecycle_changed.notify_all();
     }
 
     /// Validate a host/port patch against the binding. Pre-bind, Set
@@ -358,10 +422,9 @@ impl<E, C> CoreServer<E, C> {
         Ok(next)
     }
 
-    /// Reload transaction with address validation. The lifecycle
-    /// snapshot is taken and released before the gate/compile, so
-    /// compilation never blocks bind/stop; a transition in progress
-    /// rejects instead of racing the binding.
+    /// Reload transaction with address validation. Calls are assigned
+    /// FIFO tickets and wait through Binding/Stopping. A shared transition
+    /// gate keeps the listener state stable from validation through publish.
     pub fn reload<Err, F>(
         &self,
         host: &PatchField<String>,
@@ -372,42 +435,63 @@ impl<E, C> CoreServer<E, C> {
         Err: From<ReloadError>,
         F: FnOnce(&Generation<E, C>) -> Result<(Stack<E>, Option<Arc<C>>), Err>,
     {
-        // Reserve address-setting reloads under the lifecycle lock so
-        // a bind transition cannot interleave between validation and
-        // metadata publish. Compilation still runs lock-free; bind
-        // rejects while the reservation is held (see native start).
-        let address_patch = matches!(host, PatchField::Set(_))
-            || matches!(port, PatchField::Set(_));
-        let next_listener = {
-            let mut guard = self
-                .lifecycle
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if matches!(
-                guard.state,
-                LifecycleState::Binding | LifecycleState::Stopping
-            ) || (address_patch && guard.address_reload_pending)
-            {
-                return Err(ReloadError::TransitionInProgress.into());
+        let ticket = self.next_reload_ticket.fetch_add(1, Ordering::SeqCst);
+        let mut serving = self.serving_reload_ticket.lock().unwrap_or_else(PoisonError::into_inner);
+        while *serving != ticket {
+            serving = self.reload_queue_changed.wait(serving).unwrap_or_else(PoisonError::into_inner);
+        }
+        drop(serving);
+
+        // A ticket guard advances the FIFO even when validation fails or
+        // the build panics, so one failed reload cannot strand the queue.
+        struct TicketGuard<'a> {
+            serving: &'a Mutex<u64>,
+            changed: &'a Condvar,
+        }
+        impl Drop for TicketGuard<'_> {
+            fn drop(&mut self) {
+                let mut serving = self.serving.lock().unwrap_or_else(PoisonError::into_inner);
+                *serving += 1;
+                drop(serving);
+                self.changed.notify_all();
             }
-            let next = Self::validate_address_patch(&guard, host, port).map_err(Err::from)?;
+        }
+        let _ticket_guard = TicketGuard {
+            serving: &self.serving_reload_ticket,
+            changed: &self.reload_queue_changed,
+        };
+
+        // Wait until Binding/Stopping completes. Drop transition_gate
+        // while sleeping so the listener can finish its transition.
+        let _transition = loop {
+            let transition = self.transition_gate.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut guard = self.lifecycle.lock().unwrap_or_else(PoisonError::into_inner);
+            if matches!(guard.state, LifecycleState::Binding | LifecycleState::Stopping) {
+                drop(transition);
+                guard = self.lifecycle_changed.wait(guard).unwrap_or_else(PoisonError::into_inner);
+                drop(guard);
+                continue;
+            }
+
+            let address_patch = matches!(host, PatchField::Set(_))
+                || matches!(port, PatchField::Set(_));
+            let next_listener = match Self::validate_address_patch(&guard, host, port) {
+                Ok(next) => next,
+                Err(error) => return Err(Err::from(error)),
+            };
             if address_patch {
                 guard.address_reload_pending = true;
             }
-            next
+            drop(guard);
+            break (transition, next_listener, address_patch);
         };
-        // A panicking build must not strand the reservation: catch,
-        // release below, then resume the panic unchanged.
+
+        let (_transition, next_listener, address_patch) = _transition;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.slot.transact(build)
         }));
-        // Publish metadata and release the reservation atomically.
-        // Bound values are unchanged by validation, so this cannot
-        // move a live listener; on build failure nothing changes.
-        let mut guard = self
-            .lifecycle
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+
+        let mut guard = self.lifecycle.lock().unwrap_or_else(PoisonError::into_inner);
         if matches!(result, Ok(Ok(_))) && guard.bound_port.is_none() {
             guard.host = next_listener.host;
             guard.configured_port = next_listener.configured_port;
@@ -416,6 +500,7 @@ impl<E, C> CoreServer<E, C> {
             guard.address_reload_pending = false;
         }
         drop(guard);
+
         match result {
             Ok(result) => result,
             Err(payload) => std::panic::resume_unwind(payload),
