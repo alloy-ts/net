@@ -2976,7 +2976,7 @@ fn finish_wire(env: &Env, wire: Wire) -> Result<Unknown<'static>> {
     if let Some(reference) = wire.execution {
         let _ = reference.unref(env);
     }
-    let mut headers = wire.headers;
+    let headers = wire.headers;
     let body = if wire.head {
         net::Body::empty()
     } else {
