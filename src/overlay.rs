@@ -88,7 +88,9 @@ impl<E> Clone for Imperative<E> {
                 path: path.clone(),
                 handler: handler.clone(),
             },
-            Imperative::Middleware(middleware) => Imperative::Middleware(middleware.clone()),
+            Imperative::Middleware(middleware) => {
+                Imperative::Middleware(middleware.clone())
+            }
             Imperative::NotFound(handler) => Imperative::NotFound(handler.clone()),
             Imperative::Error(handler) => Imperative::Error(handler.clone()),
         }
@@ -269,7 +271,12 @@ impl<E> ServeOptions<E> {
         });
     }
 
-    pub(crate) fn imperative_route(&mut self, method: String, path: String, handler: HandlerFn<E>) {
+    pub(crate) fn imperative_route(
+        &mut self,
+        method: String,
+        path: String,
+        handler: HandlerFn<E>,
+    ) {
         self.imperative.push(Imperative::Route {
             method,
             path,
@@ -384,6 +391,16 @@ impl<E> ServeOptions<E> {
     }
 
     /// Fallible compile: invalid routes return an error, never panic.
+    /// Normative public spelling; `try_compile_ref` remains as a
+    /// compatibility alias for existing callers.
+    pub fn try_compile(&self) -> Result<Stack<E>, String>
+    where
+        E: Send + Sync + 'static,
+    {
+        self.try_compile_ref()
+    }
+
+    /// Compatibility spelling for the fallible compile operation.
     pub fn try_compile_ref(&self) -> Result<Stack<E>, String>
     where
         E: Send + Sync + 'static,
