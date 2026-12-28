@@ -6,10 +6,11 @@
 //! that gate, only a brief read lock to clone the generation `Arc`.
 //!
 //! Lock order, never held across `.await`:
-//! lifecycle -> reload_gate -> current. Reload snapshots the listener
-//! binding and releases the lifecycle lock before compiling, so a
-//! slow compile blocks neither bind/stop nor dispatch. The retired
-//! generation is dropped outside every lock.
+//! reload_queue -> lifecycle -> current. Reload waits on the condition
+//! variable with the queue lock released, then reserves lifecycle
+//! metadata while compiling and publishing. Dispatch only takes a brief
+//! read lock to clone the current generation. The retired generation
+//! is dropped outside every lock.
 //!
 //! Zero new dependencies: `std::sync` only, wasm32-clean.
 
