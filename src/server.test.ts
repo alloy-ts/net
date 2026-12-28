@@ -176,6 +176,11 @@ test("native HTTP adapter rejects malformed escapes and preserves explicit HEAD 
     expect(headWithoutLength.headers.get("content-length")).toBeNull();
     expect(await headWithoutLength.text()).toBe("");
 
+    const getWithLength = await globalThis.fetch(`${base}/declared`);
+    expect(getWithLength.status).toBe(200);
+    expect(getWithLength.headers.get("content-length")).toBe("5");
+    expect(await getWithLength.text()).toBe("hello");
+
     const headWithLength = await globalThis.fetch(`${base}/declared`, {
       method: "HEAD",
     });
