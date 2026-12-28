@@ -2640,7 +2640,6 @@ struct Wire {
     headers: Vec<(String, String)>,
     body: net::Body,
     head: bool,
-    head_content_length: Option<usize>,
     execution: Option<JsRef>,
 }
 
@@ -2699,7 +2698,6 @@ async fn dispatch_inner(
         headers: response.headers,
         body: response.body,
         head,
-        head_content_length: response.head_content_length,
         execution,
     })
 }
@@ -2843,7 +2841,6 @@ async fn call_legacy(
             headers,
             body: net::Body::from(body.to_vec()),
             head: prepared.method.eq_ignore_ascii_case("HEAD"),
-            head_content_length: None,
             execution: None,
         })),
         "stream" => {
@@ -2855,7 +2852,6 @@ async fn call_legacy(
                 headers,
                 body: stream,
                 head: prepared.method.eq_ignore_ascii_case("HEAD"),
-                head_content_length: None,
                 execution: None,
             }))
         }
@@ -2870,7 +2866,6 @@ fn error_wire(message: &str) -> Wire {
         headers: vec![("content-type".into(), "text/plain; charset=UTF-8".into())],
         body: net::Body::from(message.as_bytes().to_vec()),
         head: false,
-        head_content_length: None,
         execution: None,
     }
 }
@@ -2882,7 +2877,6 @@ fn timeout_wire(head: bool) -> Wire {
         headers: response.headers,
         body: response.body,
         head,
-        head_content_length: None,
         execution: None,
     }
 }
