@@ -570,6 +570,29 @@ mod tests {
     }
 
     #[test]
+    fn reload_releases_queue_mutex_while_compiling() {
+        let core = Arc::new(CoreServer::<(), ()>::new(
+            text_stack("old"),
+            Some(Arc::new(())),
+            "127.0.0.1",
+            3000,
+        ));
+        let observed_core = core.clone();
+        let observed = core.reload::<ReloadError, _>(
+            &PatchField::Keep,
+            &PatchField::Keep,
+            move |_generation| {
+                assert!(
+                    observed_core.reload_queue.try_lock().is_ok(),
+                    "reload queue mutex must not be held during compilation",
+                );
+                Ok((text_stack("new"), Some(Arc::new(()))))
+            },
+        );
+        assert_eq!(observed, Ok(1));
+    }
+
+    #[test]
     fn reentrant_reload_on_build_thread_fails_without_deadlocking() {
         let core = CoreServer::<(), ()>::new(
             text_stack("old"),
