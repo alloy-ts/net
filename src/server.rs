@@ -2653,6 +2653,17 @@ async fn dispatch_inner(
     execution: Option<JsRef>,
 ) -> Result<Wire> {
     let head = prepared.method.eq_ignore_ascii_case("HEAD");
+    // Validate the original path before route matching or the legacy
+    // fetch fallback; malformed escapes must never reach user handlers.
+    if !router::has_valid_percent_encoding(&prepared.path) {
+        return Ok(Wire {
+            status: 400,
+            headers: vec![("content-type".into(), "text/plain; charset=UTF-8".into())],
+            body: net::Body::from(b"Bad Request".to_vec()),
+            head,
+            execution: None,
+        });
+    }
     let lease = inner.slot.load();
     let generation = lease.generation();
     let generation_stack = generation.stack.clone();
