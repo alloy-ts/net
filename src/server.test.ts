@@ -53,6 +53,9 @@ describe("Rocket Stack", () => {
       ).toEqual({ created: true, title: "post" });
       expect((await globalThis.fetch(`${base}/api/unknown`)).status).toBe(404);
       expect((await globalThis.fetch(`${base}/bad%GG`)).status).toBe(400);
+      expect((await globalThis.fetch(`${base}/hello/%+5`)).status).toBe(400);
+      expect((await globalThis.fetch(`${base}/hello/a%20b%GG`)).status).toBe(400);
+      expect((await globalThis.fetch(`${base}/hello/%41%2`)).status).toBe(400);
       expect(
         (await globalThis.fetch(`${base}/blog/hello`, { redirect: "manual" })).headers.get(
           "location",
@@ -196,6 +199,40 @@ test("native HTTP adapter rejects malformed escapes and preserves explicit HEAD 
     expect(streamedHead.headers.get("content-length")).toBeNull();
     expect(await streamedHead.text()).toBe("");
     expect(streamPulls).toBe(0);
+  } finally {
+    await server.stop();
+  }
+});
+
+test("listener preserves explicit HEAD and OPTIONS routes ahead of method fallback", async () => {
+  const stack = new Stack();
+  stack.get("/explicit", (c) => c.text("get"));
+  stack.head("/explicit", (c) =>
+    c.text("head").header("x-route", "head").header("content-length", "4"),
+  );
+  stack.options("/explicit", (c) => c.text("options"));
+  stack.get("/get-only", (c) => c.text("get"));
+  const server = stack.serve({ port: 0 });
+  try {
+    const port = await server.listen();
+    const base = `http://127.0.0.1:${port}`;
+
+    const explicitHead = await globalThis.fetch(`${base}/explicit`, { method: "HEAD" });
+    expect(explicitHead.status).toBe(200);
+    expect(explicitHead.headers.get("x-route")).toBe("head");
+    expect(explicitHead.headers.get("content-length")).toBe("4");
+    expect(await explicitHead.text()).toBe("");
+
+    const explicitOptions = await globalThis.fetch(`${base}/explicit`, { method: "OPTIONS" });
+    expect(explicitOptions.status).toBe(200);
+    expect(await explicitOptions.text()).toBe("options");
+
+    const implicitOptions = await globalThis.fetch(`${base}/get-only`, { method: "OPTIONS" });
+    expect(implicitOptions.status).toBe(405);
+    expect(implicitOptions.headers.get("allow")).toBe("GET, HEAD");
+    const headFallback = await globalThis.fetch(`${base}/get-only`, { method: "HEAD" });
+    expect(headFallback.status).toBe(200);
+    expect(await headFallback.text()).toBe("");
   } finally {
     await server.stop();
   }
