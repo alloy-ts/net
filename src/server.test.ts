@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vite-plus/test";
-import { Stack, Response, File, Server } from "./main.ts";
+import { Stack, Response, File, Server, net } from "./main.ts";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { spawn } from "node:child_process";
@@ -99,6 +99,169 @@ describe("Rocket Stack", () => {
     await second.stop();
     await running;
   });
+});
+
+test("in-process HEAD suppresses bodies without synthesizing Content-Length", async () => {
+  const stack = new Stack();
+  stack.get("/plain", (c) => c.text("hello"));
+  stack.get(
+    "/declared",
+    () => new Response("hello", { headers: { "content-length": "5" } }),
+  );
+  let streamPulls = 0;
+  let streamCancels = 0;
+  stack.get("/stream", () =>
+    new Response(
+      new ReadableStream<Uint8Array>({
+        pull(controller) {
+          streamPulls += 1;
+          controller.enqueue(new TextEncoder().encode("stream"));
+        },
+        cancel() {
+          streamCancels += 1;
+        },
+      }, { highWaterMark: 0 }),
+    ),
+  );
+
+  const plain = await stack.request("/plain", { method: "HEAD" });
+  expect(plain.status).toBe(200);
+  expect(plain.headers.get("content-length")).toBeNull();
+  expect(await plain.text()).toBe("");
+
+  const declared = await stack.request("/declared", { method: "HEAD" });
+  expect(declared.status).toBe(200);
+  expect(declared.headers.get("content-length")).toBe("5");
+  expect(await declared.text()).toBe("");
+
+  const streamed = await stack.request("/stream", { method: "HEAD" });
+  expect(streamed.status).toBe(200);
+  expect(streamed.headers.get("content-length")).toBeNull();
+  expect(await streamed.text()).toBe("");
+  expect(streamPulls).toBe(0);
+  expect(streamCancels).toBe(1);
+});
+
+test("native HTTP adapter rejects malformed escapes and preserves explicit HEAD length", async () => {
+  const stack = new Stack();
+  stack.get("/hello", (c) => c.text("hello"));
+  stack.get(
+    "/declared",
+    () => new Response("hello", { headers: { "content-length": "5" } }),
+  );
+  let streamPulls = 0;
+  stack.get("/stream", () =>
+    new Response(
+      new ReadableStream<Uint8Array>({
+        pull(controller) {
+          streamPulls += 1;
+          controller.enqueue(new TextEncoder().encode("stream"));
+          controller.close();
+        },
+      }, { highWaterMark: 0 }),
+    ),
+  );
+  const server = stack.serve({ port: 0 });
+  try {
+    const port = await server.listen();
+    const base = `http://127.0.0.1:${port}`;
+
+    expect((await globalThis.fetch(`${base}/hello%2`)).status).toBe(400);
+    expect((await globalThis.fetch(`${base}/hello%GG`)).status).toBe(400);
+
+    const headWithoutLength = await globalThis.fetch(`${base}/hello`, {
+      method: "HEAD",
+    });
+    expect(headWithoutLength.status).toBe(200);
+    expect(headWithoutLength.headers.get("content-length")).toBeNull();
+    expect(await headWithoutLength.text()).toBe("");
+
+    const headWithLength = await globalThis.fetch(`${base}/declared`, {
+      method: "HEAD",
+    });
+    expect(headWithLength.status).toBe(200);
+    expect(headWithLength.headers.get("content-length")).toBe("5");
+    expect(await headWithLength.text()).toBe("");
+
+    const streamedHead = await globalThis.fetch(`${base}/stream`, {
+      method: "HEAD",
+    });
+    expect(streamedHead.status).toBe(200);
+    expect(streamedHead.headers.get("content-length")).toBeNull();
+    expect(await streamedHead.text()).toBe("");
+    expect(streamPulls).toBe(0);
+  } finally {
+    await server.stop();
+  }
+});
+
+test("overlay reloads during bind and stop publish in call order", async () => {
+  const server = new Server({
+    port: 0,
+    routes: { "/initial": () => new Response("initial") },
+  });
+  const binding = server.listen();
+  server.reload({
+    routes: { "/during-bind": () => new Response("bound") },
+  });
+  let port = await binding;
+  let response = await globalThis.fetch(
+    `http://127.0.0.1:${port}/during-bind`,
+  );
+  expect(await response.text()).toBe("bound");
+
+  const stopping = server.stop();
+  server.reload({
+    routes: { "/during-stop": () => new Response("stopped") },
+  });
+  await stopping;
+  port = await server.listen();
+  try {
+    response = await globalThis.fetch(
+      `http://127.0.0.1:${port}/during-stop`,
+    );
+    expect(await response.text()).toBe("stopped");
+  } finally {
+    await server.stop();
+  }
+});
+
+test("native server replaceStack publishes a direct stack snapshot", async () => {
+  const server = new Stack().serve({ port: 0 });
+  const replacement = new Stack();
+  replacement.get("/replacement", (c) => c.text("replacement"));
+  try {
+    expect(() => server.reload({ routes: {} })).toThrow(
+      "reload needs an overlay config base",
+    );
+    expect(server.replaceStack(replacement)).toBeGreaterThan(0n);
+    const port = await server.listen();
+    const response = await globalThis.fetch(
+      `http://127.0.0.1:${port}/replacement`,
+    );
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe("replacement");
+  } finally {
+    await server.stop();
+  }
+});
+
+test("native HTTP adapter keeps credentialed CORS fail-closed", async () => {
+  const stack = new Stack();
+  stack.use("/*", net.cors({ allowCredentials: true }));
+  stack.get("/hello", (c) => c.text("hello"));
+  const server = stack.serve({ port: 0 });
+  try {
+    const port = await server.listen();
+    const response = await globalThis.fetch(
+      `http://127.0.0.1:${port}/hello`,
+      { headers: { origin: "https://attacker.example" } },
+    );
+    expect(response.headers.get("access-control-allow-origin")).toBeNull();
+    expect(response.headers.get("access-control-allow-credentials")).toBeNull();
+  } finally {
+    await server.stop();
+  }
 });
 
 test("overlay registrations after reload reach the active listener", async () => {
