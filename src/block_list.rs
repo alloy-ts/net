@@ -85,6 +85,24 @@ fn family_of(ip: IpAddr) -> &'static str {
     }
 }
 
+/// Strip a valid IPv6 zone id (`%eth0`), rejecting trailing junk:
+/// zone must be non-empty interface-name characters only, so
+/// `fe80::1%eth0:1234` is invalid, not `fe80::1` port 0.
+fn strip_zone(address: &str) -> Option<&str> {
+    match address.split_once('%') {
+        None => Some(address),
+        Some((addr, zone))
+            if !zone.is_empty()
+                && zone
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) =>
+        {
+            Some(addr)
+        }
+        Some(_) => None,
+    }
+}
+
 fn parse_typed(address: &str, ty: Option<&str>) -> std::result::Result<IpAddr, String> {
     let ty = ty.unwrap_or("ipv4");
     if ty != "ipv4" && ty != "ipv6" {
@@ -93,7 +111,7 @@ fn parse_typed(address: &str, ty: Option<&str>) -> std::result::Result<IpAddr, S
     // Node accepts and drops an IPv6 zone id (`fe80::1%eth0`
     // normalizes to `fe80::1`); IPv4 with a zone stays invalid.
     let address = if ty == "ipv6" {
-        address.split('%').next().unwrap_or(address)
+        strip_zone(address).ok_or_else(|| "Invalid socket address".to_string())?
     } else {
         address
     };
@@ -136,7 +154,7 @@ impl SocketAddress {
     pub fn parse(input: &str) -> Option<Self> {
         if let Some(rest) = input.strip_prefix('[') {
             let (addr, tail) = rest.split_once(']')?;
-            let ip: Ipv6Addr = addr.split('%').next()?.parse().ok()?;
+            let ip: Ipv6Addr = strip_zone(addr)?.parse().ok()?;
             let port = match tail {
                 "" => 0,
                 _ => tail.strip_prefix(':')?.parse().ok()?,
@@ -147,7 +165,8 @@ impl SocketAddress {
             return Some(Self::new(ip, 0, 0));
         }
         if input.contains(':')
-            && let Some((addr, _zone)) = input.split_once('%')
+            && input.contains('%')
+            && let Some(addr) = strip_zone(input)
             && let Ok(ip) = addr.parse::<Ipv6Addr>()
         {
             return Some(Self::new(IpAddr::V6(ip), 0, 0));
@@ -371,7 +390,7 @@ impl BlockList {
             )
         })?;
         let addr = if addr.contains(':') {
-            addr.split('%').next().unwrap_or(addr)
+            strip_zone(addr).ok_or_else(|| "Invalid socket address".to_string())?
         } else {
             addr
         };
@@ -754,6 +773,12 @@ mod tests {
             SocketAddress::parse("[fe80::1%eth0]:1234").unwrap().ip(),
             ip("fe80::1")
         );
+        // Trailing junk after the zone is rejected, not ignored.
+        assert!(SocketAddress::parse("fe80::1%eth0:1234").is_none());
+        assert!(SocketAddress::parse("[fe80::1%eth0:1234]:80").is_none());
+        assert!(SocketAddress::parse("fe80::1%").is_none());
+        assert!(parse_typed("fe80::1%eth0:1234", Some("ipv6")).is_err());
+        assert!(list.add_cidr_str("fe80::%eth0:1234/10").is_err());
         list.add_ip(ip("10.0.0.5"));
         list.add_ip(ip("10.0.0.5"));
         assert_eq!(list.rule_count(), 1);

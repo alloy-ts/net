@@ -396,7 +396,11 @@ impl<E, C> CoreServer<E, C> {
             }
             next
         };
-        let result = self.slot.transact(build);
+        // A panicking build must not strand the reservation: catch,
+        // release below, then resume the panic unchanged.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.slot.transact(build)
+        }));
         // Publish metadata and release the reservation atomically.
         // Bound values are unchanged by validation, so this cannot
         // move a live listener; on build failure nothing changes.
@@ -404,14 +408,18 @@ impl<E, C> CoreServer<E, C> {
             .lifecycle
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if result.is_ok() && guard.bound_port.is_none() {
+        if matches!(result, Ok(Ok(_))) && guard.bound_port.is_none() {
             guard.host = next_listener.host;
             guard.configured_port = next_listener.configured_port;
         }
         if address_patch {
             guard.address_reload_pending = false;
         }
-        result
+        drop(guard);
+        match result {
+            Ok(result) => result,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
     }
 }
 
@@ -493,6 +501,20 @@ mod tests {
             |_g| Err(ReloadError::Invalid("bad".into())),
         );
         assert!(failed.is_err());
+        let snapshot = core.listener_snapshot();
+        assert!(!snapshot.address_reload_pending);
+        assert_eq!(snapshot.host, "127.0.0.2");
+        // A panicking build releases the reservation too.
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            core.reload::<ReloadError, _>(
+                &PatchField::Set("127.0.0.5".to_string()),
+                &PatchField::Keep,
+                |_g| -> Result<(Stack<()>, Option<Arc<()>>), ReloadError> {
+                    panic!("build boom")
+                },
+            )
+        }));
+        assert!(panicked.is_err());
         let snapshot = core.listener_snapshot();
         assert!(!snapshot.address_reload_pending);
         assert_eq!(snapshot.host, "127.0.0.2");
