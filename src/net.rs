@@ -1376,6 +1376,17 @@ mod tests {
             .await;
         assert_eq!(malformed.status, 400);
 
+        for path in [
+            "http://localhost/files/%+5",
+            "http://localhost/files/a%20b%GG",
+            "http://localhost/files/%41%2",
+        ] {
+            let malformed = app
+                .dispatch(Request::new("GET", path), Arc::new(()))
+                .await;
+            assert_eq!(malformed.status, 400, "path: {path}");
+        }
+
         let malformed_head = app
             .dispatch(
                 Request::new("HEAD", "http://localhost/files/%GG"),
