@@ -345,6 +345,9 @@ export class Server extends NativeServer {
 
   #publishStack(stack: Stack): void {
     if (this.#state === "binding" || this.#state === "stopping") {
+      // Stack builders are mutable. Keep only the latest builder and
+      // publish it once after the transition, rather than replaying
+      // aliased intermediate references as if they were snapshots.
       this.#pendingStack = stack;
       return;
     }
@@ -593,8 +596,8 @@ export class Server extends NativeServer {
    * replaces/clears the whole field, imperative entries included.
    * Bad patch leaves the old generation serving. Resolves after
    * publish, not drain. Direct-stack servers throw: no overlay
-   * base to merge against. Calls during bind/stop are queued in call
-   * order and published when the listener transition settles.
+   * base to merge against. Calls during bind/stop are applied in call
+   * order and coalesced to one final publication when the transition settles.
    */
   reload(patch: ServeReloadOptions): this {
     if (this.#direct) {
