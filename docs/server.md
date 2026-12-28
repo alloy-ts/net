@@ -11,11 +11,11 @@ Each adapter only converts between its platform's request/response
 types and the core's buffered types, and supplies a timer when a
 timeout is configured.
 
-| Adapter           | Entry point                                             | Transport                  |
-| ----------------- | ------------------------------------------------------- | -------------------------- |
-| Native Rust       | `alloy_net::native::serve(app, env, host, port)`        | Axum listener              |
-| Node (N-API)      | `new Stack(options)`, `await app.serve({port}).start()` | Axum listener, JS handlers |
-| Cloudflare Worker | `alloy_net::worker::dispatch(&app, req, env)`           | `#[event(fetch)]`, wasm32  |
+| Adapter | Entry point | Transport |
+| --- | --- | --- |
+| Native Rust | `alloy_net::native::serve(app, env, host, port)` | Axum listener |
+| Node (N-API) | `new Stack(options)`, `await app.serve({port}).start()` | Axum listener, JS handlers |
+| Cloudflare Worker | `alloy_net::worker::dispatch(&app, req, env)` | `#[event(fetch)]`, wasm32 |
 
 ## Core API
 
@@ -103,29 +103,26 @@ caller already has.
 import { serve, Server } from "@alloy-ts/net";
 
 const server = serve({
-  port: 0, // default 3000
-  hostname: "127.0.0.1", // alias: host
-  middleware: [layer], // first is outermost
+  port: 0,                    // default 3000
+  hostname: "127.0.0.1",      // alias: host
+  middleware: [layer],        // first is outermost
   routes: {
     "/ping": (c) => c.text("pong"),
     "/users/:id": (c) => new Response(c.req.param("id")),
-    "/status": () => new Response("OK"), // factory per request
-    "/posts": { GET: list, POST: create }, // per-method map
+    "/status": () => new Response("OK"),    // factory per request
+    "/posts": { GET: list, POST: create },  // per-method map
   },
   fetch: (c) => c.text("not found", 404),
   error: (error) => new Response("handled", { status: 500 }),
-  timeoutMs: 5000, // handler timeout budget
+  timeoutMs: 5000,            // handler timeout budget
 });
-await server.ready; // resolves with the bound port
-server.listening;
-server.port;
-server.host;
-server.url;
-server.reload({ routes }); // swap compiled stack, no rebind
-await server.stop(); // alias: close()
+await server.ready;           // resolves with the bound port
+server.listening; server.port; server.host; server.url;
+server.reload({ routes });    // swap compiled stack, no rebind
+await server.stop();          // alias: close()
 
-const other = new Server(app); // existing stack, or one handler
-await other.listen(3000, "127.0.0.1"); // not listening until here
+const other = new Server(app);          // existing stack, or one handler
+await other.listen(3000, "127.0.0.1");  // not listening until here
 ```
 
 Semantics:
@@ -174,6 +171,13 @@ Semantics:
   detached `next()` rejects. `c.signal` is the framework-owned
   cancellation signal (deadline/disconnect), never the caller's
   request signal.
+- Raw request paths with malformed percent escapes (incomplete
+  escapes or non-hex digits) return `400 Bad Request` before
+  route matching; valid percent-encoded path segments are decoded
+  for route parameters.
+- `HEAD` falls back to `GET` when no explicit HEAD route exists,
+  suppresses and cancels the response body, preserves an explicitly
+  supplied `Content-Length`, and never synthesizes that header.
 - Option validation is fail-fast: unknown keys throw, deferred
   keys (`websocket`/`idleTimeout`/`tls`/`unix`) throw,
   `host`+`hostname` conflict throws, `timeoutMs` must be finite
@@ -194,10 +198,17 @@ Semantics:
   cannot change (`port: 0` keeps the bound ephemeral port);
   pre-bind Set updates the configured bind. A bad patch leaves
   the old generation serving. Direct-stack servers throw on
-  reload: no overlay base to merge against. `server.stack` is a
+  reload: no overlay base to merge against. Calls made during
+  Binding or Stopping are queued in invocation order and published
+  after the listener transition settles. `server.stack` is a
   stable delegating handle: its identity survives reload, and
   registrations through a captured handle always target the
   latest generation.
+- The low-level native listener also exposes `replaceStack(stack)`
+  for explicit direct-generation replacement. It publishes the
+  supplied Stack snapshot without an overlay merge; use
+  `reload(patch)` for declarative overlay servers. This API is
+  implemented and covered by the native server conformance tests.
 - Also on the namespace: `net.serve`, `net.Server`.
   `compileServeOptions(options)` exposes the compiled stack.
 
@@ -210,7 +221,9 @@ Rust equivalent: `alloy_net::overlay::ServeOptions` — builder with
 `route` / `route_response` / `route_methods` / `middleware` /
 `fetch` / `error` / `timeout`, `compile()` into a `Stack`, and
 `into_server(env)` hosting it on the native listener (not yet
-listening; `start().await` blocks until shutdown).
+listening; `start().await` blocks until shutdown). Use
+`try_compile()` for fallible compilation; `try_compile_ref()`
+remains a compatibility alias.
 
 ## Cloudflare Worker
 
