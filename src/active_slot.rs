@@ -301,6 +301,7 @@ pub struct CoreServer<E, C = ()> {
     next_reload_ticket: AtomicU64,
     serving_reload_ticket: Mutex<u64>,
     reload_queue_changed: Condvar,
+    reload_owner: Mutex<Option<std::thread::ThreadId>>,
 }
 
 impl<E, C> CoreServer<E, C> {
@@ -313,6 +314,7 @@ impl<E, C> CoreServer<E, C> {
             next_reload_ticket: AtomicU64::new(0),
             serving_reload_ticket: Mutex::new(0),
             reload_queue_changed: Condvar::new(),
+            reload_owner: Mutex::new(None),
         }
     }
 
@@ -435,6 +437,13 @@ impl<E, C> CoreServer<E, C> {
         Err: From<ReloadError>,
         F: FnOnce(&Generation<E, C>) -> Result<(Stack<E>, Option<Arc<C>>), Err>,
     {
+        let current_thread = std::thread::current().id();
+        if self.reload_owner.lock().unwrap_or_else(PoisonError::into_inner).as_ref()
+            == Some(&current_thread)
+        {
+            return Err(Err::from(ReloadError::TransitionInProgress));
+        }
+
         let ticket = self.next_reload_ticket.fetch_add(1, Ordering::SeqCst);
         let mut serving = self.serving_reload_ticket.lock().unwrap_or_else(PoisonError::into_inner);
         while *serving != ticket {
@@ -487,6 +496,16 @@ impl<E, C> CoreServer<E, C> {
         };
 
         let (_transition, next_listener, address_patch) = _transition;
+        *self.reload_owner.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some(current_thread);
+        struct ReloadOwnerGuard<'a>(&'a Mutex<Option<std::thread::ThreadId>>);
+        impl Drop for ReloadOwnerGuard<'_> {
+            fn drop(&mut self) {
+                *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            }
+        }
+        let _owner_guard = ReloadOwnerGuard(&self.reload_owner);
+
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.slot.transact(build)
         }));
