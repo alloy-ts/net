@@ -381,9 +381,7 @@ async fn dispatch<E: Send + Sync + 'static>(
     let mut builder = AxumResponse::builder().status(status);
     for (name, value) in &response.headers {
         if name.eq_ignore_ascii_case("content-length") {
-            if head {
-                builder = builder.header(axum::http::header::CONTENT_LENGTH, value.as_str());
-            }
+            builder = builder.header(axum::http::header::CONTENT_LENGTH, value.as_str());
             continue;
         }
         if name.eq_ignore_ascii_case("transfer-encoding") || name.eq_ignore_ascii_case("connection")
