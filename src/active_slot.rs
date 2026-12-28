@@ -386,31 +386,50 @@ impl<E, C> CoreServer<E, C> {
         Err: From<ReloadError>,
         F: FnOnce(&Generation<E, C>) -> Result<(Stack<E>, Option<Arc<C>>), Err>,
     {
-        let mut queue = self.reload_queue.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut queue = self
+            .reload_queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let ticket = queue.next_ticket;
         queue.next_ticket = queue.next_ticket.wrapping_add(1);
-        while queue.serving_ticket != ticket {
-            queue = self.reload_ready.wait(queue).unwrap_or_else(PoisonError::into_inner);
-        }
 
-        loop {
-            let transitioning = {
-                let guard = self.lifecycle.lock().unwrap_or_else(PoisonError::into_inner);
-                matches!(guard.state, LifecycleState::Binding | LifecycleState::Stopping)
-                    || guard.address_reload_pending
-            };
-            if !transitioning { break; }
-            queue = self.reload_ready.wait(queue).unwrap_or_else(PoisonError::into_inner);
-        }
+        // A ticket owns the reload turn, but the queue mutex is released
+        // while the generation is compiled so lifecycle notifications and
+        // later ticket assignment are not blocked by a slow build.
+        let next_listener = loop {
+            while queue.serving_ticket != ticket {
+                queue = self
+                    .reload_ready
+                    .wait(queue)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
 
-        let next_listener = {
-            let mut guard = self.lifecycle.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut guard = self
+                .lifecycle
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if matches!(
+                guard.state,
+                LifecycleState::Binding | LifecycleState::Stopping
+            ) || guard.address_reload_pending
+            {
+                drop(guard);
+                queue = self
+                    .reload_ready
+                    .wait(queue)
+                    .unwrap_or_else(PoisonError::into_inner);
+                continue;
+            }
+
             match Self::validate_address_patch(&guard, host, port) {
                 Ok(next) => {
                     guard.address_reload_pending = true;
-                    next
+                    drop(guard);
+                    drop(queue);
+                    break next;
                 }
                 Err(error) => {
+                    drop(guard);
                     queue.serving_ticket = queue.serving_ticket.wrapping_add(1);
                     self.reload_ready.notify_all();
                     return Err(Err::from(error));
@@ -418,10 +437,15 @@ impl<E, C> CoreServer<E, C> {
             }
         };
 
+        // A panicking build must release the lifecycle reservation and
+        // advance the ticket before the panic is resumed.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.slot.transact(build)
         }));
-        let mut guard = self.lifecycle.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if matches!(result, Ok(Ok(_))) && guard.bound_port.is_none() {
             guard.host = next_listener.host;
             guard.configured_port = next_listener.configured_port;
@@ -429,6 +453,10 @@ impl<E, C> CoreServer<E, C> {
         guard.address_reload_pending = false;
         drop(guard);
 
+        let mut queue = self
+            .reload_queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         queue.serving_ticket = queue.serving_ticket.wrapping_add(1);
         self.reload_ready.notify_all();
         drop(queue);
