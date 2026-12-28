@@ -124,19 +124,33 @@ describe("streamSSE", () => {
     await reader.cancel();
   });
 
-  test("rejects a third unawaited write instead of queueing frames", async () => {
+  test("bounds unawaited writes and settles the producer on cancellation", async () => {
     let responseBody: ReadableStream<Uint8Array> | undefined;
+    let first: Promise<void> | undefined;
+    let second: Promise<void> | undefined;
     let third: Promise<void> | undefined;
+    let producerSettled!: () => void;
+    const producerDone = new Promise<void>((resolve) => {
+      producerSettled = resolve;
+    });
     streamSSE(
       { body: (body) => ((responseBody = body as ReadableStream<Uint8Array>), body) },
-      (stream) => {
-        void stream.writeSSE({ data: "one" });
-        void stream.writeSSE({ data: "two" });
-        third = stream.writeSSE({ data: "three" });
-        return new Promise<void>(() => {});
+      async (stream) => {
+        try {
+          first = stream.writeSSE({ data: "one" });
+          second = stream.writeSSE({ data: "two" });
+          third = stream.writeSSE({ data: "three" });
+          await new Promise<void>((resolve) => {
+            stream.signal.addEventListener("abort", () => resolve(), { once: true });
+          });
+        } finally {
+          producerSettled();
+        }
       },
     );
     await expect(third).rejects.toThrow(/too many pending SSE writes/);
     await responseBody!.cancel();
+    await producerDone;
+    await Promise.allSettled([first!, second!]);
   });
 });

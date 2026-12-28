@@ -53,8 +53,11 @@ cargo run --example static_server   # [dir] arg, default examples/static
 
 `native::serve` binds and serves until the process ends;
 `native::serve_with_shutdown` takes a shutdown future and drains
-gracefully. `native::router` exposes the app as an `axum::Router`
-for hosts that compose their own listener.
+gracefully for up to 30 seconds by default, then cancels in-progress
+dispatch and response streams. `Server::drain_timeout` configures that
+bound. `native::router` exposes the app as an `axum::Router` for hosts
+that compose their own listener. Native Rust and N-API listeners both
+require an IP-literal host; names such as `localhost` are rejected.
 
 `static_server` canonicalizes and confines paths to the chosen
 directory, so `..` and symlink escapes return 404. The reusable
@@ -77,8 +80,10 @@ Stack constructor options include `strict`, `router`
 returns the listener; `await server.start()` binds and blocks
 until stopped (the main loop), `server.ready` resolves with the
 bound port, `server.listen(port, host)` binds without blocking,
-`server.stop()`,
-`server.listening`, `server.port`, `server.host` are its surface;
+`server.stop()` waits for active requests up to `drainTimeoutMs`
+(default 30000 ms), then cancels outstanding dispatch/response streams;
+`0` requests immediate cutoff. Its surface also includes
+`server.listening`, `server.port`, and `server.host`;
 `app.request()` and `app.fetch()` dispatch in-process without one.
 
 All native exports live under the `net` namespace
@@ -166,9 +171,13 @@ Semantics:
   ctx)`. Error handlers are `(error, c)`.
 - Matching is (path, method): a path matching only other methods
   answers `405` with `Allow` (synthesized `HEAD` after `GET`);
-  `OPTIONS` undeclared is `405`, not auto-answered; `HEAD` falls
-  back to `GET` when not declared, body stripped and stream
-  cancelled. A body-bearing static `Response` route throws at
+  `OPTIONS` undeclared is `405`, not auto-answered; malformed percent
+  escapes and percent-decoded invalid UTF-8 return `400` before method,
+  OPTIONS, middleware, or fallback dispatch. Path `+` stays literal;
+  params decode only after raw-path matching. `HEAD` falls back to
+  `GET` when not declared, body stripped and stream cancelled; only an
+  explicitly supplied `Content-Length` is retained, never synthesized.
+  A body-bearing static `Response` route throws at
   compile time — use a factory handler; null-body static
   responses are cloned per request. `next()` must be awaited;
   detached `next()` rejects. `c.signal` is the framework-owned
@@ -197,7 +206,8 @@ Semantics:
   reload: no overlay base to merge against. `server.stack` is a
   stable delegating handle: its identity survives reload, and
   registrations through a captured handle always target the
-  latest generation.
+  latest generation. The N-API `replaceStack(stack)` operation also
+  publishes a replacement snapshot and propagates publication errors.
 - Also on the namespace: `net.serve`, `net.Server`.
   `compileServeOptions(options)` exposes the compiled stack.
 
@@ -208,7 +218,8 @@ Passing any of them throws instead of being silently ignored.
 
 Rust equivalent: `alloy_net::overlay::ServeOptions` — builder with
 `route` / `route_response` / `route_methods` / `middleware` /
-`fetch` / `error` / `timeout`, `compile()` into a `Stack`, and
+`fetch` / `error` / `timeout`, `compile()` or fallible `try_compile()`
+(`try_compile_ref()` remains a compatibility alias) into a `Stack`, and
 `into_server(env)` hosting it on the native listener (not yet
 listening; `start().await` blocks until shutdown).
 

@@ -23,6 +23,7 @@ pub use crate::context::Context;
 use crate::context::Pending;
 use crate::router::{
     Matched, RegExpRouter, Router as RouteMap, SmartRouter, TrieRouter, UnsupportedPath,
+    valid_path_encoding,
 };
 
 /// Lock with poison recovery. State behind these mutexes is plain data
@@ -925,7 +926,11 @@ impl<E> Stack<E> {
         })
         .await;
         if head && response.status == 504 {
-            response.head_content_length = response.body.len();
+            response.head_content_length = response
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, value)| value.parse::<usize>().ok());
             response.body = Body::empty();
         }
         response
@@ -962,6 +967,14 @@ impl<E> Stack<E> {
         req.path = self.adjust_path(&req.path);
         let raw_method = req.method.to_ascii_uppercase();
         let head = raw_method == "HEAD";
+        if !valid_path_encoding(&req.path) {
+            let mut response = Response::new(400, b"Bad Request".to_vec())
+                .header("content-type", "text/plain; charset=UTF-8");
+            if head {
+                response.body = Body::empty();
+            }
+            return response;
+        }
         let matched = self.inner.router.lock_recover().match_all(&req.path);
         let records = self.inner.records.lock_recover().clone();
         let mut middleware: Vec<(usize, Slot<E>)> = Vec::new();
@@ -1051,16 +1064,14 @@ impl<E> Stack<E> {
             set_header(&mut response.headers, name, value, false);
         }
         if head {
-            // Preserve declared/buffered length, strip body, and drop
-            // (cancel) an unread stream instead of starting it.
+            // Preserve only an explicit Content-Length, strip the body,
+            // and drop (cancel) an unread stream instead of starting it.
             let declared = response
                 .headers
                 .iter()
                 .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
                 .and_then(|(_, value)| value.parse::<usize>().ok());
-            response.head_content_length = declared
-                .or_else(|| response.body.len())
-                .or(response.head_content_length);
+            response.head_content_length = declared;
             response.body = Body::empty();
         }
         response
@@ -1378,6 +1389,12 @@ mod tests {
         app.post("/posts", |c: Context<Env>, _n: Next<Env>| async move {
             Ok(c.text("created", 201))
         });
+        app.get(
+            "/posts-length",
+            |c: Context<Env>, _n: Next<Env>| async move {
+                Ok(c.text("body", 200).header("content-length", "12"))
+            },
+        );
         app.not_found(|c: Context<Env>, _n: Next<Env>| async move { Ok(c.text("missing", 404)) });
         let get = |method: &'static str, path: &'static str| {
             let app = app.clone();
@@ -1400,11 +1417,27 @@ mod tests {
         assert!(wrong.headers.iter().any(|(k, _)| k == "x-mw"));
         // OPTIONS undeclared is 405, not auto-answered.
         assert_eq!(get("OPTIONS", "/posts").await.status, 405);
-        // HEAD falls back to GET, body stripped, length preserved.
+        // Malformed paths are rejected before method dispatch, middleware, or fallback.
+        for (method, path) in [
+            ("GET", "/posts/%E0%A4%A"),
+            ("GET", "/posts/%FF"),
+            ("GET", "/posts/%+5"),
+            ("DELETE", "/posts/%ZZ"),
+            ("OPTIONS", "/posts/%ZZ"),
+        ] {
+            let malformed = get(method, path).await;
+            assert_eq!(malformed.status, 400);
+            assert!(!malformed.headers.iter().any(|(k, _)| k == "x-mw"));
+            assert_ne!(malformed.text(), "missing");
+        }
+        // HEAD falls back to GET, strips the body, and does not synthesize a length.
         let head = get("HEAD", "/posts").await;
         assert_eq!(head.status, 200);
         assert!(head.body.is_empty());
-        assert_eq!(head.head_content_length, Some(4));
+        assert_eq!(head.head_content_length, None);
+        let explicit_head = get("HEAD", "/posts-length").await;
+        assert!(explicit_head.body.is_empty());
+        assert_eq!(explicit_head.head_content_length, Some(12));
         // No path match still reaches not_found.
         assert_eq!(get("GET", "/nope").await.status, 404);
         // Snapshot is immutable against later registration.

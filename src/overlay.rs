@@ -370,7 +370,15 @@ impl<E> ServeOptions<E> {
     where
         E: Send + Sync + 'static,
     {
-        self.compile_ref()
+        self.try_compile().unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    /// Fallible compile: invalid routes return an error, never panic.
+    pub fn try_compile(self) -> Result<Stack<E>, String>
+    where
+        E: Send + Sync + 'static,
+    {
+        self.try_compile_inner()
     }
 
     /// Compile from a retained snapshot; result is an immutable
@@ -383,8 +391,16 @@ impl<E> ServeOptions<E> {
             .unwrap_or_else(|error| panic!("{error}"))
     }
 
-    /// Fallible compile: invalid routes return an error, never panic.
+    /// Fallible compile from a retained snapshot. Compatibility alias
+    /// for [`ServeOptions::try_compile`].
     pub fn try_compile_ref(&self) -> Result<Stack<E>, String>
+    where
+        E: Send + Sync + 'static,
+    {
+        self.try_compile_inner()
+    }
+
+    fn try_compile_inner(&self) -> Result<Stack<E>, String>
     where
         E: Send + Sync + 'static,
     {

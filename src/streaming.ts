@@ -7,6 +7,8 @@
 import { net } from "../dist/index.js";
 
 // With a one-chunk queue, this also caps queued + producer-held frame bytes.
+const SSE_STREAM_HIGH_WATER_MARK = 1;
+const MAX_PENDING_SSE_WRITES = SSE_STREAM_HIGH_WATER_MARK + 1;
 const MAX_SSE_FRAME_BYTES = 16 * 1024;
 
 /** One Server-Sent Event. */
@@ -83,7 +85,7 @@ export function streamSSE(
         wakeCapacityWaiter();
       },
     },
-    { highWaterMark: 1 },
+    { highWaterMark: SSE_STREAM_HIGH_WATER_MARK },
   );
 
   const observeWrite = (promise: Promise<void>): Promise<void> => {
@@ -106,7 +108,7 @@ export function streamSSE(
     if (cancelled || closing) {
       return observeWrite(Promise.reject(new Error("SSE stream is closed")));
     }
-    if (pendingWrites >= 2) {
+    if (pendingWrites >= MAX_PENDING_SSE_WRITES) {
       return observeWrite(
         Promise.reject(new Error("too many pending SSE writes; await writeSSE/heartbeat")),
       );

@@ -1,7 +1,7 @@
 import { describe, expect, test } from "vite-plus/test";
 import { connect } from "node:net";
 import { once } from "node:events";
-import { Stack } from "./main.ts";
+import { Server, Stack } from "./main.ts";
 
 const MAX_BODY = 16 * 1024 * 1024;
 
@@ -12,6 +12,20 @@ function text(chunks: Array<Buffer | string>): string {
 function statusOf(raw: string): number {
   const match = /^HTTP\/1\.[01] (\d+)/.exec(raw);
   return match?.[1] ? Number(match[1]) : 0;
+}
+
+async function within<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(message)), ms);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 async function exchange(port: number, payload: string | Buffer): Promise<string> {
@@ -109,12 +123,32 @@ describe("Axum listener", () => {
     }
   });
 
+  test("rejects malformed encoded paths before the legacy fallback", async () => {
+    const stack = new Stack({ fetch: (c) => c.text("legacy fallback", 418) });
+    const server = stack.serve({ port: 0 });
+    const port = await server.listen();
+    try {
+      const malformed = await exchange(
+        port,
+        "OPTIONS /%+5 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+      );
+      expect(statusOf(malformed)).toBe(400);
+      expect(malformed).not.toContain("legacy fallback");
+    } finally {
+      await server.stop();
+    }
+  });
+
   test("keeps the connection open, then closes it, and writes HEAD with no body", async () => {
     const stack = new Stack();
     const server = stack.serve({ port: 0 });
     stack.get("/next", (c) => c.text("second"));
     stack.post("/upload", async (c) => c.text(await c.req.text()));
     stack.head("/item", (c) => c.text("hidden"));
+    stack.head("/explicit", (c) => {
+      c.header("content-length", "12");
+      return c.text("hidden body!");
+    });
     stack.get("/item", (c) => c.text("visible"));
     const port = await server.listen();
     try {
@@ -135,10 +169,70 @@ describe("Axum listener", () => {
         port,
         "HEAD /item HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
       );
-      expect(head).toContain(`content-length: ${Buffer.byteLength("hidden")}`);
+      expect(head).not.toMatch(/\r\ncontent-length:/i);
       expect(head.endsWith("\r\n\r\n")).toBe(true);
       expect(head).not.toContain("hidden");
+
+      const explicitHead = await exchange(
+        port,
+        "HEAD /explicit HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+      );
+      expect(explicitHead).toMatch(/\r\ncontent-length: 12\r\n/i);
+      expect(explicitHead).not.toContain("hidden");
     } finally {
+      await server.stop();
+    }
+  });
+
+  test("stop cuts off a never-ending response stream at the drain deadline", async () => {
+    let cancelled = false;
+    let requestSignal: AbortSignal | undefined;
+    let resolveCancelled!: () => void;
+    let resolveAborted!: () => void;
+    const cancelledPromise = new Promise<void>((resolve) => {
+      resolveCancelled = resolve;
+    });
+    const abortedPromise = new Promise<void>((resolve) => {
+      resolveAborted = resolve;
+    });
+    let resolvePullStarted!: () => void;
+    const pullStarted = new Promise<void>((resolve) => {
+      resolvePullStarted = resolve;
+    });
+    const server = new Server({ port: 0, drainTimeoutMs: 50 });
+    server.get("/never", (c) => {
+      requestSignal = c.signal;
+      c.signal.addEventListener("abort", resolveAborted, { once: true });
+      const source = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode("first"));
+        },
+        pull() {
+          resolvePullStarted();
+          return new Promise<void>(() => {});
+        },
+        cancel() {
+          cancelled = true;
+          resolveCancelled();
+        },
+      });
+      return c.body(source);
+    });
+    const port = await server.listen();
+    const client = connect(port, "127.0.0.1");
+    const chunks: Buffer[] = [];
+    client.on("data", (chunk: Buffer | string) => chunks.push(Buffer.from(chunk)));
+    try {
+      client.write("GET /never HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n");
+      await within(pullStarted, 2000, "response stream did not start");
+      await within(server.stop(), 2000, "stop exceeded the drain cutoff");
+      await within(cancelledPromise, 1000, "response source was not cancelled after stop");
+      await within(abortedPromise, 1000, "request signal was not aborted after stop");
+      expect(cancelled).toBe(true);
+      expect(requestSignal?.aborted).toBe(true);
+      expect(server.listening).toBe(false);
+    } finally {
+      client.destroy();
       await server.stop();
     }
   });

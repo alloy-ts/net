@@ -40,20 +40,23 @@ Use these outcome labels across both runners: `PASS`, `FAIL`, `UNSUPPORTED`, `SK
 
 ### Gate B — ActiveSlot generation, leases, cancellation
 
-| ID    | Scenario                        | Schedule / stimulus                                               | Required assertion                                                                                    |
-| ----- | ------------------------------- | ----------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
-| B-001 | Snapshot consistency            | Begin request; replace routes/config while request is in flight   | Request sees one generation and its matching config throughout                                        |
-| B-002 | Lease retirement                | Hold lease on generation G; publish G+1; release lease            | G remains usable until release, then retires once                                                     |
-| B-003 | Concurrent publishers           | Two publishers race with distinct route/config updates            | Commit order is serialized; no torn route/config pair                                                 |
-| B-004 | Stale server handle             | Register through stale Server clone after another clone publishes | Update applies to latest committed generation or is explicitly rejected; never rolls config backwards |
-| B-005 | Timeout wins                    | Timeout fires before disconnect/cancel                            | One timeout terminal result; resources released once                                                  |
-| B-006 | Disconnect wins                 | Disconnect arrives before timeout                                 | One disconnect terminal result; timeout task is cancelled/ignored                                     |
-| B-007 | Timeout/disconnect same tick    | Barrier releases both events concurrently                         | Exactly one terminal transition; loser is idempotently ignored                                        |
-| B-008 | Cancel during handler           | Cancel while JS handler is pending                                | Abort signal observed; request lease released after handler completion/abort policy                   |
-| B-009 | Cancel before handler starts    | Cancel after dispatch accepted but before callback invocation     | Handler is not invoked, or invocation is explicitly documented as unavoidable; no leaked lease        |
-| B-010 | Replacement during cancellation | Replace generation while request cancellation is in flight        | Cancellation applies to request's generation only; new generation remains live                        |
-| B-011 | Not-found config snapshot       | Replace not-found handler during request                          | Request uses not-found handler from its leased generation                                             |
-| B-012 | Panic/throw cleanup             | Rust panic or JS throw in handler                                 | Lease and timer cleanup occur; error maps to one terminal outcome                                     |
+| ID    | Scenario                          | Schedule / stimulus                                               | Required assertion                                                                                    |
+| ----- | --------------------------------- | ----------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| B-001 | Snapshot consistency              | Begin request; replace routes/config while request is in flight   | Request sees one generation and its matching config throughout                                        |
+| B-002 | Lease retirement                  | Hold lease on generation G; publish G+1; release lease            | G remains usable until release, then retires once                                                     |
+| B-003 | Concurrent publishers             | Two publishers race with distinct route/config updates            | Commit order is serialized; no torn route/config pair                                                 |
+| B-004 | Stale server handle               | Register through stale Server clone after another clone publishes | Update applies to latest committed generation or is explicitly rejected; never rolls config backwards |
+| B-005 | Timeout wins                      | Timeout fires before disconnect/cancel                            | One timeout terminal result; resources released once                                                  |
+| B-006 | Disconnect wins                   | Disconnect arrives before timeout                                 | One disconnect terminal result; timeout task is cancelled/ignored                                     |
+| B-007 | Timeout/disconnect same tick      | Barrier releases both events concurrently                         | Exactly one terminal transition; loser is idempotently ignored                                        |
+| B-008 | Cancel during handler             | Cancel while JS handler is pending                                | Abort signal observed; request lease released after handler completion/abort policy                   |
+| B-009 | Cancel before handler starts      | Cancel after dispatch accepted but before callback invocation     | Handler is not invoked, or invocation is explicitly documented as unavoidable; no leaked lease        |
+| B-010 | Replacement during cancellation   | Replace generation while request cancellation is in flight        | Cancellation applies to request's generation only; new generation remains live                        |
+| B-011 | Not-found config snapshot         | Replace not-found handler during request                          | Request uses not-found handler from its leased generation                                             |
+| B-012 | Panic/throw cleanup               | Rust panic or JS throw in handler                                 | Lease and timer cleanup occur; error maps to one terminal outcome                                     |
+| B-013 | Reload during listener transition | Race address reload against `Binding` and `Stopping`              | Behavior matches the declared lifecycle contract; listener metadata and generation remain consistent  |
+
+**B-013 status: NON-CONFORMING / OPEN.** `CoreServer::reload` currently returns `TransitionInProgress` in `Binding` or `Stopping` (`src/active_slot.rs`), and neither interleaving has a deterministic regression test. Do not count this rejection as a Gate B pass: the expected lifecycle behavior must be specified, implemented, and tested for both states before Gate B can be claimed conformant.
 
 ### Gate C — streaming and transport
 
@@ -424,6 +427,24 @@ This follow-up inspected the implementation files on the feature branch, not jus
 
 ### Updated verdict
 
-The follow-up now wires response-reader cancellation for HTTP disconnect and HEAD, clears deadline timers on the JS owner thread, and gives timeout/disconnect/HEAD a shared terminal arbiter. Timeout settlement also aborts `c.signal` directly from the timeout path, so cleanup cannot race ahead of the signal notification. These changes are still **unverified at runtime** because the repository checks and new integration tests have not been run. The scoped N-API lifetime audit and other Gate A/B/C evidence remain open; status is **not yet Gate A/B/C conformant**. The highest-priority remaining work is the scoped N-API handle audit, cleanup-queue failure instrumentation, explicit promise join/detach ownership, and deterministic cross-runtime/stress conformance tests.
+At the time of this 2026-12-27 follow-up, the response-reader cancellation, deadline cleanup, and terminal-arbiter changes were **unverified at runtime**. The later fix-branch verification is recorded in §10. The scoped N-API lifetime audit and other Gate A/B/C evidence remain open; status is **not yet Gate A/B/C conformant**. The highest-priority remaining work is the scoped N-API handle audit, cleanup-queue failure instrumentation, explicit promise join/detach ownership, and deterministic cross-runtime/stress conformance tests.
 
-No Rust, TypeScript, native-addon, or stress test command was executed during this follow-up. The attempted shallow clone was blocked because the execution environment could not resolve `github.com`; therefore `npm ci`, `npm run check`, and `npm test` could not start. This is a blocked verification result, not a passing test result. See [the committed verification run record](active-slot-test-results.md). The new tests are committed but remain unverified until CI runs.
+No Rust, TypeScript, native-addon, or stress test command was executed during that follow-up. Its attempted shallow clone was blocked because that execution environment could not resolve `github.com`; therefore `npm ci`, `npm run check`, and `npm test` could not start. This is a historical blocked result, not the current verification status. See [the verification run record](active-slot-test-results.md).
+
+## 10. Fix-branch verification (2026-12-28)
+
+The current work is on `fix/review-followups`, based on `6e3af2b`. That baseline is one commit atop `c4248338`, not a merge. The cited 31-format-failure count belongs to an earlier historical baseline; the current check reports all 72 files formatted.
+
+### Verified implementation changes
+
+- The 30-second default drain is a target enforced by per-listener cancellation. A never-ending response stream is cancelled at the configured cutoff in both the N-API listener test and native listener test.
+- HEAD responses carry no body. A post-route Axum middleware restores an unknown-size empty body after Axum's HEAD normalization, preventing an inferred `Content-Length: 0`; explicit `Content-Length` is retained. Raw-wire regressions cover both listener adapters.
+- Credentialed CORS rejects missing or wildcard origins at construction. Rust and TypeScript tests cover the fail-closed behavior.
+- The Rust SSE producer uses a bounded one-slot channel and rejects writes when full; the TypeScript adapter enforces its frame and pending-write limits. These implementation tests do not replace shared fixture parity.
+- The applicable PR #31 compile API naming is present as fallible `try_compile()` with `try_compile_ref()` kept as a compatibility alias. Its reload queue was not adopted: the reviewed reservation/deadlock concern remains unresolved.
+
+### Verification and remaining gates
+
+`cargo fmt --check`, `npm run check`, and `npm test` passed. The integrated `npm test` run reported 36 script tests, 149 TypeScript tests, 71 Rust tests, and one ignored doctest. The N-API native addon compiled; `npm run build` then stopped during `vp pack` because TypeScript Go (`tsgo`) is unavailable. Exact commands and outcomes are in the [verification run record](active-slot-test-results.md).
+
+No shared Rust/TypeScript conformance fixture suite is checked in, so Gates A/B/C remain open despite these passing project tests. In particular, reload during `Binding`/`Stopping` remains open/non-conforming until the behavior is specified and shared fixtures pass in both languages. Ratification of direction does not close a gate, and no missing canonical v2 outcome table is invented here. The scoped N-API handle audit, cleanup-queue failure instrumentation, general promise ownership, and deterministic cross-runtime/stress fixtures also remain open.

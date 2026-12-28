@@ -12,6 +12,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
@@ -126,15 +127,23 @@ impl SseEvent {
 /// another task.
 #[derive(Clone)]
 pub struct SseSink {
-    events: mpsc::UnboundedSender<SseEvent>,
+    events: Arc<Mutex<mpsc::Sender<SseEvent>>>,
 }
 
 impl SseSink {
     /// Queue an event for delivery.
     pub fn write(&self, event: SseEvent) -> Result<(), StreamError> {
-        self.events
-            .unbounded_send(event)
-            .map_err(|_| StreamError::new("SSE stream closed"))
+        let mut events = self
+            .events
+            .lock()
+            .map_err(|_| StreamError::new("SSE stream closed"))?;
+        events.try_send(event).map_err(|error| {
+            if error.is_full() {
+                StreamError::new("SSE stream buffer is full")
+            } else {
+                StreamError::new("SSE stream closed")
+            }
+        })
     }
 
     /// Queue a heartbeat (a comment frame).
@@ -144,7 +153,10 @@ impl SseSink {
 
     /// Whether the consumer has gone away.
     pub fn is_closed(&self) -> bool {
-        self.events.is_closed()
+        self.events
+            .lock()
+            .map(|events| events.is_closed())
+            .unwrap_or(true)
     }
 }
 
@@ -162,7 +174,7 @@ type BoxProducer = Pin<Box<dyn Future<Output = ()>>>;
 /// The consumer side of an SSE stream: framed bytes, ready to be a
 /// response body.
 pub struct SseStream {
-    events: mpsc::UnboundedReceiver<SseEvent>,
+    events: mpsc::Receiver<SseEvent>,
     producer: Option<BoxProducer>,
 }
 
@@ -206,9 +218,12 @@ impl Stream for SseStream {
 /// The sink is the producer side; the stream is the response body.
 /// Dropping every sink closes the stream.
 pub fn channel() -> (SseSink, SseStream) {
-    let (tx, rx) = mpsc::unbounded();
+    // futures-channel adds one guaranteed slot for the single shared sender.
+    let (tx, rx) = mpsc::channel(1);
     (
-        SseSink { events: tx },
+        SseSink {
+            events: Arc::new(Mutex::new(tx)),
+        },
         SseStream {
             events: rx,
             producer: None,
@@ -268,6 +283,7 @@ mod tests {
         let producer = async move {
             for index in 0..3 {
                 sink.write(SseEvent::data(format!("tick {index}"))).unwrap();
+                tokio::task::yield_now().await;
             }
         };
         let mut stream = stream.with_producer(producer).boxed();
@@ -279,6 +295,32 @@ mod tests {
             seen,
             vec!["data: tick 0\n\n", "data: tick 1\n\n", "data: tick 2\n\n"]
         );
+    }
+
+    #[tokio::test]
+    async fn bounded_channel_rejects_full_writes_and_closes_after_sinks_drop() {
+        let (sink, mut stream) = channel();
+        sink.write(SseEvent::data("one")).unwrap();
+        sink.write(SseEvent::data("two")).unwrap();
+        let error = sink.write(SseEvent::data("three")).unwrap_err();
+        assert_eq!(error.message(), "SSE stream buffer is full");
+
+        assert_eq!(
+            stream.next().await.unwrap().unwrap(),
+            Bytes::from("data: one\n\n")
+        );
+        sink.write(SseEvent::data("four")).unwrap();
+        drop(sink);
+
+        assert_eq!(
+            stream.next().await.unwrap().unwrap(),
+            Bytes::from("data: two\n\n")
+        );
+        assert_eq!(
+            stream.next().await.unwrap().unwrap(),
+            Bytes::from("data: four\n\n")
+        );
+        assert!(stream.next().await.is_none());
     }
 
     #[tokio::test]

@@ -11,7 +11,7 @@
 //! with a 413 before dispatch, and a body that grows past the cap
 //! without declaring it fails the stream.
 
-use std::future::IntoFuture;
+use std::future::{IntoFuture, pending};
 use std::sync::Arc;
 
 use axum::Router;
@@ -35,6 +35,7 @@ const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 struct App<E> {
     core: Arc<CoreServer<E, ServeOptions<E>>>,
     env: Arc<E>,
+    drain_cutoff: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 /// An Axum router serving `stack` with environment `env`.
@@ -44,7 +45,23 @@ pub fn router<E: Send + Sync + 'static>(stack: Stack<E>, env: E) -> Router {
         .with_state(Arc::new(App {
             core: Arc::new(CoreServer::new(stack.snapshot(), None, "127.0.0.1", 0)),
             env: Arc::new(env),
+            drain_cutoff: None,
         }))
+        .layer(axum::middleware::from_fn(normalize_head_response_body))
+}
+
+async fn normalize_head_response_body(
+    request: AxumRequest,
+    next: axum::middleware::Next,
+) -> AxumResponse {
+    let head = request.method().as_str().eq_ignore_ascii_case("HEAD");
+    let mut response = next.run(request).await;
+    if head {
+        // Axum's route future empties a HEAD body after its length check;
+        // restore an unknown-size empty stream so Hyper doesn't add CL: 0.
+        *response.body_mut() = AxumBody::from_stream(crate::body::empty_stream_unknown_size());
+    }
+    response
 }
 
 /// The server: listener hosting a stack. Stack routes, server listens.
@@ -227,22 +244,26 @@ impl<E: Send + Sync + 'static> Server<E> {
             guard.state = LifecycleState::Binding;
             guard.clone()
         };
-        let listener =
-            match tokio::net::TcpListener::bind((snapshot.host.as_str(), snapshot.configured_port))
-                .await
-            {
-                Ok(listener) => listener,
-                Err(error) => {
-                    let mut guard = self
-                        .core
-                        .lifecycle
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    guard.state = LifecycleState::Idle;
-                    guard.bound_port = None;
-                    return Err(error);
-                }
-            };
+        let bind_result = match snapshot.host.parse::<std::net::IpAddr>() {
+            Ok(host) => tokio::net::TcpListener::bind((host, snapshot.configured_port)).await,
+            Err(error) => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("host must be an IP literal: {error}"),
+            )),
+        };
+        let listener = match bind_result {
+            Ok(listener) => listener,
+            Err(error) => {
+                let mut guard = self
+                    .core
+                    .lifecycle
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.state = LifecycleState::Idle;
+                guard.bound_port = None;
+                return Err(error);
+            }
+        };
         {
             let mut guard = self
                 .core
@@ -263,12 +284,15 @@ impl<E: Send + Sync + 'static> Server<E> {
                 guard.state = LifecycleState::Stopping;
             }
         };
+        let (cutoff_tx, cutoff_rx) = tokio::sync::watch::channel(false);
         let app = Router::new()
             .fallback(any(dispatch::<E>))
             .with_state(Arc::new(App {
                 core: self.core.clone(),
                 env: self.env.clone(),
-            }));
+                drain_cutoff: Some(cutoff_rx),
+            }))
+            .layer(axum::middleware::from_fn(normalize_head_response_body));
         let (drain_tx, drain_rx) = tokio::sync::oneshot::channel::<()>();
         let shutdown = async move {
             shutdown.await;
@@ -278,11 +302,13 @@ impl<E: Send + Sync + 'static> Server<E> {
             .with_graceful_shutdown(shutdown)
             .into_future();
         tokio::pin!(serve);
+        let timeout_cutoff = cutoff_tx;
         let result = tokio::select! {
             result = &mut serve => result,
             _ = async {
                 let _ = drain_rx.await;
                 tokio::time::sleep(self.drain_timeout).await;
+                timeout_cutoff.send_replace(true);
             } => Ok(()),
         };
         let mut guard = self
@@ -365,17 +391,27 @@ async fn dispatch<E: Send + Sync + 'static>(
     let deadline = stack
         .timeout_duration()
         .map(|timeout| tokio::time::Instant::now() + timeout);
-    let response = match deadline {
-        Some(deadline) => {
-            stack
-                .dispatch_with_timer(
-                    net_request,
-                    app.env.clone(),
-                    tokio::time::sleep_until(deadline),
-                )
-                .await
+    let dispatch = async {
+        match deadline {
+            Some(deadline) => {
+                stack
+                    .dispatch_with_timer(
+                        net_request,
+                        app.env.clone(),
+                        tokio::time::sleep_until(deadline),
+                    )
+                    .await
+            }
+            None => stack.dispatch(net_request, app.env.clone()).await,
         }
-        None => stack.dispatch(net_request, app.env.clone()).await,
+    };
+    let response = match app.drain_cutoff.clone() {
+        Some(cutoff) => tokio::select! {
+            biased;
+            _ = wait_for_cutoff(cutoff) => return error(StatusCode::SERVICE_UNAVAILABLE),
+            response = dispatch => response,
+        },
+        None => dispatch.await,
     };
     let response = guard_response(response, lease);
     let status = StatusCode::from_u16(response.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -398,23 +434,33 @@ async fn dispatch<E: Send + Sync + 'static>(
         };
         builder = builder.header(name, value);
     }
-    if head && status != StatusCode::NO_CONTENT && status != StatusCode::NOT_MODIFIED {
-        builder = builder.header(
-            axum::http::header::CONTENT_LENGTH,
-            declared_length
-                .or(response.head_content_length)
-                .unwrap_or(0)
-                .to_string(),
-        );
+    if head
+        && status != StatusCode::NO_CONTENT
+        && status != StatusCode::NOT_MODIFIED
+        && let Some(length) = declared_length
+    {
+        builder = builder.header(axum::http::header::CONTENT_LENGTH, length.to_string());
     }
-    // The response body is written as it is produced.
-    let body = match response.body {
-        Body::Buffered(bytes) => AxumBody::from(bytes),
-        Body::Stream(stream) => {
-            let source = stream.take().unwrap_or_else(crate::body::empty_stream);
-            match deadline {
-                Some(deadline) => AxumBody::from_stream(until(source, deadline)),
-                None => AxumBody::from_stream(source),
+    // An empty body with unknown size prevents Hyper from inventing
+    // Content-Length: 0 when the handler supplied no explicit length.
+    let body = if head {
+        AxumBody::from_stream(crate::body::empty_stream_unknown_size())
+    } else if status == StatusCode::NO_CONTENT || status == StatusCode::NOT_MODIFIED {
+        AxumBody::empty()
+    } else {
+        match response.body {
+            Body::Buffered(bytes) => AxumBody::from(bytes),
+            Body::Stream(stream) => {
+                let source = stream.take().unwrap_or_else(crate::body::empty_stream);
+                let source = match deadline {
+                    Some(deadline) => until(source, deadline),
+                    None => source,
+                };
+                let source = match app.drain_cutoff.clone() {
+                    Some(cutoff) => until_cutoff(source, cutoff),
+                    None => source,
+                };
+                AxumBody::from_stream(source)
             }
         }
     };
@@ -465,6 +511,33 @@ fn until(stream: BoxByteStream, deadline: tokio::time::Instant) -> BoxByteStream
     ))
 }
 
+async fn wait_for_cutoff(mut cutoff: tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if *cutoff.borrow() {
+            return;
+        }
+        if cutoff.changed().await.is_err() {
+            pending::<()>().await;
+        }
+    }
+}
+
+fn until_cutoff(
+    stream: BoxByteStream,
+    cutoff: tokio::sync::watch::Receiver<bool>,
+) -> BoxByteStream {
+    Box::pin(futures_util::stream::unfold(
+        (stream, cutoff),
+        |(mut stream, cutoff)| async move {
+            tokio::select! {
+                biased;
+                _ = wait_for_cutoff(cutoff.clone()) => None,
+                item = stream.next() => item.map(|item| (item, (stream, cutoff))),
+            }
+        },
+    ))
+}
+
 fn error(status: StatusCode) -> AxumResponse {
     AxumResponse::builder()
         .status(status)
@@ -477,6 +550,33 @@ mod tests {
     use super::*;
     use crate::active_slot::PatchField;
     use crate::overlay::Route;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context as TaskContext, Poll};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    struct NeverStream {
+        started: Arc<AtomicBool>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl futures_util::Stream for NeverStream {
+        type Item = std::result::Result<bytes::Bytes, StreamError>;
+
+        fn poll_next(
+            self: Pin<&mut Self>,
+            _context: &mut TaskContext<'_>,
+        ) -> Poll<Option<Self::Item>> {
+            self.get_mut().started.store(true, Ordering::SeqCst);
+            Poll::Pending
+        }
+    }
+
+    impl Drop for NeverStream {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
 
     fn text(body: &'static str) -> impl Handler<()> {
         move |c: Context<()>, _n: Next<()>| async move { Ok(c.text(body, 200)) }
@@ -545,6 +645,177 @@ mod tests {
                 .await
                 .status,
             404
+        );
+    }
+
+    #[tokio::test]
+    async fn native_listener_requires_ip_literal_host() {
+        let server = Server::new(Stack::<()>::new(), (), "localhost", 0);
+        let error = server
+            .start_with_shutdown(async {})
+            .await
+            .expect_err("DNS names must not be resolved by the native listener");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("host must be an IP literal"));
+    }
+
+    #[tokio::test]
+    async fn native_listener_head_only_keeps_explicit_content_length() {
+        let stack = Stack::<()>::new();
+        stack.on(
+            &["HEAD"],
+            "/implicit",
+            |_context: Context<()>, _next: Next<()>| async move {
+                Ok(crate::net::Response::new(200, b"hidden".to_vec()))
+            },
+        );
+        stack.on(
+            &["HEAD"],
+            "/explicit",
+            |_context: Context<()>, _next: Next<()>| async move {
+                Ok(crate::net::Response::new(200, b"hidden body!".to_vec())
+                    .header("content-length", "12"))
+            },
+        );
+        let server = Arc::new(Server::new(stack, (), "127.0.0.1", 0));
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let running_server = server.clone();
+        let task = tokio::spawn(async move {
+            running_server
+                .start_with_shutdown(async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+                .unwrap();
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while server.port() == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("listener should bind");
+
+        async fn head(port: u16, path: &str) -> String {
+            let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            client
+                .write_all(
+                    format!("HEAD {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                        .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let mut response = Vec::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                client.read_to_end(&mut response),
+            )
+            .await
+            .expect("HEAD response should close")
+            .unwrap();
+            String::from_utf8_lossy(&response).into_owned()
+        }
+
+        let implicit = head(server.port(), "/implicit").await;
+        assert!(implicit.starts_with("HTTP/1.1 200"), "{implicit}");
+        assert!(
+            !implicit
+                .to_ascii_lowercase()
+                .contains("\r\ncontent-length:")
+        );
+        assert!(implicit.ends_with("\r\n\r\n"), "{implicit}");
+
+        let explicit = head(server.port(), "/explicit").await;
+        assert!(explicit.starts_with("HTTP/1.1 200"), "{explicit}");
+        assert!(
+            explicit
+                .to_ascii_lowercase()
+                .contains("\r\ncontent-length: 12\r\n"),
+            "{explicit}"
+        );
+        assert!(explicit.ends_with("\r\n\r\n"), "{explicit}");
+
+        shutdown_tx.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .expect("server should stop")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn drain_timeout_cancels_never_ending_response_stream() {
+        let started = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let handler_started = started.clone();
+        let handler_dropped = dropped.clone();
+        let stack = Stack::<()>::new();
+        stack.get("/stream", move |_context: Context<()>, _next: Next<()>| {
+            let started = handler_started.clone();
+            let dropped = handler_dropped.clone();
+            async move {
+                Ok(crate::net::Response::new(
+                    200,
+                    Body::stream(Box::pin(NeverStream { started, dropped })),
+                ))
+            }
+        });
+        let server = Arc::new(
+            Server::new(stack, (), "127.0.0.1", 0)
+                .drain_timeout(std::time::Duration::from_millis(50)),
+        );
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let running_server = server.clone();
+        let task = tokio::spawn(async move {
+            running_server
+                .start_with_shutdown(async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+                .unwrap();
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while server.port() == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("listener should bind");
+
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", server.port()))
+            .await
+            .unwrap();
+        client
+            .write_all(b"GET /stream HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n")
+            .await
+            .unwrap();
+        let mut headers = Vec::new();
+        loop {
+            let mut byte = [0u8; 1];
+            client.read_exact(&mut byte).await.unwrap();
+            headers.push(byte[0]);
+            if headers.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        assert!(String::from_utf8_lossy(&headers).starts_with("HTTP/1.1 200"));
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while !started.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("response stream should be polled");
+
+        shutdown_tx.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .expect("drain deadline should terminate the server")
+            .unwrap();
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "stream must be dropped at cutoff"
         );
     }
 }

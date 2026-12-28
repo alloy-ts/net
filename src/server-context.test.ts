@@ -138,6 +138,10 @@ describe("Context and request helpers", () => {
       c.header("x-who", "head");
       return c.text("head-body");
     });
+    stack.head("/explicit", (c) => {
+      c.header("content-length", "8");
+      return c.text("explicit");
+    });
     stack.get("/item", (c) => {
       c.header("x-who", "get");
       return c.text("get-body");
@@ -147,8 +151,11 @@ describe("Context and request helpers", () => {
     const head = await stack.request("/item", { method: "HEAD" });
     expect(head.status).toBe(200);
     expect(head.headers.get("x-who")).toBe("head");
-    expect(head.headers.get("content-length")).toBe(String(Buffer.byteLength("head-body")));
+    expect(head.headers.get("content-length")).toBeNull();
     expect(await head.text()).toBe("");
+    const explicitHead = await stack.request("/explicit", { method: "HEAD" });
+    expect(explicitHead.headers.get("content-length")).toBe("8");
+    expect(await explicitHead.text()).toBe("");
     const get = await stack.request("/item");
     expect(get.headers.get("x-who")).toBe("get");
     expect(await get.text()).toBe("get-body");

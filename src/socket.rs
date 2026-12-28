@@ -181,37 +181,7 @@ impl Socket {
             }
         };
 
-        if self.destroyed.load(Ordering::SeqCst)
-            || self.generation.load(Ordering::SeqCst) != generation
-        {
-            drop(stream);
-            return Err(napi::Error::from_reason("socket is destroyed"));
-        }
-        if let Ok(local) = stream.local_addr() {
-            *self.local_address.write().unwrap() = Some(local.ip().to_string());
-            self.local_port.store(local.port(), Ordering::SeqCst);
-        }
-        if let Ok(peer) = stream.peer_addr() {
-            *self.remote_address.write().unwrap() = Some(peer.ip().to_string());
-            self.remote_port.store(peer.port(), Ordering::SeqCst);
-        }
-
-        let (rh, wh) = stream.into_split();
-        let mut r_lock = self.read_half.lock().await;
-        let mut w_lock = self.write_half.lock().await;
-        // destroy() may have completed between the check above and
-        // lock acquisition (it takes these same locks); never install
-        // halves on a destroyed socket.
-        if self.destroyed.load(Ordering::SeqCst)
-            || self.generation.load(Ordering::SeqCst) != generation
-        {
-            drop(rh);
-            drop(wh);
-            return Err(napi::Error::from_reason("socket is destroyed"));
-        }
-        *r_lock = Some(rh);
-        *w_lock = Some(wh);
-        Ok(())
+        self.install_connected_stream(stream, generation).await
     }
 
     /// Write data to the socket without blocking read().
@@ -299,6 +269,43 @@ impl Socket {
         *self.read_half.lock().await = None;
         if let Some(mut stream) = self.write_half.lock().await.take() {
             let _ = stream.shutdown().await;
+        }
+        Ok(())
+    }
+}
+
+impl Socket {
+    async fn install_connected_stream(
+        &self,
+        stream: TcpStream,
+        generation: u64,
+    ) -> napi::Result<()> {
+        if self.destroyed.load(Ordering::SeqCst)
+            || self.generation.load(Ordering::SeqCst) != generation
+        {
+            return Err(napi::Error::from_reason("socket is destroyed"));
+        }
+        let local = stream.local_addr().ok();
+        let peer = stream.peer_addr().ok();
+        let (rh, wh) = stream.into_split();
+        let mut r_lock = self.read_half.lock().await;
+        let mut w_lock = self.write_half.lock().await;
+        // destroy() takes the same locks in the same order. Recheck while
+        // both are held so a completed destroy cannot be undone by connect.
+        if self.destroyed.load(Ordering::SeqCst)
+            || self.generation.load(Ordering::SeqCst) != generation
+        {
+            return Err(napi::Error::from_reason("socket is destroyed"));
+        }
+        *r_lock = Some(rh);
+        *w_lock = Some(wh);
+        if let Some(local) = local {
+            *self.local_address.write().unwrap() = Some(local.ip().to_string());
+            self.local_port.store(local.port(), Ordering::SeqCst);
+        }
+        if let Some(peer) = peer {
+            *self.remote_address.write().unwrap() = Some(peer.ip().to_string());
+            self.remote_port.store(peer.port(), Ordering::SeqCst);
         }
         Ok(())
     }
@@ -414,6 +421,71 @@ impl NetServer {
 impl Default for NetServer {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    use tokio::net::{TcpListener, TcpStream};
+
+    #[tokio::test]
+    async fn destroy_after_successful_connect_prevents_half_installation() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move { listener.accept().await.unwrap().0 });
+        let stream = TcpStream::connect(address).await.unwrap();
+        let _peer = accept_task.await.unwrap();
+
+        let socket = Arc::new(Socket::new());
+        let generation = socket.generation.load(Ordering::SeqCst);
+        // Hold the second lock after install has acquired the first. This
+        // pauses a successful connect between its state check and install.
+        let write_guard = socket.write_half.lock().await;
+        let install_socket = Arc::clone(&socket);
+        let installer = tokio::spawn(async move {
+            install_socket
+                .install_connected_stream(stream, generation)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if socket.read_half.try_lock().is_err() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("connect did not reach the held write lock");
+
+        let destroy_socket = Arc::clone(&socket);
+        let destroyer = tokio::spawn(async move { destroy_socket.destroy().await });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !socket.destroyed.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("destroy did not mark the socket before waiting for its lock");
+
+        drop(write_guard);
+        let install_result = tokio::time::timeout(Duration::from_secs(2), installer)
+            .await
+            .expect("connect installation did not finish")
+            .expect("connect installation task panicked");
+        assert!(install_result.is_err());
+        tokio::time::timeout(Duration::from_secs(2), destroyer)
+            .await
+            .expect("destroy did not finish")
+            .expect("destroy task panicked")
+            .expect("destroy failed");
+        assert!(socket.destroyed());
+        assert!(socket.read_half.lock().await.is_none());
+        assert!(socket.write_half.lock().await.is_none());
     }
 }
 

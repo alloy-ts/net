@@ -33,7 +33,7 @@ use napi::bindgen_prelude::*;
 use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi_derive::napi;
 use serde_json::Value;
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{Mutex, oneshot, watch};
 
 use super::router;
 use crate::active_slot::{ActiveSlot, guard_response};
@@ -385,6 +385,9 @@ struct Inner {
     get_path: StdMutex<Option<UserFn>>,
     legacy_remote: StdMutex<Option<Arc<RemoteFn>>>,
     running: Mutex<Option<Running>>,
+    /// Cancellation for the current listener bind. Replaced on every start
+    /// so a restart cannot affect requests served by a later bind.
+    listener_cancel: StdMutex<Option<watch::Sender<bool>>>,
     timer: StdMutex<Option<JsRef>>,
     /// Handler timeout budget from `timeoutMs` (alias `timeout`).
     timeout: StdMutex<Option<Duration>>,
@@ -555,7 +558,7 @@ pub struct CorsOptions {
 }
 
 #[napi(namespace = "net", js_name = "cors")]
-pub fn cors_middleware(options: Option<CorsOptions>) -> Middleware {
+pub fn cors_middleware(options: Option<CorsOptions>) -> Result<Middleware> {
     let mut cors = crate::middleware::CorsOptions::default();
     if let Some(options) = options {
         if let Some(origin) = options.origin {
@@ -578,9 +581,9 @@ pub fn cors_middleware(options: Option<CorsOptions>) -> Middleware {
         }
         cors.max_age = options.max_age.map(u64::from);
     }
-    Middleware {
-        inner: crate::middleware::cors(cors),
-    }
+    let inner =
+        crate::middleware::try_cors(cors).map_err(|error| Error::from_reason(error.to_string()))?;
+    Ok(Middleware { inner })
 }
 
 #[napi(namespace = "net", js_name = "secureHeaders")]
@@ -733,6 +736,7 @@ impl Stack {
             get_path: StdMutex::new(get_path),
             legacy_remote: StdMutex::new(None),
             running: Mutex::new(None),
+            listener_cancel: StdMutex::new(None),
             timer: StdMutex::new(None),
             timeout: StdMutex::new(timeout),
         });
@@ -1186,24 +1190,27 @@ impl Server {
 
     /// Publish another stack's snapshot as the new generation
     /// (reload). Listener never rebinds; in-flight requests keep
-    /// their generation lease.
+    /// their generation lease. Publication failures are returned to JS.
     #[napi]
-    pub fn replace_stack(&self, stack: ClassInstance<Stack>) -> u64 {
-        *self.view.inner.not_found_js.lock_recover() =
-            stack.view.inner.not_found_js.lock_recover().clone();
-        *self.view.inner.timeout.lock_recover() = *stack.view.inner.timeout.lock_recover();
+    pub fn replace_stack(&self, stack: ClassInstance<Stack>) -> Result<u64> {
+        let not_found = stack.view.inner.not_found_js.lock_recover().clone();
+        let timeout = *stack.view.inner.timeout.lock_recover();
         let builder = stack.view.inner.net.clone();
         let config = Arc::new(JsGeneration {
-            not_found: self.view.inner.not_found_js.lock_recover().clone(),
-            timeout: *self.view.inner.timeout.lock_recover(),
+            not_found: not_found.clone(),
+            timeout,
         });
-        self.view
+        let version = self
+            .view
             .inner
             .slot
             .transact(|_generation| {
                 Ok::<_, crate::active_slot::ReloadError>((builder.snapshot(), Some(config)))
             })
-            .unwrap_or(0)
+            .map_err(|error| Error::from_reason(error.to_string()))?;
+        *self.view.inner.not_found_js.lock_recover() = not_found;
+        *self.view.inner.timeout.lock_recover() = timeout;
+        Ok(version)
     }
 
     #[napi(getter)]
@@ -1274,6 +1281,7 @@ impl Server {
             get_path: StdMutex::new(None),
             legacy_remote: StdMutex::new(source.legacy_remote.lock_recover().clone()),
             running: Mutex::new(None),
+            listener_cancel: StdMutex::new(None),
             timer: StdMutex::new(None),
             timeout: StdMutex::new(*source.timeout.lock_recover()),
         });
@@ -2639,7 +2647,6 @@ struct Wire {
     headers: Vec<(String, String)>,
     body: net::Body,
     head: bool,
-    head_content_length: Option<usize>,
     execution: Option<JsRef>,
 }
 
@@ -2653,6 +2660,15 @@ async fn dispatch_inner(
     execution: Option<JsRef>,
 ) -> Result<Wire> {
     let head = prepared.method.eq_ignore_ascii_case("HEAD");
+    if !crate::router::valid_path_encoding(&prepared.path) {
+        return Ok(Wire {
+            status: 400,
+            headers: vec![("content-type".into(), "text/plain; charset=UTF-8".into())],
+            body: net::Body::from(b"Bad Request".to_vec()),
+            head,
+            execution: None,
+        });
+    }
     let lease = inner.slot.load();
     let generation = lease.generation();
     let generation_stack = generation.stack.clone();
@@ -2698,7 +2714,6 @@ async fn dispatch_inner(
         headers: response.headers,
         body: response.body,
         head,
-        head_content_length: response.head_content_length,
         execution,
     })
 }
@@ -2845,7 +2860,6 @@ async fn call_legacy(
             headers,
             body: net::Body::from(body.to_vec()),
             head: prepared.method.eq_ignore_ascii_case("HEAD"),
-            head_content_length: None,
             execution: None,
         })),
         "stream" => {
@@ -2857,7 +2871,6 @@ async fn call_legacy(
                 headers,
                 body: stream,
                 head: prepared.method.eq_ignore_ascii_case("HEAD"),
-                head_content_length: None,
                 execution: None,
             }))
         }
@@ -2872,7 +2885,6 @@ fn error_wire(message: &str) -> Wire {
         headers: vec![("content-type".into(), "text/plain; charset=UTF-8".into())],
         body: net::Body::from(message.as_bytes().to_vec()),
         head: false,
-        head_content_length: None,
         execution: None,
     }
 }
@@ -2884,7 +2896,6 @@ fn timeout_wire(head: bool) -> Wire {
         headers: response.headers,
         body: response.body,
         head,
-        head_content_length: None,
         execution: None,
     }
 }
@@ -2984,23 +2995,12 @@ fn finish_wire(env: &Env, wire: Wire) -> Result<Unknown<'static>> {
     if let Some(reference) = wire.execution {
         let _ = reference.unref(env);
     }
-    let mut headers = wire.headers;
     let body = if wire.head {
-        if !headers
-            .iter()
-            .any(|(key, _)| key.eq_ignore_ascii_case("content-length"))
-        {
-            let length = wire
-                .head_content_length
-                .or(wire.body.len())
-                .unwrap_or_default();
-            headers.push(("content-length".into(), length.to_string()));
-        }
         net::Body::empty()
     } else {
         wire.body
     };
-    web_response_body(env, wire.status, headers, body)
+    web_response_body(env, wire.status, wire.headers, body)
 }
 
 fn read_request(env: &Env, request: &Unknown) -> Result<Prepared> {
@@ -3190,6 +3190,8 @@ async fn axum_start(inner: Arc<Inner>, extra: Router) -> Result<u16> {
         .map_err(|error| Error::from_reason(error.to_string()))?
         .port();
     inner.bound_port.store(bound, Ordering::SeqCst);
+    let (listener_cancel, _cancel_rx) = watch::channel(false);
+    *inner.listener_cancel.lock_recover() = Some(listener_cancel);
     let app = axum_router(inner.clone()).merge(extra);
     let (shutdown, done) = oneshot::channel();
     let active = inner.clone();
@@ -3210,7 +3212,24 @@ async fn axum_start(inner: Arc<Inner>, extra: Router) -> Result<u16> {
 }
 
 fn axum_router(inner: Arc<Inner>) -> Router {
-    Router::new().fallback(any(axum_dispatch)).with_state(inner)
+    Router::new()
+        .fallback(any(axum_dispatch))
+        .with_state(inner)
+        .layer(axum::middleware::from_fn(normalize_head_response_body))
+}
+
+async fn normalize_head_response_body(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> HttpResponse<AxumBody> {
+    let head = request.method().as_str().eq_ignore_ascii_case("HEAD");
+    let mut response = next.run(request).await;
+    if head {
+        // Axum's route future empties a HEAD body after its length check;
+        // restore an unknown-size empty stream so Hyper doesn't add CL: 0.
+        *response.body_mut() = AxumBody::from_stream(crate::body::empty_stream_unknown_size());
+    }
+    response
 }
 
 fn axum_error(status: StatusCode) -> HttpResponse<AxumBody> {
@@ -3220,10 +3239,53 @@ fn axum_error(status: StatusCode) -> HttpResponse<AxumBody> {
         .expect("valid error response")
 }
 
+async fn wait_for_listener_cancel(mut cancel: watch::Receiver<bool>) {
+    if *cancel.borrow() {
+        return;
+    }
+    loop {
+        match cancel.changed().await {
+            Ok(()) if *cancel.borrow() => return,
+            Ok(()) => {}
+            Err(_) => return,
+        }
+    }
+}
+
+fn listener_cancel_stream(
+    source: BoxByteStream,
+    cancel: Option<watch::Receiver<bool>>,
+) -> BoxByteStream {
+    let Some(cancel) = cancel else {
+        return source;
+    };
+    Box::pin(futures_util::stream::unfold(
+        Some((source, cancel)),
+        |state| async move {
+            let (mut source, mut cancel) = state?;
+            if *cancel.borrow() {
+                return None;
+            }
+            tokio::select! {
+                changed = cancel.changed() => {
+                    let _ = changed;
+                    None
+                }
+                item = source.next() => item.map(|item| (item, Some((source, cancel)))),
+            }
+        },
+    ))
+}
+
 async fn axum_dispatch(
     AxumState(inner): AxumState<Arc<Inner>>,
     request: HttpRequest<AxumBody>,
 ) -> HttpResponse<AxumBody> {
+    let cancel_rx = inner
+        .listener_cancel
+        .lock_recover()
+        .as_ref()
+        .map(watch::Sender::subscribe);
     let (parts, body) = request.into_parts();
     for value in parts
         .headers
@@ -3288,9 +3350,22 @@ async fn axum_dispatch(
             MAX_BODY_BYTES as usize,
         )),
     };
-    let wire = match dispatch_inner(inner, prepared, None, None).await {
-        Ok(wire) => wire,
-        Err(_) => return axum_error(StatusCode::INTERNAL_SERVER_ERROR),
+    let wire = match cancel_rx {
+        Some(cancel_rx) => {
+            tokio::select! {
+                result = dispatch_inner(inner.clone(), prepared, None, None) => match result {
+                    Ok(wire) => wire,
+                    Err(_) => return axum_error(StatusCode::INTERNAL_SERVER_ERROR),
+                },
+                _ = wait_for_listener_cancel(cancel_rx) => {
+                    return axum_error(StatusCode::SERVICE_UNAVAILABLE);
+                }
+            }
+        }
+        None => match dispatch_inner(inner.clone(), prepared, None, None).await {
+            Ok(wire) => wire,
+            Err(_) => return axum_error(StatusCode::INTERNAL_SERVER_ERROR),
+        },
     };
     let status = StatusCode::from_u16(wire.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut response = HttpResponse::builder().status(status);
@@ -3315,40 +3390,52 @@ async fn axum_dispatch(
         response = response.header(name, value);
     }
     if wire.head && status != StatusCode::NO_CONTENT && status != StatusCode::NOT_MODIFIED {
-        if let Some(length) = declared_length
-            .or(wire.head_content_length)
-            .or(wire.body.len())
-        {
+        if let Some(length) = declared_length {
             response = response.header(axum::http::header::CONTENT_LENGTH, length.to_string());
         }
     }
-    // The response body is written as it is produced.
-    let body =
-        if wire.head || status == StatusCode::NO_CONTENT || status == StatusCode::NOT_MODIFIED {
-            AxumBody::empty()
-        } else {
-            match wire.body {
-                net::Body::Buffered(bytes) => AxumBody::from(bytes),
-                net::Body::Stream(stream) => {
-                    let source = stream.take().unwrap_or_else(crate::body::empty_stream);
-                    AxumBody::from_stream(source)
-                }
+    // An empty body with unknown size prevents Hyper from inventing
+    // Content-Length: 0 when the handler supplied no explicit length.
+    let body = if wire.head {
+        AxumBody::from_stream(crate::body::empty_stream_unknown_size())
+    } else if status == StatusCode::NO_CONTENT || status == StatusCode::NOT_MODIFIED {
+        AxumBody::empty()
+    } else {
+        match wire.body {
+            net::Body::Buffered(bytes) => AxumBody::from(bytes),
+            net::Body::Stream(stream) => {
+                let source = stream.take().unwrap_or_else(crate::body::empty_stream);
+                let cancel_rx = inner
+                    .listener_cancel
+                    .lock_recover()
+                    .as_ref()
+                    .map(watch::Sender::subscribe);
+                AxumBody::from_stream(listener_cancel_stream(source, cancel_rx))
             }
-        };
-    response
+        }
+    };
+    let response = response
         .body(body)
-        .unwrap_or_else(|_| axum_error(StatusCode::INTERNAL_SERVER_ERROR))
+        .unwrap_or_else(|_| axum_error(StatusCode::INTERNAL_SERVER_ERROR));
+    response
 }
 
 async fn axum_stop(inner: Arc<Inner>, drain: std::time::Duration) -> Result<()> {
     let mut running = inner.running.lock().await;
     if let Some(mut server) = running.take() {
         let _ = server.shutdown.send(());
-        if tokio::time::timeout(drain, &mut server.task).await.is_err() {
+        let timed_out = tokio::time::timeout(drain, &mut server.task).await.is_err();
+        // Axum's serve future can finish while its spawned connection
+        // tasks still own open response streams. Signal every bind's
+        // cancellation token after the drain phase, not only on timeout.
+        if let Some(cancel) = inner.listener_cancel.lock_recover().as_ref() {
+            let _ = cancel.send(true);
+        }
+        if timed_out {
             server.task.abort();
-            let _ = server.task.await;
         }
     }
+    inner.listener_cancel.lock_recover().take();
     inner.listening.store(false, Ordering::SeqCst);
     inner.bound_port.store(0, Ordering::SeqCst);
     Ok(())

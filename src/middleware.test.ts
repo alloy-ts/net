@@ -30,15 +30,33 @@ describe("built-in middleware (net namespace)", () => {
     expect(actual.headers.get("x-request-id")).toMatch(/^req-\d+$/);
   });
 
-  test("cors credentials without explicit origin fails closed", async () => {
+  test("credentialed CORS rejects missing and wildcard origin configs at construction", () => {
+    expect(() => net.cors({ allowCredentials: true })).toThrow(/explicit non-wildcard origin/);
+    expect(() => net.cors({ origin: "*", allowCredentials: true })).toThrow(
+      /explicit non-wildcard origin/,
+    );
+    expect(() =>
+      net.cors({
+        origin: ["https://trusted.example", "*"],
+        allowCredentials: true,
+      }),
+    ).toThrow(/explicit non-wildcard origin/);
+  });
+
+  test("credentialed CORS reflects only an explicitly allowed origin", async () => {
     const stack = new Stack();
-    stack.use("/*", net.cors({ allowCredentials: true }));
+    stack.use("/*", net.cors({ origin: "https://trusted.example", allowCredentials: true }));
     stack.get("/hello", (c) => c.text("hello"));
-    const res = await stack.request("/hello", {
+    const allowed = await stack.request("/hello", {
+      headers: { origin: "https://trusted.example" },
+    });
+    expect(allowed.headers.get("access-control-allow-origin")).toBe("https://trusted.example");
+    expect(allowed.headers.get("access-control-allow-credentials")).toBe("true");
+    const denied = await stack.request("/hello", {
       headers: { origin: "https://evil.example" },
     });
-    expect(res.headers.get("access-control-allow-origin")).toBeNull();
-    expect(res.headers.get("access-control-allow-credentials")).toBeNull();
+    expect(denied.headers.get("access-control-allow-origin")).toBeNull();
+    expect(denied.headers.get("access-control-allow-credentials")).toBeNull();
   });
 
   test("etag 304 and bearer auth", async () => {

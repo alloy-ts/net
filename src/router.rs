@@ -158,6 +158,9 @@ impl<T: Clone> Router<T> for RegExpRouter<T> {
     }
 
     fn match_all(&self, path: &str) -> Vec<Matched<T>> {
+        if !valid_path_encoding(path) {
+            return Vec::new();
+        }
         let mut matched = Vec::new();
         for route in &self.routes {
             let Some(captures) = route.expression.captures(path) else {
@@ -261,6 +264,9 @@ impl<T: Clone> Router<T> for TrieRouter<T> {
     }
 
     fn match_all(&self, path: &str) -> Vec<Matched<T>> {
+        if !valid_path_encoding(path) {
+            return Vec::new();
+        }
         let mut found = Vec::new();
         walk_trie(
             &self.root,
@@ -823,6 +829,43 @@ fn split_path(path: &str) -> Vec<String> {
     parts
 }
 
+/// Whether the raw path has strict percent escapes and decodes as UTF-8.
+/// Query strings are intentionally excluded; they have separate form semantics.
+pub(crate) fn valid_path_encoding(value: &str) -> bool {
+    let path = value.split(['?', '#']).next().unwrap_or(value);
+    let bytes = path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'%' {
+            decoded.push(bytes[index]);
+            index += 1;
+            continue;
+        }
+        if index + 2 >= bytes.len() {
+            return false;
+        }
+        let Some(high) = hex_value(bytes[index + 1]) else {
+            return false;
+        };
+        let Some(low) = hex_value(bytes[index + 2]) else {
+            return false;
+        };
+        decoded.push((high << 4) | low);
+        index += 3;
+    }
+    std::str::from_utf8(&decoded).is_ok()
+}
+
+fn hex_value(value: u8) -> Option<u8> {
+    match value {
+        b'0'..=b'9' => Some(value - b'0'),
+        b'a'..=b'f' => Some(value - b'a' + 10),
+        b'A'..=b'F' => Some(value - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn anchored(source: &str) -> String {
     format!(r"\A(?:{source})\z")
 }
@@ -896,6 +939,37 @@ mod tests {
         assert_eq!(
             router.match_route("GET", "/www1.example.com/hello").len(),
             1
+        );
+    }
+
+    #[test]
+    fn malformed_path_encoding_is_rejected_and_encoded_slash_stays_one_segment() {
+        for path in ["/x/%ZZ", "/x/%", "/x/%E0%A4%A", "/x/%FF"] {
+            assert!(!valid_path_encoding(path));
+        }
+        assert!(valid_path_encoding("/x/%2F?query=%ZZ"));
+
+        let mut regexp = RegExpRouter::default();
+        regexp.add("GET", "/x/:value", "hit").unwrap();
+        assert!(regexp.match_route("GET", "/x/%ZZ").is_empty());
+        let matched = regexp.match_route("GET", "/x/a+b");
+        assert_eq!(
+            matched[0].params.get("value").map(String::as_str),
+            Some("a+b")
+        );
+        let matched = regexp.match_route("GET", "/x/%2F");
+        assert_eq!(
+            matched[0].params.get("value").map(String::as_str),
+            Some("/")
+        );
+
+        let mut trie = TrieRouter::default();
+        trie.add("GET", "/x/:value", "hit").unwrap();
+        assert!(trie.match_route("GET", "/x/%FF").is_empty());
+        let matched = trie.match_route("GET", "/x/%2F");
+        assert_eq!(
+            matched[0].params.get("value").map(String::as_str),
+            Some("/")
         );
     }
 

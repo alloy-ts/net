@@ -26,6 +26,7 @@
 use std::fmt;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use futures_core::Stream;
@@ -261,6 +262,26 @@ pub fn empty_stream() -> BoxByteStream {
     Box::pin(futures_util::stream::empty())
 }
 
+/// An empty stream whose length stays unknown to HTTP framing layers.
+/// Axum otherwise infers an exact zero length and adds Content-Length: 0.
+pub fn empty_stream_unknown_size() -> BoxByteStream {
+    Box::pin(UnknownSizeEmpty)
+}
+
+struct UnknownSizeEmpty;
+
+impl Stream for UnknownSizeEmpty {
+    type Item = Result<Bytes, StreamError>;
+
+    fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Poll::Ready(None)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, None)
+    }
+}
+
 /// A byte stream that fails once more than `limit` bytes have passed.
 ///
 /// The cap on a streamed body is enforced while the body is read: the
@@ -352,6 +373,13 @@ mod tests {
         assert!(body.is_stream());
         assert_eq!(body.len(), None);
         assert_eq!(body.collect().await.unwrap(), Bytes::from("abcd"));
+    }
+
+    #[tokio::test]
+    async fn empty_stream_can_keep_its_size_unknown() {
+        let mut stream = empty_stream_unknown_size();
+        assert_eq!(stream.size_hint(), (0, None));
+        assert!(stream.next().await.is_none());
     }
 
     #[tokio::test]
