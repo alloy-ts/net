@@ -504,13 +504,13 @@ mod tests {
 
         let head_with_length = send("HEAD", "/explicit").await.unwrap();
         assert_eq!(
-            head_with_length.headers().get("content-length").unwrap(),
+            head_with_length.headers().get("content-length").unwrap().to_str().unwrap(),
             "7"
         );
 
         let get_with_length = send("GET", "/explicit").await.unwrap();
         assert_eq!(
-            get_with_length.headers().get("content-length").unwrap(),
+            get_with_length.headers().get("content-length").unwrap().to_str().unwrap(),
             "7"
         );
 
