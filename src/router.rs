@@ -178,7 +178,8 @@ impl<T: Clone> Router<T> for RegExpRouter<T> {
             });
         }
         matched.sort_by(|a, b| {
-            cmp_specificity(&a.specificity, &b.specificity).then(a.index.cmp(&b.index))
+            cmp_specificity(&a.specificity, &b.specificity)
+                .then(a.index.cmp(&b.index))
         });
         matched
     }
@@ -281,7 +282,8 @@ impl<T: Clone> Router<T> for TrieRouter<T> {
             })
             .collect();
         matched.sort_by(|a, b| {
-            cmp_specificity(&a.specificity, &b.specificity).then(a.index.cmp(&b.index))
+            cmp_specificity(&a.specificity, &b.specificity)
+                .then(a.index.cmp(&b.index))
         });
         matched
     }
@@ -861,6 +863,27 @@ fn spans_slash(source: &str) -> bool {
             .unwrap_or(false)
 }
 
+/// Reject malformed percent escapes in the raw request path before
+/// route matching. Decoding must not silently preserve malformed input.
+pub(crate) fn has_valid_percent_encoding(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len()
+                || !bytes[index + 1].is_ascii_hexdigit()
+                || !bytes[index + 2].is_ascii_hexdigit()
+            {
+                return false;
+            }
+            index += 3;
+        } else {
+            index += 1;
+        }
+    }
+    true
+}
+
 pub(crate) fn try_decode(value: &str) -> String {
     let bytes = value.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
@@ -886,6 +909,15 @@ pub(crate) fn try_decode(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_percent_escapes_are_rejected() {
+        assert!(has_valid_percent_encoding("/files/a%20b"));
+        assert!(has_valid_percent_encoding("/files/%2f"));
+        assert!(!has_valid_percent_encoding("/files/%"));
+        assert!(!has_valid_percent_encoding("/files/%2"));
+        assert!(!has_valid_percent_encoding("/files/%GG"));
+    }
 
     #[test]
     fn dotted_host_path_matches() {

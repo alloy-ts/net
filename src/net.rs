@@ -342,12 +342,7 @@ pub(crate) fn valid_header(name: &str, value: &str) -> bool {
             .all(|b| b == b'\t' || (0x20..=0x7e).contains(&b) || b >= 0x80)
 }
 
-pub(crate) fn set_header(
-    headers: &mut Vec<(String, String)>,
-    name: &str,
-    value: &str,
-    append: bool,
-) {
+pub(crate) fn set_header(headers: &mut Vec<(String, String)>, name: &str, value: &str, append: bool) {
     if !valid_header(name, value) {
         return;
     }
@@ -623,6 +618,7 @@ pub struct Stack<E = ()> {
     inner: Arc<Inner<E>>,
     base_path: String,
 }
+
 
 impl<E> Clone for Stack<E> {
     fn clone(&self) -> Self {
@@ -959,6 +955,10 @@ impl<E> Stack<E> {
     where
         E: Send + Sync + 'static,
     {
+        if !crate::router::has_valid_percent_encoding(&req.path) {
+            return Response::new(400, b"Bad Request".to_vec())
+                .header("content-type", "text/plain; charset=UTF-8");
+        }
         req.path = self.adjust_path(&req.path);
         let raw_method = req.method.to_ascii_uppercase();
         let head = raw_method == "HEAD";
@@ -978,19 +978,16 @@ impl<E> Stack<E> {
             if record.middleware {
                 middleware.push((matched.index, slot));
             } else {
-                routes.push((
-                    matched.specificity,
-                    matched.index,
-                    record.method.clone(),
-                    slot,
-                ));
+                routes.push((matched.specificity, matched.index, record.method.clone(), slot));
             }
         }
         middleware.sort_by_key(|(index, _)| *index);
         // matched_all is already specificity-ordered; keep that order.
         let explicit_head = routes.iter().any(|(_, _, method, _)| method == "HEAD");
         let method_matches = |method: &str| {
-            method == "ALL" || method == raw_method || (head && !explicit_head && method == "GET")
+            method == "ALL"
+                || method == raw_method
+                || (head && !explicit_head && method == "GET")
         };
         let mut slots: Vec<Slot<E>> = middleware.into_iter().map(|(_, slot)| slot).collect();
         let path_matched = !routes.is_empty();
@@ -1016,14 +1013,16 @@ impl<E> Stack<E> {
         if path_matched && !method_matched {
             let allow = allow.join(", ");
             slots.push(Slot {
-                handler: Arc::new(move |_c: Context<E>, _next: Next<E>| {
-                    let allow = allow.clone();
-                    async move {
-                        Ok(Response::new(405, b"Method Not Allowed".to_vec())
-                            .header("allow", &allow)
-                            .header("content-type", "text/plain; charset=UTF-8"))
-                    }
-                }),
+                handler: Arc::new(
+                    move |_c: Context<E>, _next: Next<E>| {
+                        let allow = allow.clone();
+                        async move {
+                            Ok(Response::new(405, b"Method Not Allowed".to_vec())
+                                .header("allow", &allow)
+                                .header("content-type", "text/plain; charset=UTF-8"))
+                        }
+                    },
+                ),
                 params: HashMap::new(),
                 on_error: None,
             });
@@ -1378,7 +1377,9 @@ mod tests {
         app.post("/posts", |c: Context<Env>, _n: Next<Env>| async move {
             Ok(c.text("created", 201))
         });
-        app.not_found(|c: Context<Env>, _n: Next<Env>| async move { Ok(c.text("missing", 404)) });
+        app.not_found(|c: Context<Env>, _n: Next<Env>| async move {
+            Ok(c.text("missing", 404))
+        });
         let get = |method: &'static str, path: &'static str| {
             let app = app.clone();
             async move { app.dispatch(Request::new(method, path), env()).await }
@@ -1390,11 +1391,7 @@ mod tests {
         let wrong = get("DELETE", "/posts").await;
         assert_eq!(wrong.status, 405);
         assert_eq!(
-            wrong
-                .headers
-                .iter()
-                .find(|(k, _)| k == "allow")
-                .map(|(_, v)| v.as_str()),
+            wrong.headers.iter().find(|(k, _)| k == "allow").map(|(_, v)| v.as_str()),
             Some("GET, HEAD, POST")
         );
         assert!(wrong.headers.iter().any(|(k, _)| k == "x-mw"));

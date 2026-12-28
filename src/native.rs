@@ -79,7 +79,12 @@ impl<E: Send + Sync + 'static> Server<E> {
         };
         let stack = options.compile_ref();
         Self {
-            core: Arc::new(CoreServer::new(stack, Some(Arc::new(options)), host, port)),
+            core: Arc::new(CoreServer::new(
+                stack,
+                Some(Arc::new(options)),
+                host,
+                port,
+            )),
             env: Arc::new(env),
             drain_timeout: std::time::Duration::from_secs(30),
         }
@@ -114,16 +119,12 @@ impl<E: Send + Sync + 'static> Server<E> {
         let path = path.into();
         let handler: Arc<dyn Handler<E>> = Arc::new(handler);
         let method = method.to_ascii_uppercase();
-        self.core
-            .slot
-            .transact(|generation| match &generation.config {
+        self.core.slot.transact(|generation| {
+            match &generation.config {
                 Some(config) => {
                     let mut next = config.as_ref().clone();
                     next.imperative_route(method.clone(), path.clone(), handler.clone());
-                    Ok((
-                        next.try_compile_ref().map_err(ReloadError::Invalid)?,
-                        Some(Arc::new(next)),
-                    ))
+                    Ok((next.try_compile_ref().map_err(ReloadError::Invalid)?, Some(Arc::new(next))))
                 }
                 None => {
                     let builder = generation.stack.snapshot();
@@ -132,7 +133,8 @@ impl<E: Send + Sync + 'static> Server<E> {
                         .map_err(|error| ReloadError::Invalid(error.to_string()))?;
                     Ok((builder.snapshot(), None))
                 }
-            })
+            }
+        })
     }
 
     pub fn get(
@@ -152,23 +154,18 @@ impl<E: Send + Sync + 'static> Server<E> {
     }
 
     pub fn use_middleware(&self, middleware: Middleware<E>) -> Result<u64, ReloadError> {
-        self.core
-            .slot
-            .transact(|generation| match &generation.config {
-                Some(config) => {
-                    let mut next = config.as_ref().clone();
-                    next.register_middleware(middleware.clone());
-                    Ok((
-                        next.try_compile_ref().map_err(ReloadError::Invalid)?,
-                        Some(Arc::new(next)),
-                    ))
-                }
-                None => {
-                    let builder = generation.stack.snapshot();
-                    builder.layer("/*", middleware.clone());
-                    Ok((builder.snapshot(), None))
-                }
-            })
+        self.core.slot.transact(|generation| match &generation.config {
+            Some(config) => {
+                let mut next = config.as_ref().clone();
+                next.register_middleware(middleware.clone());
+                Ok((next.try_compile_ref().map_err(ReloadError::Invalid)?, Some(Arc::new(next))))
+            }
+            None => {
+                let builder = generation.stack.snapshot();
+                builder.layer("/*", middleware.clone());
+                Ok((builder.snapshot(), None))
+            }
+        })
     }
 
     /// Reload transaction: validate address, merge against latest
@@ -184,10 +181,7 @@ impl<E: Send + Sync + 'static> Server<E> {
                 .as_ref()
                 .ok_or(ReloadError::NoOverlayBase)?;
             let next = config.merged(patch.clone());
-            Ok((
-                next.try_compile_ref().map_err(ReloadError::Invalid)?,
-                Some(Arc::new(next)),
-            ))
+            Ok((next.try_compile_ref().map_err(ReloadError::Invalid)?, Some(Arc::new(next))))
         })
     }
 
@@ -274,9 +268,7 @@ impl<E: Send + Sync + 'static> Server<E> {
             shutdown.await;
             let _ = drain_tx.send(());
         };
-        let serve = axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown)
-            .into_future();
+        let serve = axum::serve(listener, app).with_graceful_shutdown(shutdown).into_future();
         tokio::pin!(serve);
         let result = tokio::select! {
             result = &mut serve => result,
@@ -380,10 +372,11 @@ async fn dispatch<E: Send + Sync + 'static>(
     let response = guard_response(response, lease);
     let status = StatusCode::from_u16(response.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut builder = AxumResponse::builder().status(status);
-    let mut declared_length = None;
     for (name, value) in &response.headers {
         if name.eq_ignore_ascii_case("content-length") {
-            declared_length = value.parse::<usize>().ok();
+            if head {
+                builder = builder.header(axum::http::header::CONTENT_LENGTH, value.as_str());
+            }
             continue;
         }
         if name.eq_ignore_ascii_case("transfer-encoding") || name.eq_ignore_ascii_case("connection")
@@ -397,15 +390,6 @@ async fn dispatch<E: Send + Sync + 'static>(
             return error(StatusCode::INTERNAL_SERVER_ERROR);
         };
         builder = builder.header(name, value);
-    }
-    if head && status != StatusCode::NO_CONTENT && status != StatusCode::NOT_MODIFIED {
-        builder = builder.header(
-            axum::http::header::CONTENT_LENGTH,
-            declared_length
-                .or(response.head_content_length)
-                .unwrap_or(0)
-                .to_string(),
-        );
     }
     // The response body is written as it is produced.
     let body = match response.body {
@@ -493,10 +477,7 @@ mod tests {
         assert_eq!(b.fetch(Request::new("GET", "/only-a")).await.status, 404);
         // Supplied stack unmutated; direct reload has no overlay base.
         assert_eq!(
-            stack
-                .dispatch(Request::new("GET", "/only-a"), Arc::new(()))
-                .await
-                .status,
+            stack.dispatch(Request::new("GET", "/only-a"), Arc::new(())).await.status,
             404
         );
         assert!(matches!(
@@ -519,10 +500,7 @@ mod tests {
             .unwrap();
         assert!(version > 1);
         assert_eq!(
-            server
-                .fetch(Request::new("GET", "/imperative"))
-                .await
-                .text(),
+            server.fetch(Request::new("GET", "/imperative")).await.text(),
             "kept"
         );
         // Set routes replaces whole field, imperative routes included.
@@ -535,15 +513,9 @@ mod tests {
                 ..ServePatch::default()
             })
             .unwrap();
+        assert_eq!(server.fetch(Request::new("GET", "/ping")).await.text(), "pong-2");
         assert_eq!(
-            server.fetch(Request::new("GET", "/ping")).await.text(),
-            "pong-2"
-        );
-        assert_eq!(
-            server
-                .fetch(Request::new("GET", "/imperative"))
-                .await
-                .status,
+            server.fetch(Request::new("GET", "/imperative")).await.status,
             404
         );
     }
