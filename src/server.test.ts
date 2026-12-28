@@ -238,6 +238,26 @@ test("listener preserves explicit HEAD and OPTIONS routes ahead of method fallba
   }
 });
 
+test("queued listener publications coalesce to the latest generation", async () => {
+  const server = new Server({
+    port: 0,
+    routes: { "/initial": () => new Response("initial") },
+  });
+  const versionBefore = server.version;
+  const binding = server.listen();
+  server.reload({ routes: { "/first": () => new Response("first") } });
+  server.get("/imperative", (c) => c.text("imperative"));
+  server.reload({ routes: { "/final": () => new Response("final") } });
+
+  const port = await binding;
+  expect(server.version - versionBefore).toBe(1n);
+  const base = `http://127.0.0.1:${port}`;
+  expect(await (await globalThis.fetch(`${base}/final`)).text()).toBe("final");
+  expect((await globalThis.fetch(`${base}/first`)).status).toBe(404);
+  expect((await globalThis.fetch(`${base}/imperative`)).status).toBe(404);
+  await server.stop();
+});
+
 test("overlay reloads during bind and stop publish in call order", async () => {
   const server = new Server({
     port: 0,
