@@ -11,11 +11,11 @@ Each adapter only converts between its platform's request/response
 types and the core's buffered types, and supplies a timer when a
 timeout is configured.
 
-| Adapter           | Entry point                                             | Transport                  |
-| ----------------- | ------------------------------------------------------- | -------------------------- |
-| Native Rust       | `alloy_net::native::serve(app, env, host, port)`        | Axum listener              |
-| Node (N-API)      | `new Stack(options)`, `await app.serve({port}).start()` | Axum listener, JS handlers |
-| Cloudflare Worker | `alloy_net::worker::dispatch(&app, req, env)`           | `#[event(fetch)]`, wasm32  |
+| Adapter | Entry point | Transport |
+| --- | --- | --- |
+| Native Rust | `alloy_net::native::serve(app, env, host, port)` | Axum listener |
+| Node (N-API) | `new Stack(options)`, `await app.serve({port}).start()` | Axum listener, JS handlers |
+| Cloudflare Worker | `alloy_net::worker::dispatch(&app, req, env)` | `#[event(fetch)]`, wasm32 |
 
 ## Core API
 
@@ -88,6 +88,14 @@ are re-exported for convenience. The exported
 facades defined in Rust as subclasses of the global built-ins, so
 `instanceof` checks against the globals hold.
 
+The native N-API `Server` also exposes `replaceStack(stack)`. It
+publishes the supplied stack as a new generation and returns that
+generation's version; the listener is not rebound, and in-flight
+requests retain their existing generation. Unlike `reload(patch)`,
+this replaces the stack rather than merging a declarative overlay
+patch. Prefer `reload` when you need retained overlay options,
+field-level Keep/Clear/Set semantics, or queued lifecycle behavior.
+
 Legacy `routes`/`fetch` constructor options are still accepted as
 a fallback consulted only when no registered route or middleware
 matches. New code should register routes.
@@ -103,29 +111,26 @@ caller already has.
 import { serve, Server } from "@alloy-ts/net";
 
 const server = serve({
-  port: 0, // default 3000
-  hostname: "127.0.0.1", // alias: host
-  middleware: [layer], // first is outermost
+  port: 0,                    // default 3000
+  hostname: "127.0.0.1",      // alias: host
+  middleware: [layer],        // first is outermost
   routes: {
     "/ping": (c) => c.text("pong"),
     "/users/:id": (c) => new Response(c.req.param("id")),
-    "/status": () => new Response("OK"), // factory per request
-    "/posts": { GET: list, POST: create }, // per-method map
+    "/status": () => new Response("OK"),    // factory per request
+    "/posts": { GET: list, POST: create },  // per-method map
   },
   fetch: (c) => c.text("not found", 404),
   error: (error) => new Response("handled", { status: 500 }),
-  timeoutMs: 5000, // handler timeout budget
+  timeoutMs: 5000,            // handler timeout budget
 });
-await server.ready; // resolves with the bound port
-server.listening;
-server.port;
-server.host;
-server.url;
-server.reload({ routes }); // swap compiled stack, no rebind
-await server.stop(); // alias: close()
+await server.ready;           // resolves with the bound port
+server.listening; server.port; server.host; server.url;
+await server.reload({ routes }); // swap compiled stack, no rebind
+await server.stop();          // alias: close()
 
-const other = new Server(app); // existing stack, or one handler
-await other.listen(3000, "127.0.0.1"); // not listening until here
+const other = new Server(app);          // existing stack, or one handler
+await other.listen(3000, "127.0.0.1");  // not listening until here
 ```
 
 Semantics:
@@ -193,8 +198,10 @@ Semantics:
   the whole field, imperative entries included. Bound port/host
   cannot change (`port: 0` keeps the bound ephemeral port);
   pre-bind Set updates the configured bind. A bad patch leaves
-  the old generation serving. Direct-stack servers throw on
-  reload: no overlay base to merge against. `server.stack` is a
+  the old generation serving. Calls during Binding or Stopping queue
+  behind the transition; queued patches commit in call order. Await
+  the promise to observe validation or compilation errors. Direct-stack servers reject reload: no
+  overlay base to merge against. `server.stack` is a
   stable delegating handle: its identity survives reload, and
   registrations through a captured handle always target the
   latest generation.

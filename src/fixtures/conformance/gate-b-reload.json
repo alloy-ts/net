@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "suite": "active-slot-reload-queue",
+  "gate": "B",
+  "cases": [
+    {
+      "id": "B-013",
+      "title": "reload requested during Binding waits for Listening",
+      "transition": "binding",
+      "reloads": [
+        { "id": "after-bind", "routes": ["/after-bind"] }
+      ],
+      "expected_order": ["after-bind"],
+      "expected_routes": ["/after-bind"]
+    },
+    {
+      "id": "B-014",
+      "title": "reloads requested during Stopping preserve independent patch fields",
+      "transition": "stopping",
+      "reloads": [
+        { "id": "route-update", "routes": ["/first"] },
+        { "id": "timeout-update", "timeout_ms": 250 }
+      ],
+      "expected_order": ["route-update", "timeout-update"],
+      "expected_routes": ["/first"],
+      "expected_timeout_ms": 250
+    },
+    {
+      "id": "B-015",
+      "title": "reloads requested during Stopping commit in FIFO order",
+      "transition": "stopping",
+      "reloads": [
+        { "id": "route-one", "routes": ["/one"] },
+        { "id": "route-two", "routes": ["/two"] }
+      ],
+      "expected_order": ["route-one", "route-two"],
+      "expected_routes": ["/two"]
+    }
+  ]
+}

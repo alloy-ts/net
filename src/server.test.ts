@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vite-plus/test";
 import { Stack, Response, File, Server } from "./main.ts";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
@@ -106,7 +106,7 @@ test("overlay registrations after reload reach the active listener", async () =>
     port: 0,
     routes: { "/before": () => new Response("before") },
   });
-  server.reload({
+  await server.reload({
     routes: { "/after": () => new Response("after") },
   });
   server.get("/late", (c) => c.text("late"));
@@ -115,6 +115,103 @@ test("overlay registrations after reload reach the active listener", async () =>
     const base = `http://127.0.0.1:${port}`;
     expect(await (await globalThis.fetch(`${base}/after`)).text()).toBe("after");
     expect(await (await globalThis.fetch(`${base}/late`)).text()).toBe("late");
+    expect((await globalThis.fetch(`${base}/before`)).status).toBe(404);
+  } finally {
+    await server.stop();
+  }
+});
+
+test("Rust and TypeScript reload queues follow the shared Gate B fixture", async () => {
+  type Fixture = {
+    cases: Array<{
+      id: string;
+      transition: "binding" | "stopping";
+      reloads: Array<{ id: string; routes?: string[]; timeout_ms?: number }>;
+      expected_routes: string[];
+    }>;
+  };
+  const fixture = JSON.parse(
+    await readFile(new URL("./fixtures/conformance/gate-b-reload.json", import.meta.url), "utf8"),
+  ) as Fixture;
+
+  for (const scenario of fixture.cases) {
+    const server = new Server({
+      port: 0,
+      host: "127.0.0.1",
+      routes: { "/before": () => new Response("before") },
+    });
+    let transition: Promise<number> | Promise<void>;
+    if (scenario.transition === "binding") {
+      transition = server.listen();
+    } else {
+      await server.listen();
+      transition = server.stop();
+    }
+
+    const queued = scenario.reloads.map((reload) => {
+      const patch: Parameters<Server["reload"]>[0] = {};
+      if (reload.routes) {
+        patch.routes = Object.fromEntries(
+          reload.routes.map((path) => [path, () => new Response(path)]),
+        );
+      }
+      if (reload.timeout_ms !== undefined) patch.timeoutMs = reload.timeout_ms;
+      return server.reload(patch);
+    });
+
+    try {
+      await transition;
+      await Promise.all(queued);
+      const port = scenario.transition === "stopping" ? await server.listen() : server.port;
+      const base = `http://127.0.0.1:${port}`;
+      for (const path of scenario.expected_routes) {
+        expect(await (await globalThis.fetch(`${base}${path}`)).text()).toBe(path);
+      }
+      expect((await globalThis.fetch(`${base}/before`)).status).toBe(404);
+    } finally {
+      await server.stop();
+    }
+  }
+});
+
+test("reload queues during binding and commits after the listener is ready", async () => {
+  const server = new Server({
+    port: 0,
+    routes: { "/before": () => new Response("before") },
+  });
+  const listening = server.listen();
+  const firstReload = server.reload({
+    routes: { "/after": () => new Response("after") },
+  });
+  const secondReload = server.reload({ timeoutMs: 250 });
+  try {
+    const port = await listening;
+    await Promise.all([firstReload, secondReload]);
+    const base = `http://127.0.0.1:${port}`;
+    expect(await (await globalThis.fetch(`${base}/after`)).text()).toBe("after");
+    expect((await globalThis.fetch(`${base}/before`)).status).toBe(404);
+  } finally {
+    await server.stop();
+  }
+});
+
+test("reload queues during stopping and preserves ordered patches", async () => {
+  const server = new Server({
+    port: 0,
+    routes: { "/before": () => new Response("before") },
+  });
+  await server.listen();
+  const stopping = server.stop();
+  const firstReload = server.reload({
+    routes: { "/after": () => new Response("after") },
+  });
+  const secondReload = server.reload({ timeoutMs: 250 });
+  await stopping;
+  await Promise.all([firstReload, secondReload]);
+  try {
+    const port = await server.listen();
+    const base = `http://127.0.0.1:${port}`;
+    expect(await (await globalThis.fetch(`${base}/after`)).text()).toBe("after");
     expect((await globalThis.fetch(`${base}/before`)).status).toBe(404);
   } finally {
     await server.stop();

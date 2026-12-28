@@ -59,12 +59,12 @@ describe("serve overlay", () => {
       expect(await boom.text()).toBe("handled:boom");
 
       // Reload swaps routes without rebinding.
-      server.reload({ routes: { "/ping": () => new Response("pong-2") } });
+      await server.reload({ routes: { "/ping": () => new Response("pong-2") } });
       expect(server.port).toBe(port);
       expect(await (await fetch(`${base}/ping`)).text()).toBe("pong-2");
       expect((await fetch(`${base}/users/42`)).status).toBe(404);
       // null clears, undefined keeps: clear fetch fallback + error.
-      server.reload({ fetch: null, error: null, port: 0 });
+      await server.reload({ fetch: null, error: null, port: 0 });
       expect(server.port).toBe(port);
       expect((await fetch(`${base}/nowhere`)).status).toBe(404);
     } finally {
@@ -110,7 +110,9 @@ describe("new Server(stackOrHandler)", () => {
     expect(server.listening).toBe(false);
     const port = await server.listen({ port: 0 });
     try {
-      expect(await (await fetch(`http://127.0.0.1:${port}/anything`)).text()).toBe("GET /anything");
+      expect(await (await fetch(`http://127.0.0.1:${port}/anything`)).text()).toBe(
+        "GET /anything",
+      );
     } finally {
       await server.stop();
     }
@@ -149,9 +151,7 @@ describe("Server application surface", () => {
     expect(await ping.text()).toBe("pong");
     expect(ping.headers.get("x-app")).toBe("1");
     expect(
-      await (
-        await server.fetch(new Request("http://localhost/echo", { method: "POST", body: "hi" }))
-      ).text(),
+      await (await server.fetch(new Request("http://localhost/echo", { method: "POST", body: "hi" }))).text(),
     ).toBe("hi");
     expect(await (await server.request("/put", { method: "PUT" })).text()).toBe("put");
     expect(await (await server.request("/del", { method: "DELETE" })).text()).toBe("del");
@@ -284,20 +284,20 @@ describe("ActiveSlot + specificity conformance", () => {
       const base = `http://127.0.0.1:${port}`;
       server.get("/imperative", (c) => c.text("kept"));
       const before = server.stack;
-      server.reload({ timeoutMs: 5000 });
+      await server.reload({ timeoutMs: 5000 });
       expect(server.stack).toBe(before);
       expect(await (await fetch(`${base}/imperative`)).text()).toBe("kept");
-      expect(() => server.reload({ routes: { "/x": new Response("body") } })).toThrow(/factory/);
+      await expect(server.reload({ routes: { "/x": new Response("body") } })).rejects.toThrow(/factory/);
       expect(await (await fetch(`${base}/ping`)).text()).toBe("pong");
       // Concurrent registration + reload (serialized, no lost update).
       server.get("/late", (c) => c.text("late"));
-      server.reload({ timeoutMs: null });
+      await server.reload({ timeoutMs: null });
       expect(await (await fetch(`${base}/late`)).text()).toBe("late");
     } finally {
       await server.stop();
     }
     const direct = new Server(new Stack());
-    expect(() => direct.reload({ timeoutMs: 1 })).toThrow(/overlay config base/);
+    await expect(direct.reload({ timeoutMs: 1 })).rejects.toThrow(/overlay config base/);
   });
 
   test("post-reload registrations and pre-reload Stack handles publish to the listener", async () => {
@@ -313,7 +313,7 @@ describe("ActiveSlot + specificity conformance", () => {
       expect(staleStack).toBeInstanceOf(Stack);
       const staleBase = server.basePath("/v1");
 
-      server.reload({ routes: { "/current": (c) => c.text("current") } });
+      await server.reload({ routes: { "/current": (c) => c.text("current") } });
       server.get("/late", (c) => c.text("late"));
       staleStack
         .get("/from-old-stack", (c) => c.text("old-stack-handle"))
@@ -354,7 +354,7 @@ describe("ActiveSlot + specificity conformance", () => {
       const staleStack = server.stack;
       const staleBase = server.basePath("/v1");
 
-      server.reload({ routes: { "/current": (c) => c.text("current") } });
+      await server.reload({ routes: { "/current": (c) => c.text("current") } });
 
       // Register each non-route kind after reload through a handle captured
       // before reload. These registrations must publish to the listener too.
@@ -389,14 +389,20 @@ describe("ActiveSlot + specificity conformance", () => {
         expect(inProcess.headers.get("x-after-reload")).toBe("middleware");
       }
 
-      for (const request of [fetch(`${base}/missing`), server.request("/missing")]) {
+      for (const request of [
+        fetch(`${base}/missing`),
+        server.request("/missing"),
+      ]) {
         const response = await request;
         expect(response.status).toBe(404);
         expect(await response.text()).toBe("late-not-found");
         expect(response.headers.get("x-after-reload")).toBe("middleware");
       }
 
-      for (const request of [fetch(`${base}/throws`), server.request("/throws")]) {
+      for (const request of [
+        fetch(`${base}/throws`),
+        server.request("/throws"),
+      ]) {
         const response = await request;
         expect(response.status).toBe(500);
         expect(await response.text()).toBe("late-error");
@@ -432,8 +438,12 @@ describe("ActiveSlot + specificity conformance", () => {
       })
       .get((c) => c.text("path-use-kept-route"));
 
-    expect(await (await server.request("/after-global-use")).text()).toBe("global-use-kept-route");
-    expect(await (await server.request("/after-path-use")).text()).toBe("path-use-kept-route");
+    expect(await (await server.request("/after-global-use")).text()).toBe(
+      "global-use-kept-route",
+    );
+    expect(await (await server.request("/after-path-use")).text()).toBe(
+      "path-use-kept-route",
+    );
     expect((await server.request("/middleware-only")).status).toBe(404);
   });
 
@@ -451,7 +461,7 @@ describe("ActiveSlot + specificity conformance", () => {
       },
     });
     const first = server.request("/version");
-    server.reload({ routes: { "/version": (c) => c.text("v2") } });
+    await server.reload({ routes: { "/version": (c) => c.text("v2") } });
     expect(await (await server.request("/version")).text()).toBe("v2");
     release();
     expect(await (await first).text()).toBe("v1");
@@ -483,7 +493,9 @@ describe("ActiveSlot + specificity conformance", () => {
     // proof dispatch did not buffer the whole body first.
     const res = await Promise.race([
       response,
-      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("buffered")), 2000)),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error("buffered")), 2000),
+      ),
     ]);
     expect(await res.text()).toBe("chunk-1");
     controller.close();
@@ -555,57 +567,41 @@ describe("ActiveSlot + specificity conformance", () => {
     }
   });
   test("method allowlist, ctor options, reload host/port, env identity, duplicate last wins", async () => {
-    expect(
-      () => new Server({ routes: { "/x": { fire: (c: any) => c.text("x") } as never } }),
-    ).toThrow(/unknown route method/);
-    expect(
-      () => new Server({ routes: { "/x": { use: (c: any) => c.text("x") } as never } }),
-    ).toThrow(/unknown route method/);
-    const { Stack } = await import("../dist/index.js").then((m) => m.net);
+    expect(() => new Server({ routes: { "/x": { fire: (c: any) => c.text("x") } as never } })).toThrow(/unknown route method/);
+    expect(() => new Server({ routes: { "/x": { use: (c: any) => c.text("x") } as never } })).toThrow(/unknown route method/);
+    const { Stack } = await import("../dist/index.js").then(m => m.net);
     expect(() => new Server(new Stack(), { timeoutMs: 5 })).toThrow(/supplied Stack/);
     const server = new Server({ port: 0, host: "127.0.0.1" });
     server.get("/dup", (c) => c.text("first"));
     server.get("/dup", (c) => c.text("second"));
     expect(await (await server.request("/dup")).text()).toBe("first"); // duplicate: first runs first
     const dupNext = new Server({ port: 0 });
-    dupNext.get("/dup", async (_c, next) => {
-      await next();
-    });
+    dupNext.get("/dup", async (_c, next) => { await next(); });
     dupNext.get("/dup", (c) => c.text("second"));
     expect(await (await dupNext.request("/dup")).text()).toBe("second"); // next() reaches the duplicate
     const fn = () => 42;
     const env = { fn, nested: { n: 1 } };
     let seen: any;
-    server.get("/env", (c) => {
-      seen = c.env;
-      return c.text("ok");
-    });
+    server.get("/env", (c) => { seen = c.env; return c.text("ok"); });
     await server.fetch(new Request("http://x/env"), env);
     expect(seen).toBe(env);
     expect(seen.fn()).toBe(42);
     await server.listen();
     try {
-      expect(() => server.reload({ port: 0 })).not.toThrow();
-      server.reload({ hostname: "127.0.0.1" });
-      server.reload({ host: "127.0.0.1" });
-      server.reload({ timeoutMs: 1000 });
-    } finally {
-      await server.stop();
-    }
+      await server.reload({ port: 0 });
+      await server.reload({ hostname: "127.0.0.1" });
+      await server.reload({ host: "127.0.0.1" });
+      await server.reload({ timeoutMs: 1000 });
+    } finally { await server.stop(); }
     const fixed = new Server({ port: 0, host: "127.0.0.1" });
     const bound = await fixed.listen();
     try {
       // configured 0 allows reload port 0; a fixed-port server rejects it
       expect(bound).toBeGreaterThan(0);
-    } finally {
-      await fixed.stop();
-    }
+    } finally { await fixed.stop(); }
     const fixed2 = new Server({ port: bound, host: "127.0.0.1" });
     await fixed2.listen();
-    try {
-      expect(() => fixed2.reload({ port: 0 })).toThrow(/bound/);
-    } finally {
-      await fixed2.stop();
-    }
+    try { await expect(fixed2.reload({ port: 0 })).rejects.toThrow(/bound/); }
+    finally { await fixed2.stop(); }
   });
 });
