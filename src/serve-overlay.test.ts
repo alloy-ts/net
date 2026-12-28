@@ -177,8 +177,9 @@ describe("Server application surface", () => {
     const server = new Server({ port: 0, host: "127.0.0.1" });
     server.get("/ping", (c) => c.text("pong"));
     let resolved = false;
-    const running = server.start().then(() => {
+    const running = server.start().then((bound) => {
       resolved = true;
+      return bound;
     });
     const port = await server.ready;
     try {
@@ -190,7 +191,7 @@ describe("Server application surface", () => {
     } finally {
       await server.stop();
     }
-    await running;
+    expect(await running).toBe(port);
     expect(resolved).toBe(true);
     expect(server.listening).toBe(false);
   });
@@ -573,7 +574,11 @@ describe("ActiveSlot + specificity conformance", () => {
     const server = new Server({ port: 0, host: "127.0.0.1" });
     server.get("/dup", (c) => c.text("first"));
     server.get("/dup", (c) => c.text("second"));
-    expect(await (await server.request("/dup")).text()).toBe("first"); // duplicate: first registration wins (documented)
+    expect(await (await server.request("/dup")).text()).toBe("first"); // duplicate: first runs first
+    const dupNext = new Server({ port: 0 });
+    dupNext.get("/dup", async (_c, next) => { await next(); });
+    dupNext.get("/dup", (c) => c.text("second"));
+    expect(await (await dupNext.request("/dup")).text()).toBe("second"); // next() reaches the duplicate
     const fn = () => 42;
     const env = { fn, nested: { n: 1 } };
     let seen: any;

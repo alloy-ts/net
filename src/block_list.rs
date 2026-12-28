@@ -90,6 +90,13 @@ fn parse_typed(address: &str, ty: Option<&str>) -> std::result::Result<IpAddr, S
     if ty != "ipv4" && ty != "ipv6" {
         return Err(format!("The property 'type' is invalid. Received '{ty}'"));
     }
+    // Node accepts and drops an IPv6 zone id (`fe80::1%eth0`
+    // normalizes to `fe80::1`); IPv4 with a zone stays invalid.
+    let address = if ty == "ipv6" {
+        address.split('%').next().unwrap_or(address)
+    } else {
+        address
+    };
     let ip: IpAddr = address
         .parse()
         .map_err(|_| "Invalid socket address".to_string())?;
@@ -129,7 +136,7 @@ impl SocketAddress {
     pub fn parse(input: &str) -> Option<Self> {
         if let Some(rest) = input.strip_prefix('[') {
             let (addr, tail) = rest.split_once(']')?;
-            let ip: Ipv6Addr = addr.parse().ok()?;
+            let ip: Ipv6Addr = addr.split('%').next()?.parse().ok()?;
             let port = match tail {
                 "" => 0,
                 _ => tail.strip_prefix(':')?.parse().ok()?,
@@ -138,6 +145,12 @@ impl SocketAddress {
         }
         if let Ok(ip) = input.parse::<IpAddr>() {
             return Some(Self::new(ip, 0, 0));
+        }
+        if input.contains(':')
+            && let Some((addr, _zone)) = input.split_once('%')
+            && let Ok(ip) = addr.parse::<Ipv6Addr>()
+        {
+            return Some(Self::new(IpAddr::V6(ip), 0, 0));
         }
         let (addr, port) = input.rsplit_once(':')?;
         let ip: Ipv4Addr = addr.parse().ok()?;
@@ -357,6 +370,11 @@ impl BlockList {
                 "The argument 'cidr' must contain a prefix length (e.g. \"10.0.0.0/8\"). Received '{cidr}'"
             )
         })?;
+        let addr = if addr.contains(':') {
+            addr.split('%').next().unwrap_or(addr)
+        } else {
+            addr
+        };
         let ip: IpAddr = addr
             .parse()
             .map_err(|_| "Invalid socket address".to_string())?;
@@ -722,6 +740,20 @@ mod tests {
         assert!(list.add_subnet_ip(ip("10.0.0.0"), 33).is_err());
         assert!(list.add_cidr_str("10.0.0.0").is_err());
         assert!(parse_typed("::1", None).is_err());
+        // IPv6 zone ids are accepted and dropped, as in Node.
+        assert_eq!(
+            parse_typed("fe80::1%eth0", Some("ipv6")).unwrap(),
+            ip("fe80::1")
+        );
+        assert!(parse_typed("1.2.3.4%eth0", Some("ipv4")).is_err());
+        assert_eq!(
+            SocketAddress::parse("fe80::1%eth0").unwrap().ip(),
+            ip("fe80::1")
+        );
+        assert_eq!(
+            SocketAddress::parse("[fe80::1%eth0]:1234").unwrap().ip(),
+            ip("fe80::1")
+        );
         list.add_ip(ip("10.0.0.5"));
         list.add_ip(ip("10.0.0.5"));
         assert_eq!(list.rule_count(), 1);

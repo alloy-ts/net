@@ -269,6 +269,10 @@ pub struct ListenerConfig {
     pub configured_port: u16,
     pub bound_port: Option<u16>,
     pub state: LifecycleState,
+    /// An address-setting reload is between validation and publish.
+    /// Bind must not start meanwhile: it would bind the old address
+    /// while reload publishes the new metadata.
+    pub address_reload_pending: bool,
 }
 
 impl ListenerConfig {
@@ -278,6 +282,7 @@ impl ListenerConfig {
             configured_port,
             bound_port: None,
             state: LifecycleState::Idle,
+            address_reload_pending: false,
         }
     }
 
@@ -367,28 +372,46 @@ impl<E, C> CoreServer<E, C> {
         Err: From<ReloadError>,
         F: FnOnce(&Generation<E, C>) -> Result<(Stack<E>, Option<Arc<C>>), Err>,
     {
-        let snapshot = self.listener_snapshot();
-        if matches!(
-            snapshot.state,
-            LifecycleState::Binding | LifecycleState::Stopping
-        ) {
-            return Err(ReloadError::TransitionInProgress.into());
-        }
-        let next_listener =
-            Self::validate_address_patch(&snapshot, host, port).map_err(Err::from)?;
-        let version = self.slot.transact(build)?;
-        // Publish succeeded: store pre-bind address updates. Bound
-        // values are unchanged by validation, so this cannot move a
-        // live listener.
+        // Reserve address-setting reloads under the lifecycle lock so
+        // a bind transition cannot interleave between validation and
+        // metadata publish. Compilation still runs lock-free; bind
+        // rejects while the reservation is held (see native start).
+        let address_patch = matches!(host, PatchField::Set(_))
+            || matches!(port, PatchField::Set(_));
+        let next_listener = {
+            let mut guard = self
+                .lifecycle
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if matches!(
+                guard.state,
+                LifecycleState::Binding | LifecycleState::Stopping
+            ) || (address_patch && guard.address_reload_pending)
+            {
+                return Err(ReloadError::TransitionInProgress.into());
+            }
+            let next = Self::validate_address_patch(&guard, host, port).map_err(Err::from)?;
+            if address_patch {
+                guard.address_reload_pending = true;
+            }
+            next
+        };
+        let result = self.slot.transact(build);
+        // Publish metadata and release the reservation atomically.
+        // Bound values are unchanged by validation, so this cannot
+        // move a live listener; on build failure nothing changes.
         let mut guard = self
             .lifecycle
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if guard.bound_port.is_none() {
+        if result.is_ok() && guard.bound_port.is_none() {
             guard.host = next_listener.host;
             guard.configured_port = next_listener.configured_port;
         }
-        Ok(version)
+        if address_patch {
+            guard.address_reload_pending = false;
+        }
+        result
     }
 }
 
@@ -428,6 +451,51 @@ mod tests {
         versions.sort_unstable();
         assert_eq!(versions, (1..=8).collect::<Vec<_>>());
         assert_eq!(slot.load().generation().config.as_ref().unwrap().len(), 8);
+    }
+
+    #[test]
+    fn address_reload_reserves_against_bind_and_reload() {
+        let core = Arc::new(CoreServer::<(), ()>::new(
+            text_stack("v0"),
+            Some(Arc::new(())),
+            "127.0.0.1",
+            3000,
+        ));
+        let seen = core.clone();
+        let version = core
+            .reload::<ReloadError, _>(
+                &PatchField::Set("127.0.0.2".to_string()),
+                &PatchField::Set(3001),
+                |_generation| {
+                    // Mid-transaction the reservation is visible, so a
+                    // bind (native start checks it) and a second
+                    // address reload both refuse instead of racing.
+                    assert!(seen.listener_snapshot().address_reload_pending);
+                    let second = seen.reload::<ReloadError, _>(
+                        &PatchField::Set("127.0.0.3".to_string()),
+                        &PatchField::Keep,
+                        |_g| Ok((text_stack("bad"), Some(Arc::new(())))),
+                    );
+                    assert_eq!(second, Err(ReloadError::TransitionInProgress));
+                    Ok((text_stack("v1"), Some(Arc::new(()))))
+                },
+            )
+            .unwrap();
+        assert_eq!(version, 1);
+        let snapshot = core.listener_snapshot();
+        assert!(!snapshot.address_reload_pending);
+        assert_eq!(snapshot.host, "127.0.0.2");
+        assert_eq!(snapshot.configured_port, 3001);
+        // A failed build releases the reservation and keeps metadata.
+        let failed = core.reload::<ReloadError, _>(
+            &PatchField::Set("127.0.0.4".to_string()),
+            &PatchField::Keep,
+            |_g| Err(ReloadError::Invalid("bad".into())),
+        );
+        assert!(failed.is_err());
+        let snapshot = core.listener_snapshot();
+        assert!(!snapshot.address_reload_pending);
+        assert_eq!(snapshot.host, "127.0.0.2");
     }
 
     #[tokio::test]

@@ -70,6 +70,13 @@ function generatedDeclarationAssertions(): void {
   // The public Response facade is still constructible.
   new Response("ok");
 
+  // Raw native Server.start resolves the bound port at bind; the
+  // overlay Server.start override blocks, then resolves the port.
+  const nativeStart: Promise<number> = new native.net.Server(new Stack()).start();
+  void nativeStart;
+  const overlayStart: Promise<number> = new Server({ port: 0 }).start();
+  void overlayStart;
+
   // -------------------------------------------------------------------------
   // Negative assertions. Each `@ts-expect-error` must stay *used*: if a member
   // regressed to `any`/`unknown`, the directive would be unused and tsc would

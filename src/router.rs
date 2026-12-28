@@ -65,6 +65,29 @@ pub fn specificity(pattern: &str) -> Vec<u8> {
         .collect()
 }
 
+/// Segment-wise specificity order. When one pattern is a prefix of
+/// the other, a trailing wildcard/rest keeps consuming path segments
+/// at its own rank (so `/u/*/card` beats `/u/*` for `/u/x/card`),
+/// while an exact end beats a trailing optional segment.
+pub fn cmp_specificity(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    fn rank(pattern: &[u8], index: usize) -> i16 {
+        match pattern.get(index) {
+            Some(rank) => i16::from(*rank),
+            None => match pattern.last() {
+                Some(4 | 5) => i16::from(pattern[pattern.len() - 1]),
+                _ => -1,
+            },
+        }
+    }
+    for index in 0..a.len().max(b.len()) {
+        match rank(a, index).cmp(&rank(b, index)) {
+            std::cmp::Ordering::Equal => {}
+            order => return order,
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
 pub trait Router<T> {
     fn name(&self) -> &'static str;
     fn add(&mut self, method: &str, path: &str, handler: T) -> Result<(), UnsupportedPath>;
@@ -155,8 +178,7 @@ impl<T: Clone> Router<T> for RegExpRouter<T> {
             });
         }
         matched.sort_by(|a, b| {
-            a.specificity
-                .cmp(&b.specificity)
+            cmp_specificity(&a.specificity, &b.specificity)
                 .then(a.index.cmp(&b.index))
         });
         matched
@@ -260,8 +282,7 @@ impl<T: Clone> Router<T> for TrieRouter<T> {
             })
             .collect();
         matched.sort_by(|a, b| {
-            a.specificity
-                .cmp(&b.specificity)
+            cmp_specificity(&a.specificity, &b.specificity)
                 .then(a.index.cmp(&b.index))
         });
         matched
@@ -1053,6 +1074,24 @@ mod tests {
             router.match_route("GET", "/a/fixed/fixed")[0].handler,
             "static-first"
         );
+        // A wildcard keeps consuming at its rank: a static segment
+        // after a wildcard beats the bare wildcard prefix.
+        let mut router = SmartRouter::default();
+        router.add("GET", "/u/*", "wild").unwrap();
+        router.add("GET", "/u/*/card", "wild-card").unwrap();
+        assert_eq!(
+            router
+                .match_route("GET", "/u/x/card")
+                .iter()
+                .map(|route| route.handler)
+                .collect::<Vec<_>>(),
+            ["wild-card", "wild"]
+        );
+        // An exact end still beats a trailing optional segment.
+        let mut router = SmartRouter::default();
+        router.add("GET", "/u/:opt?", "optional").unwrap();
+        router.add("GET", "/u", "exact").unwrap();
+        assert_eq!(router.match_route("GET", "/u")[0].handler, "exact");
         // match_all sees every method for 405/Allow.
         let mut router = SmartRouter::default();
         router.add("GET", "/x", "get").unwrap();

@@ -1147,10 +1147,9 @@ impl Server {
         self.view.inner.listening.load(Ordering::SeqCst)
     }
 
-    // Declared Promise<void>: the exported Server's start() blocks
-    // until stopped. The native promise resolves with the bound
-    // port, which the overlay glue uses for `ready`/`listen()`.
-    #[napi(ts_return_type = "Promise<void>")]
+    // Native start resolves with the bound port once listening;
+    // the overlay Server overrides it with a blocking Promise<void>.
+    #[napi(ts_return_type = "Promise<number>")]
     pub fn start<'env>(&self, env: &'env Env) -> Result<PromiseRaw<'env, u16>> {
         if self
             .view

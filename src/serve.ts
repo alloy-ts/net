@@ -433,7 +433,7 @@ export class Server extends NativeServer {
     if (this.#starting !== undefined) return this.#starting;
     if (this.#readySettled) this.#newReady();
     this.#state = "binding";
-    const starting = super.start() as unknown as Promise<number>;
+    const starting = super.start();
     this.#starting = starting;
     starting.then(
       (port) => {
@@ -454,12 +454,13 @@ export class Server extends NativeServer {
 
   /**
    * Start serving, manually and blocking: binds, then resolves
-   * only when stopped, or rejects if binding fails. A second
+   * with the bound port only when stopped, or rejects if binding
+   * fails. (The raw native start resolves the port at bind.) A second
    * concurrent start rejects; start after listen adopts the
    * listener and blocks; start during stopping waits, then binds
    * a fresh listener generation.
    */
-  override async start(): Promise<void> {
+  override async start(): Promise<number> {
     if (this.#stopped !== undefined) {
       throw new Error("server already started");
     }
@@ -472,13 +473,17 @@ export class Server extends NativeServer {
       resolve = res;
     });
     this.#stopped = { promise, resolve };
+    let bound = this.port;
     try {
-      if (this.#state === "idle" || this.#state === "binding") await this.#begin();
+      if (this.#state === "idle" || this.#state === "binding") {
+        bound = await this.#begin();
+      }
     } catch (error) {
       this.#stopped = undefined;
       throw error;
     }
     await promise;
+    return bound;
   }
 
   /** Stop listening; drains in-flight, resolves blocking start.

@@ -71,3 +71,11 @@ describe("Rust-defined Web subclasses", () => {
     expect(Object.getPrototypeOf(File)).toBe(globalThis.File);
   });
 });
+
+describe("malformed byte views", () => {
+  test("File.write rejects a view outside its backing buffer", () => {
+    const file = new File("./package.json");
+    const view = { buffer: new ArrayBuffer(4), byteOffset: 3, byteLength: 10 };
+    expect(() => file.write(view as never)).toThrow(/outside its backing ArrayBuffer/);
+  });
+});

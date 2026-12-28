@@ -57,6 +57,14 @@ test("SocketAddress defaults, parse, validation", () => {
   expect(SocketAddress.parse("1.2.3.4:1234")?.port).toBe(1234);
   expect(SocketAddress.parse("[1::1]:1234")?.address).toBe("1::1");
   expect(SocketAddress.parse("bogus")).toBeUndefined();
+  // Node accepts and drops an IPv6 zone id.
+  expect(new SocketAddress({ address: "fe80::1%eth0", family: "ipv6" }).address).toBe("fe80::1");
+  expect(SocketAddress.parse("fe80::1%eth0")?.address).toBe("fe80::1");
+  expect(SocketAddress.parse("[fe80::1%eth0]:1234")?.port).toBe(1234);
+  const zoned = new BlockList();
+  zoned.addAddress("fe80::1%eth0", "ipv6");
+  expect(zoned.check("fe80::1", "ipv6")).toBe(true);
+  expect(zoned.check("fe80::1%eth0", "ipv6")).toBe(true);
   expect(() => new SocketAddress({ address: "::1" })).toThrow(/Invalid socket address/);
   expect(() => new SocketAddress({ port: 70000 })).toThrow(/65536/);
   const blockList = new BlockList();

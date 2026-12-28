@@ -191,8 +191,10 @@ Semantics:
   cannot change (`port: 0` keeps the bound ephemeral port);
   pre-bind Set updates the configured bind. A bad patch leaves
   the old generation serving. Direct-stack servers throw on
-  reload: no overlay base to merge against. `server.stack` is
-  the current snapshot; its identity changes on reload.
+  reload: no overlay base to merge against. `server.stack` is a
+  stable delegating handle: its identity survives reload, and
+  registrations through a captured handle always target the
+  latest generation.
 - Also on the namespace: `net.serve`, `net.Server`.
   `compileServeOptions(options)` exposes the compiled stack.
 
@@ -281,4 +283,4 @@ ordinary `axum::Router`. A Rust host can pass it to
 `Stack::start_with_mcp(...)`. The JavaScript `Stack.start()`
 call does not install MCP routes.
 
-Duplicate routes: for the same pattern shape and method, the first registration wins; later duplicates are unreachable. Register a different pattern or reload with a replacement table to change a handler.
+Duplicate routes: for the same pattern shape and method, the first registration runs first; a later duplicate is reached only if the earlier handler calls `next()`. Register a different pattern or reload with a replacement table to change a handler outright.

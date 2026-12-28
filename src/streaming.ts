@@ -62,6 +62,11 @@ export function streamSSE(
     wake?.();
   };
   let inFlight: Promise<void> = Promise.resolve();
+  // Encoded frames held by this producer: one queued for the reader
+  // plus one waiting for capacity. Further unawaited writes reject
+  // instead of growing pending frames without bound; await each
+  // write to apply backpressure.
+  let pendingWrites = 0;
   const aborter = new AbortController();
 
   const body = new ReadableStream<Uint8Array>(
@@ -101,6 +106,14 @@ export function streamSSE(
     if (cancelled || closing) {
       return observeWrite(Promise.reject(new Error("SSE stream is closed")));
     }
+    if (pendingWrites >= 2) {
+      return observeWrite(
+        Promise.reject(
+          new Error("too many pending SSE writes; await writeSSE/heartbeat"),
+        ),
+      );
+    }
+    pendingWrites += 1;
     let bytes: Uint8Array;
     try {
       bytes = encode();
@@ -108,6 +121,7 @@ export function streamSSE(
         throw new RangeError("SSE frame exceeds MAX_SSE_FRAME_BYTES");
       }
     } catch (error) {
+      pendingWrites -= 1;
       return observeWrite(Promise.reject(error));
     }
     const run = async (): Promise<void> => {
@@ -121,8 +135,13 @@ export function streamSSE(
       if (cancelled || !controller) throw new Error("SSE stream is closed");
       controller.enqueue(bytes);
     };
-    inFlight = inFlight.then(run, run);
-    return observeWrite(inFlight);
+    const mine = inFlight.then(run, run);
+    inFlight = mine;
+    void mine.then(
+      () => { pendingWrites -= 1; },
+      () => { pendingWrites -= 1; },
+    );
+    return observeWrite(mine);
   };
 
   const close = (): void => {

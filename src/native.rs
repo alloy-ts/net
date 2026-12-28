@@ -200,8 +200,7 @@ impl<E: Send + Sync + 'static> Server<E> {
         &self,
         shutdown: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> std::io::Result<()> {
-        let snapshot = self.core.listener_snapshot();
-        {
+        let snapshot = {
             let mut guard = self
                 .core
                 .lifecycle
@@ -213,8 +212,15 @@ impl<E: Send + Sync + 'static> Server<E> {
                     "server already started",
                 ));
             }
+            if guard.address_reload_pending {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "reload in progress; retry start",
+                ));
+            }
             guard.state = LifecycleState::Binding;
-        }
+            guard.clone()
+        };
         let listener =
             match tokio::net::TcpListener::bind((snapshot.host.as_str(), snapshot.configured_port))
                 .await

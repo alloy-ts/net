@@ -199,8 +199,18 @@ impl Socket {
 
         let (rh, wh) = stream.into_split();
         let mut r_lock = self.read_half.lock().await;
-        *r_lock = Some(rh);
         let mut w_lock = self.write_half.lock().await;
+        // destroy() may have completed between the check above and
+        // lock acquisition (it takes these same locks); never install
+        // halves on a destroyed socket.
+        if self.destroyed.load(Ordering::SeqCst)
+            || self.generation.load(Ordering::SeqCst) != generation
+        {
+            drop(rh);
+            drop(wh);
+            return Err(napi::Error::from_reason("socket is destroyed"));
+        }
+        *r_lock = Some(rh);
         *w_lock = Some(wh);
         Ok(())
     }
