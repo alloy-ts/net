@@ -2866,7 +2866,6 @@ fn error_wire(message: &str) -> Wire {
         headers: vec![("content-type".into(), "text/plain; charset=UTF-8".into())],
         body: net::Body::from(message.as_bytes().to_vec()),
         head: false,
-        head_content_length: None,
         execution: None,
     }
 }
@@ -2878,7 +2877,6 @@ fn timeout_wire(head: bool) -> Wire {
         headers: response.headers,
         body: response.body,
         head,
-        head_content_length: None,
         execution: None,
     }
 }
