@@ -5,18 +5,18 @@
 //! transactions serialized by one gate; request dispatch never takes
 //! that gate, only a brief read lock to clone the generation `Arc`.
 //!
-//! Lock order, never held across `.await`:
-//! lifecycle -> reload_gate -> current. Reload snapshots the listener
-//! binding and releases the lifecycle lock before compiling, so a
-//! slow compile blocks neither bind/stop nor dispatch. The retired
-//! generation is dropped outside every lock.
+//! Lock order: reload_queue -> lifecycle -> current. The queue mutex is
+//! held only to assign/advance tickets and while waiting; it is released
+//! during compilation so lifecycle notifications are never blocked by a
+//! slow build. Dispatch only takes a brief read lock to clone the current
+//! generation. The retired generation is dropped outside every lock.
 //!
 //! Zero new dependencies: `std::sync` only, wasm32-clean.
 
 use std::fmt;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 use std::task::{Context as TaskContext, Poll};
 
 use bytes::Bytes;
@@ -57,14 +57,8 @@ impl<T> PatchField<T> {
 pub enum ReloadError {
     /// Direct-stack server: no config snapshot to merge against.
     NoOverlayBase,
-    PortChangeUnsupported {
-        current: u16,
-        requested: u16,
-    },
-    HostChangeUnsupported {
-        current: String,
-        requested: String,
-    },
+    PortChangeUnsupported { current: u16, requested: u16 },
+    HostChangeUnsupported { current: String, requested: String },
     CannotClearAddress(&'static str),
     TransitionInProgress,
     Invalid(String),
@@ -74,28 +68,19 @@ impl fmt::Display for ReloadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ReloadError::NoOverlayBase => {
-                write!(
-                    f,
-                    "reload needs an overlay config base; direct-stack server has none"
-                )
+                write!(f, "reload needs an overlay config base; direct-stack server has none")
             }
             ReloadError::PortChangeUnsupported { current, requested } => {
-                write!(
-                    f,
-                    "reload cannot change bound port {current} to {requested}"
-                )
+                write!(f, "reload cannot change bound port {current} to {requested}")
             }
             ReloadError::HostChangeUnsupported { current, requested } => {
-                write!(
-                    f,
-                    "reload cannot change bound host {current} to {requested}"
-                )
+                write!(f, "reload cannot change bound host {current} to {requested}")
             }
             ReloadError::CannotClearAddress(field) => {
                 write!(f, "reload cannot clear {field}")
             }
             ReloadError::TransitionInProgress => {
-                write!(f, "reload during bind/stop transition")
+                write!(f, "reload or listener transition already in progress")
             }
             ReloadError::Invalid(message) => write!(f, "{message}"),
         }
@@ -160,7 +145,10 @@ impl<E, C> GuardedBody<E, C> {
 impl<E, C> Stream for GuardedBody<E, C> {
     type Item = Result<Bytes, StreamError>;
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<Self::Item>> {
         self.inner.as_mut().poll_next(cx)
     }
 }
@@ -239,7 +227,10 @@ impl<E, C> ActiveSlot<E, C> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let next = Arc::new(Generation { id, stack, config });
         let retired = {
-            let mut guard = self.current.write().unwrap_or_else(PoisonError::into_inner);
+            let mut guard = self
+                .current
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
             std::mem::replace(&mut *guard, next)
         };
         drop(current);
@@ -278,9 +269,8 @@ pub struct ListenerConfig {
     pub configured_port: u16,
     pub bound_port: Option<u16>,
     pub state: LifecycleState,
-    /// An address-setting reload is between validation and publish.
-    /// Bind must not start meanwhile: it would bind the old address
-    /// while reload publishes the new metadata.
+    /// A reload is between validation and publish. Bind must not start
+    /// meanwhile: it could capture listener metadata before publication.
     pub address_reload_pending: bool,
 }
 
@@ -302,21 +292,33 @@ impl ListenerConfig {
 
 /// Server core: ActiveSlot plus listener lifecycle. Adapters own the
 /// socket; this owns generation publication and binding rules.
+struct ReloadQueue {
+    next_ticket: u64,
+    serving_ticket: u64,
+    /// True while a ticket is compiling/publishing. New reload calls fail
+    /// fast during this window: waiting from a worker joined by the build
+    /// closure would otherwise deadlock the active ticket.
+    build_in_progress: bool,
+}
+
 pub struct CoreServer<E, C = ()> {
     pub slot: Arc<ActiveSlot<E, C>>,
     pub lifecycle: Mutex<ListenerConfig>,
+    reload_queue: Mutex<ReloadQueue>,
+    reload_ready: Condvar,
 }
 
 impl<E, C> CoreServer<E, C> {
-    pub fn new(
-        stack: Stack<E>,
-        config: Option<Arc<C>>,
-        host: impl Into<String>,
-        port: u16,
-    ) -> Self {
+    pub fn new(stack: Stack<E>, config: Option<Arc<C>>, host: impl Into<String>, port: u16) -> Self {
         Self {
             slot: Arc::new(ActiveSlot::new(stack, config)),
             lifecycle: Mutex::new(ListenerConfig::new(host, port)),
+            reload_queue: Mutex::new(ReloadQueue {
+                next_ticket: 0,
+                serving_ticket: 0,
+                build_in_progress: false,
+            }),
+            reload_ready: Condvar::new(),
         }
     }
 
@@ -325,6 +327,11 @@ impl<E, C> CoreServer<E, C> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    pub(crate) fn notify_reload_waiters(&self) {
+        let _queue = self.reload_queue.lock().unwrap_or_else(PoisonError::into_inner);
+        self.reload_ready.notify_all();
     }
 
     /// Validate a host/port patch against the binding. Pre-bind, Set
@@ -342,7 +349,9 @@ impl<E, C> CoreServer<E, C> {
             PatchField::Keep => {}
             PatchField::Clear => return Err(ReloadError::CannotClearAddress("host")),
             PatchField::Set(value) => {
-                if snapshot.bound_port.is_some() && !value.eq_ignore_ascii_case(&snapshot.host) {
+                if snapshot.bound_port.is_some()
+                    && !value.eq_ignore_ascii_case(&snapshot.host)
+                {
                     return Err(ReloadError::HostChangeUnsupported {
                         current: snapshot.host.clone(),
                         requested: value.clone(),
@@ -370,10 +379,12 @@ impl<E, C> CoreServer<E, C> {
         Ok(next)
     }
 
-    /// Reload transaction with address validation. The lifecycle
-    /// snapshot is taken and released before the gate/compile, so
-    /// compilation never blocks bind/stop; a transition in progress
-    /// rejects instead of racing the binding.
+    /// Reload transaction with address validation. Calls are ticketed
+    /// in arrival order and wait through Binding/Stopping transitions.
+    /// Once compilation starts, new calls fail fast with TransitionInProgress
+    /// rather than queueing behind the active build (which could deadlock if
+    /// that build synchronously waits for a worker attempting another reload).
+    /// A reservation prevents a new bind from starting during publication.
     pub fn reload<Err, F>(
         &self,
         host: &PatchField<String>,
@@ -384,13 +395,31 @@ impl<E, C> CoreServer<E, C> {
         Err: From<ReloadError>,
         F: FnOnce(&Generation<E, C>) -> Result<(Stack<E>, Option<Arc<C>>), Err>,
     {
-        // Reserve address-setting reloads under the lifecycle lock so
-        // a bind transition cannot interleave between validation and
-        // metadata publish. Compilation still runs lock-free; bind
-        // rejects while the reservation is held (see native start).
-        let address_patch =
-            matches!(host, PatchField::Set(_)) || matches!(port, PatchField::Set(_));
-        let next_listener = {
+        let mut queue = self
+            .reload_queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // Do not enqueue while another ticket is compiling. In particular,
+        // a build closure may synchronously join a worker that attempts a
+        // nested reload; queuing that worker behind this ticket deadlocks.
+        // Calls already queued during bind/stop transitions retain FIFO order.
+        if queue.build_in_progress {
+            return Err(Err::from(ReloadError::TransitionInProgress));
+        }
+        let ticket = queue.next_ticket;
+        queue.next_ticket = queue.next_ticket.wrapping_add(1);
+
+        // A ticket owns the reload turn, but the queue mutex is released
+        // while the generation is compiled so lifecycle notifications and
+        // later ticket assignment are not blocked by a slow build.
+        let next_listener = loop {
+            while queue.serving_ticket != ticket {
+                queue = self
+                    .reload_ready
+                    .wait(queue)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+
             let mut guard = self
                 .lifecycle
                 .lock()
@@ -398,23 +427,38 @@ impl<E, C> CoreServer<E, C> {
             if matches!(
                 guard.state,
                 LifecycleState::Binding | LifecycleState::Stopping
-            ) || (address_patch && guard.address_reload_pending)
+            ) || guard.address_reload_pending
             {
-                return Err(ReloadError::TransitionInProgress.into());
+                drop(guard);
+                queue = self
+                    .reload_ready
+                    .wait(queue)
+                    .unwrap_or_else(PoisonError::into_inner);
+                continue;
             }
-            let next = Self::validate_address_patch(&guard, host, port).map_err(Err::from)?;
-            if address_patch {
-                guard.address_reload_pending = true;
+
+            match Self::validate_address_patch(&guard, host, port) {
+                Ok(next) => {
+                    guard.address_reload_pending = true;
+                    queue.build_in_progress = true;
+                    drop(guard);
+                    drop(queue);
+                    break next;
+                }
+                Err(error) => {
+                    drop(guard);
+                    queue.serving_ticket = queue.serving_ticket.wrapping_add(1);
+                    self.reload_ready.notify_all();
+                    return Err(Err::from(error));
+                }
             }
-            next
         };
-        // A panicking build must not strand the reservation: catch,
-        // release below, then resume the panic unchanged.
-        let result =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.slot.transact(build)));
-        // Publish metadata and release the reservation atomically.
-        // Bound values are unchanged by validation, so this cannot
-        // move a live listener; on build failure nothing changes.
+
+        // A panicking build must release the lifecycle reservation and
+        // advance the ticket before the panic is resumed.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.slot.transact(build)
+        }));
         let mut guard = self
             .lifecycle
             .lock()
@@ -423,10 +467,17 @@ impl<E, C> CoreServer<E, C> {
             guard.host = next_listener.host;
             guard.configured_port = next_listener.configured_port;
         }
-        if address_patch {
-            guard.address_reload_pending = false;
-        }
+        guard.address_reload_pending = false;
         drop(guard);
+
+        let mut queue = self
+            .reload_queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        queue.build_in_progress = false;
+        queue.serving_ticket = queue.serving_ticket.wrapping_add(1);
+        self.reload_ready.notify_all();
+        drop(queue);
         match result {
             Ok(result) => result,
             Err(payload) => std::panic::resume_unwind(payload),
@@ -473,7 +524,7 @@ mod tests {
     }
 
     #[test]
-    fn address_reload_reserves_against_bind_and_reload() {
+    fn address_reload_reserves_against_bind() {
         let core = Arc::new(CoreServer::<(), ()>::new(
             text_stack("v0"),
             Some(Arc::new(())),
@@ -487,15 +538,8 @@ mod tests {
                 &PatchField::Set(3001),
                 |_generation| {
                     // Mid-transaction the reservation is visible, so a
-                    // bind (native start checks it) and a second
-                    // address reload both refuse instead of racing.
+                    // bind cannot start while the new generation compiles.
                     assert!(seen.listener_snapshot().address_reload_pending);
-                    let second = seen.reload::<ReloadError, _>(
-                        &PatchField::Set("127.0.0.3".to_string()),
-                        &PatchField::Keep,
-                        |_g| Ok((text_stack("bad"), Some(Arc::new(())))),
-                    );
-                    assert_eq!(second, Err(ReloadError::TransitionInProgress));
                     Ok((text_stack("v1"), Some(Arc::new(()))))
                 },
             )
@@ -520,7 +564,9 @@ mod tests {
             core.reload::<ReloadError, _>(
                 &PatchField::Set("127.0.0.5".to_string()),
                 &PatchField::Keep,
-                |_g| -> Result<(Stack<()>, Option<Arc<()>>), ReloadError> { panic!("build boom") },
+                |_g| -> Result<(Stack<()>, Option<Arc<()>>), ReloadError> {
+                    panic!("build boom")
+                },
             )
         }));
         assert!(panicked.is_err());
@@ -529,17 +575,170 @@ mod tests {
         assert_eq!(snapshot.host, "127.0.0.2");
     }
 
+    #[test]
+    fn reload_releases_queue_mutex_while_compiling() {
+        let core = Arc::new(CoreServer::<(), ()>::new(
+            text_stack("old"),
+            Some(Arc::new(())),
+            "127.0.0.1",
+            3000,
+        ));
+        let observed_core = core.clone();
+        let observed = core.reload::<ReloadError, _>(
+            &PatchField::Keep,
+            &PatchField::Keep,
+            move |_generation| {
+                assert!(
+                    observed_core.reload_queue.try_lock().is_ok(),
+                    "reload queue mutex must not be held during compilation",
+                );
+                Ok((text_stack("new"), Some(Arc::new(()))))
+            },
+        );
+        assert_eq!(observed, Ok(1));
+    }
+
+    #[test]
+    fn reentrant_reload_on_build_thread_fails_without_deadlocking() {
+        let core = CoreServer::<(), ()>::new(
+            text_stack("old"),
+            Some(Arc::new(())),
+            "127.0.0.1",
+            3000,
+        );
+        let nested_core = Arc::new(core);
+        let outer_core = nested_core.clone();
+        let result = outer_core.reload::<ReloadError, _>(
+            &PatchField::Keep,
+            &PatchField::Keep,
+            move |_generation| {
+                let nested = nested_core.reload::<ReloadError, _>(
+                    &PatchField::Keep,
+                    &PatchField::Keep,
+                    |_generation| Ok((text_stack("nested"), Some(Arc::new(())))),
+                );
+                assert_eq!(nested, Err(ReloadError::TransitionInProgress));
+                Ok((text_stack("outer"), Some(Arc::new(()))))
+            },
+        );
+        assert_eq!(result, Ok(1));
+        assert_eq!(outer_core.slot.version(), 1);
+    }
+
+    #[test]
+    fn cross_thread_reentrant_reload_fails_without_deadlocking() {
+        let core = Arc::new(CoreServer::<(), ()>::new(
+            text_stack("old"),
+            Some(Arc::new(())),
+            "127.0.0.1",
+            3000,
+        ));
+        let build_core = core.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut nested_result = None;
+        let result = core.reload::<ReloadError, _>(
+            &PatchField::Keep,
+            &PatchField::Keep,
+            |_generation| {
+                let worker_core = build_core.clone();
+                let worker_tx = tx.clone();
+                std::thread::spawn(move || {
+                    let nested = worker_core.reload::<ReloadError, _>(
+                        &PatchField::Keep,
+                        &PatchField::Keep,
+                        |_generation| Ok((text_stack("nested"), Some(Arc::new(())))),
+                    );
+                    let _ = worker_tx.send(nested);
+                });
+                // A bounded wait makes this a regression test rather than a
+                // test-suite hang if a future change reintroduces the deadlock.
+                nested_result = rx.recv_timeout(std::time::Duration::from_millis(250)).ok();
+                Ok((text_stack("outer"), Some(Arc::new(()))))
+            },
+        );
+        if nested_result.is_none() {
+            // If the nested call was incorrectly queued, the outer build has
+            // now released its ticket and the worker can finish; observe its
+            // wrong success result without leaving a blocked test thread.
+            nested_result = Some(
+                rx.recv_timeout(std::time::Duration::from_secs(2))
+                    .expect("nested worker should finish after the outer ticket advances"),
+            );
+        }
+        assert_eq!(nested_result, Some(Err(ReloadError::TransitionInProgress)));
+        assert_eq!(result, Ok(1));
+        assert_eq!(core.slot.version(), 1);
+    }
+
+    #[test]
+    fn reload_waits_for_binding_and_stopping_and_runs_in_fifo_order() {
+        for transition in [LifecycleState::Binding, LifecycleState::Stopping] {
+            let core = Arc::new(CoreServer::<(), ()>::new(
+                text_stack("old"),
+                Some(Arc::new(())),
+                "127.0.0.1",
+                3000,
+            ));
+            core.lifecycle.lock().unwrap().state = transition;
+            let order = Arc::new(Mutex::new(Vec::new()));
+
+            let first_core = core.clone();
+            let first_order = order.clone();
+            let first = std::thread::spawn(move || {
+                first_core.reload::<ReloadError, _>(
+                    &PatchField::Keep,
+                    &PatchField::Keep,
+                    |_generation| {
+                        first_order.lock().unwrap().push("first");
+                        Ok((text_stack("first"), Some(Arc::new(()))))
+                    },
+                ).unwrap()
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while core.reload_queue.lock().unwrap().next_ticket != 1
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert_eq!(core.reload_queue.lock().unwrap().next_ticket, 1);
+
+            let second_core = core.clone();
+            let second_order = order.clone();
+            let second = std::thread::spawn(move || {
+                second_core.reload::<ReloadError, _>(
+                    &PatchField::Keep,
+                    &PatchField::Keep,
+                    |_generation| {
+                        second_order.lock().unwrap().push("second");
+                        Ok((text_stack("second"), Some(Arc::new(()))))
+                    },
+                ).unwrap()
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while core.reload_queue.lock().unwrap().next_ticket != 2
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert_eq!(core.reload_queue.lock().unwrap().next_ticket, 2);
+            assert!(order.lock().unwrap().is_empty());
+
+            core.lifecycle.lock().unwrap().state = LifecycleState::Idle;
+            core.notify_reload_waiters();
+            assert_eq!(first.join().unwrap(), 1);
+            assert_eq!(second.join().unwrap(), 2);
+            assert_eq!(*order.lock().unwrap(), ["first", "second"]);
+            assert_eq!(core.slot.version(), 2);
+        }
+    }
+
     #[tokio::test]
     async fn failed_reload_keeps_live_generation() {
         let slot = ActiveSlot::<(), ()>::new(text_stack("old"), Some(Arc::new(())));
-        let result = slot.transact(|_gen| {
-            Err::<(Stack<()>, Option<Arc<()>>), _>(ReloadError::Invalid("bad".into()))
-        });
+        let result = slot.transact(|_gen| Err::<(Stack<()>, Option<Arc<()>>), _>(ReloadError::Invalid("bad".into())));
         assert!(result.is_err());
         assert_eq!(slot.version(), 0);
-        let res = slot
-            .dispatch(Request::new("GET", "/ping"), Arc::new(()))
-            .await;
+        let res = slot.dispatch(Request::new("GET", "/ping"), Arc::new(())).await;
         assert_eq!(res.text(), "old");
     }
 
@@ -559,20 +758,16 @@ mod tests {
             async move {
                 let guard = Guard(flag);
                 let stream = futures_util::stream::unfold(Some(guard), |state| async move {
-                    state.map(|guard| {
-                        (Ok(Bytes::from("chunk")), {
-                            drop(guard);
-                            None
-                        })
-                    })
+                    state.map(|guard| (Ok(Bytes::from("chunk")), {
+                        drop(guard);
+                        None
+                    }))
                 });
                 Ok(c.stream(Box::pin(stream), "text/plain"))
             }
         });
         let slot = ActiveSlot::<(), ()>::new(stack.snapshot(), Some(Arc::new(())));
-        let res = slot
-            .dispatch(Request::new("GET", "/stream"), Arc::new(()))
-            .await;
+        let res = slot.dispatch(Request::new("GET", "/stream"), Arc::new(())).await;
         // Publish a new generation while the body is unread.
         slot.transact(|_gen| Ok::<_, ReloadError>((text_stack("new"), Some(Arc::new(())))))
             .unwrap();
@@ -597,37 +792,29 @@ mod tests {
         snap.bound_port = Some(54321);
         snap.state = LifecycleState::Listening;
         // Port 0 keeps bound; equal port/host keep; changes throw.
-        assert!(
-            CoreServer::<(), ()>::validate_address_patch(
-                &snap,
-                &PatchField::Keep,
-                &PatchField::Set(0)
-            )
-            .is_ok()
-        );
-        assert!(
-            CoreServer::<(), ()>::validate_address_patch(
-                &snap,
-                &PatchField::Set("127.0.0.1".into()),
-                &PatchField::Set(54321)
-            )
-            .is_ok()
-        );
-        assert!(
-            CoreServer::<(), ()>::validate_address_patch(
-                &snap,
-                &PatchField::Keep,
-                &PatchField::Set(3000)
-            )
-            .is_err()
-        );
-        assert!(
-            CoreServer::<(), ()>::validate_address_patch(
-                &snap,
-                &PatchField::Clear,
-                &PatchField::Keep
-            )
-            .is_err()
-        );
+        assert!(CoreServer::<(), ()>::validate_address_patch(
+            &snap,
+            &PatchField::Keep,
+            &PatchField::Set(0)
+        )
+        .is_ok());
+        assert!(CoreServer::<(), ()>::validate_address_patch(
+            &snap,
+            &PatchField::Set("127.0.0.1".into()),
+            &PatchField::Set(54321)
+        )
+        .is_ok());
+        assert!(CoreServer::<(), ()>::validate_address_patch(
+            &snap,
+            &PatchField::Keep,
+            &PatchField::Set(3000)
+        )
+        .is_err());
+        assert!(CoreServer::<(), ()>::validate_address_patch(
+            &snap,
+            &PatchField::Clear,
+            &PatchField::Keep
+        )
+        .is_err());
     }
 }

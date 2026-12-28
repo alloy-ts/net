@@ -57,6 +57,24 @@ pub struct Server<E> {
     drain_timeout: std::time::Duration,
 }
 
+struct LifecycleReset<E, C> {
+    core: Arc<CoreServer<E, C>>,
+}
+
+impl<E, C> Drop for LifecycleReset<E, C> {
+    fn drop(&mut self) {
+        let mut guard = self
+            .core
+            .lifecycle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.state = LifecycleState::Idle;
+        guard.bound_port = None;
+        drop(guard);
+        self.core.notify_reload_waiters();
+    }
+}
+
 impl<E: Send + Sync + 'static> Server<E> {
     pub fn new(stack: Stack<E>, env: E, host: impl Into<String>, port: u16) -> Self {
         Self {
@@ -79,7 +97,12 @@ impl<E: Send + Sync + 'static> Server<E> {
         };
         let stack = options.compile_ref();
         Self {
-            core: Arc::new(CoreServer::new(stack, Some(Arc::new(options)), host, port)),
+            core: Arc::new(CoreServer::new(
+                stack,
+                Some(Arc::new(options)),
+                host,
+                port,
+            )),
             env: Arc::new(env),
             drain_timeout: std::time::Duration::from_secs(30),
         }
@@ -114,16 +137,12 @@ impl<E: Send + Sync + 'static> Server<E> {
         let path = path.into();
         let handler: Arc<dyn Handler<E>> = Arc::new(handler);
         let method = method.to_ascii_uppercase();
-        self.core
-            .slot
-            .transact(|generation| match &generation.config {
+        self.core.slot.transact(|generation| {
+            match &generation.config {
                 Some(config) => {
                     let mut next = config.as_ref().clone();
                     next.imperative_route(method.clone(), path.clone(), handler.clone());
-                    Ok((
-                        next.try_compile_ref().map_err(ReloadError::Invalid)?,
-                        Some(Arc::new(next)),
-                    ))
+                    Ok((next.try_compile().map_err(ReloadError::Invalid)?, Some(Arc::new(next))))
                 }
                 None => {
                     let builder = generation.stack.snapshot();
@@ -132,7 +151,8 @@ impl<E: Send + Sync + 'static> Server<E> {
                         .map_err(|error| ReloadError::Invalid(error.to_string()))?;
                     Ok((builder.snapshot(), None))
                 }
-            })
+            }
+        })
     }
 
     pub fn get(
@@ -152,23 +172,18 @@ impl<E: Send + Sync + 'static> Server<E> {
     }
 
     pub fn use_middleware(&self, middleware: Middleware<E>) -> Result<u64, ReloadError> {
-        self.core
-            .slot
-            .transact(|generation| match &generation.config {
-                Some(config) => {
-                    let mut next = config.as_ref().clone();
-                    next.register_middleware(middleware.clone());
-                    Ok((
-                        next.try_compile_ref().map_err(ReloadError::Invalid)?,
-                        Some(Arc::new(next)),
-                    ))
-                }
-                None => {
-                    let builder = generation.stack.snapshot();
-                    builder.layer("/*", middleware.clone());
-                    Ok((builder.snapshot(), None))
-                }
-            })
+        self.core.slot.transact(|generation| match &generation.config {
+            Some(config) => {
+                let mut next = config.as_ref().clone();
+                next.register_middleware(middleware.clone());
+                Ok((next.try_compile().map_err(ReloadError::Invalid)?, Some(Arc::new(next))))
+            }
+            None => {
+                let builder = generation.stack.snapshot();
+                builder.layer("/*", middleware.clone());
+                Ok((builder.snapshot(), None))
+            }
+        })
     }
 
     /// Reload transaction: validate address, merge against latest
@@ -184,10 +199,7 @@ impl<E: Send + Sync + 'static> Server<E> {
                 .as_ref()
                 .ok_or(ReloadError::NoOverlayBase)?;
             let next = config.merged(patch.clone());
-            Ok((
-                next.try_compile_ref().map_err(ReloadError::Invalid)?,
-                Some(Arc::new(next)),
-            ))
+            Ok((next.try_compile().map_err(ReloadError::Invalid)?, Some(Arc::new(next))))
         })
     }
 
@@ -227,21 +239,16 @@ impl<E: Send + Sync + 'static> Server<E> {
             guard.state = LifecycleState::Binding;
             guard.clone()
         };
+        // Reset lifecycle state even if the async start future is cancelled.
+        let _lifecycle_reset = LifecycleReset {
+            core: self.core.clone(),
+        };
         let listener =
             match tokio::net::TcpListener::bind((snapshot.host.as_str(), snapshot.configured_port))
                 .await
             {
                 Ok(listener) => listener,
-                Err(error) => {
-                    let mut guard = self
-                        .core
-                        .lifecycle
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    guard.state = LifecycleState::Idle;
-                    guard.bound_port = None;
-                    return Err(error);
-                }
+                Err(error) => return Err(error),
             };
         {
             let mut guard = self
@@ -252,6 +259,7 @@ impl<E: Send + Sync + 'static> Server<E> {
             guard.bound_port = listener.local_addr().ok().map(|addr| addr.port());
             guard.state = LifecycleState::Listening;
         }
+        self.core.notify_reload_waiters();
         let core = self.core.clone();
         let shutdown = async move {
             shutdown.await;
@@ -262,6 +270,8 @@ impl<E: Send + Sync + 'static> Server<E> {
             if guard.state == LifecycleState::Listening {
                 guard.state = LifecycleState::Stopping;
             }
+            drop(guard);
+            core.notify_reload_waiters();
         };
         let app = Router::new()
             .fallback(any(dispatch::<E>))
@@ -274,9 +284,7 @@ impl<E: Send + Sync + 'static> Server<E> {
             shutdown.await;
             let _ = drain_tx.send(());
         };
-        let serve = axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown)
-            .into_future();
+        let serve = axum::serve(listener, app).with_graceful_shutdown(shutdown).into_future();
         tokio::pin!(serve);
         let result = tokio::select! {
             result = &mut serve => result,
@@ -285,13 +293,7 @@ impl<E: Send + Sync + 'static> Server<E> {
                 tokio::time::sleep(self.drain_timeout).await;
             } => Ok(()),
         };
-        let mut guard = self
-            .core
-            .lifecycle
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.state = LifecycleState::Idle;
-        guard.bound_port = None;
+        drop(_lifecycle_reset);
         result
     }
 }
@@ -380,10 +382,9 @@ async fn dispatch<E: Send + Sync + 'static>(
     let response = guard_response(response, lease);
     let status = StatusCode::from_u16(response.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut builder = AxumResponse::builder().status(status);
-    let mut declared_length = None;
     for (name, value) in &response.headers {
         if name.eq_ignore_ascii_case("content-length") {
-            declared_length = value.parse::<usize>().ok();
+            builder = builder.header(axum::http::header::CONTENT_LENGTH, value.as_str());
             continue;
         }
         if name.eq_ignore_ascii_case("transfer-encoding") || name.eq_ignore_ascii_case("connection")
@@ -397,15 +398,6 @@ async fn dispatch<E: Send + Sync + 'static>(
             return error(StatusCode::INTERNAL_SERVER_ERROR);
         };
         builder = builder.header(name, value);
-    }
-    if head && status != StatusCode::NO_CONTENT && status != StatusCode::NOT_MODIFIED {
-        builder = builder.header(
-            axum::http::header::CONTENT_LENGTH,
-            declared_length
-                .or(response.head_content_length)
-                .unwrap_or(0)
-                .to_string(),
-        );
     }
     // The response body is written as it is produced.
     let body = match response.body {
@@ -482,6 +474,169 @@ mod tests {
         move |c: Context<()>, _n: Next<()>| async move { Ok(c.text(body, 200)) }
     }
 
+    #[test]
+    fn fallible_compile_uses_normative_name_and_keeps_compatibility_alias() {
+        let options = ServeOptions::<()>::new().route("/ping", text("pong"));
+        assert!(options.try_compile().is_ok());
+        assert!(options.try_compile_ref().is_ok());
+    }
+
+    #[tokio::test]
+    async fn cancelling_start_resets_listener_lifecycle() {
+        let server = Arc::new(Server::new(Stack::new(), (), "127.0.0.1", 0));
+        let running_server = server.clone();
+        let task = tokio::spawn(async move {
+            running_server
+                .start_with_shutdown(std::future::pending())
+                .await
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if server.core.listener_snapshot().state == LifecycleState::Listening {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("server should bind");
+
+        task.abort();
+        let _ = task.await;
+        let snapshot = server.core.listener_snapshot();
+        assert_eq!(snapshot.state, LifecycleState::Idle);
+        assert_eq!(snapshot.bound_port, None);
+    }
+
+    #[tokio::test]
+    async fn axum_adapter_preserves_only_explicit_head_content_length() {
+        use tower::ServiceExt;
+
+        let stack = Stack::<()>::new();
+        stack.get("/plain", text("hello"));
+        stack.get("/declared", |c: Context<()>, _n: Next<()>| async move {
+            Ok(c.text("hello", 200).header("content-length", "5"))
+        });
+        let pulls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stream_pulls = pulls.clone();
+        stack.get("/stream", move |_c: Context<()>, _n: Next<()>| {
+            let pulls = stream_pulls.clone();
+            async move {
+                let mut emitted = false;
+                let body = futures_util::stream::poll_fn(move |_cx| {
+                    if emitted {
+                        std::task::Poll::Ready(None)
+                    } else {
+                        emitted = true;
+                        pulls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        std::task::Poll::Ready(Some(Ok(bytes::Bytes::from_static(b"stream"))))
+                    }
+                });
+                Ok(crate::net::Response::new(200, Body::stream(Box::pin(body))))
+            }
+        });
+        stack.get("/explicit", text("get"));
+        stack.head("/explicit", |c: Context<()>, _n: Next<()>| async move {
+            Ok(c.text("head", 200).header("x-route", "head").header("content-length", "4"))
+        });
+        stack.options("/explicit", text("options"));
+        stack.get("/get-only", text("get"));
+        let app = router(stack, ());
+
+        for path in ["/hello/%+5", "/hello/a%20b%GG", "/hello/%41%2"] {
+            let malformed = app.clone().oneshot(
+                AxumRequest::builder()
+                    .uri(path)
+                    .body(AxumBody::empty())
+                    .unwrap(),
+            ).await.unwrap();
+            assert_eq!(malformed.status(), StatusCode::BAD_REQUEST, "path: {path}");
+        }
+
+        let explicit_head = app.clone().oneshot(
+            AxumRequest::builder()
+                .method("HEAD")
+                .uri("/explicit")
+                .body(AxumBody::empty())
+                .unwrap(),
+        ).await.unwrap();
+        assert_eq!(explicit_head.status(), StatusCode::OK);
+        assert_eq!(explicit_head.headers().get("x-route").unwrap(), "head");
+        assert_eq!(explicit_head.headers().get(axum::http::header::CONTENT_LENGTH).unwrap(), "4");
+        assert!(axum::body::to_bytes(explicit_head.into_body(), usize::MAX).await.unwrap().is_empty());
+
+        let explicit_options = app.clone().oneshot(
+            AxumRequest::builder()
+                .method("OPTIONS")
+                .uri("/explicit")
+                .body(AxumBody::empty())
+                .unwrap(),
+        ).await.unwrap();
+        assert_eq!(explicit_options.status(), StatusCode::OK);
+
+        let implicit_options = app.clone().oneshot(
+            AxumRequest::builder()
+                .method("OPTIONS")
+                .uri("/get-only")
+                .body(AxumBody::empty())
+                .unwrap(),
+        ).await.unwrap();
+        assert_eq!(implicit_options.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(implicit_options.headers().get("allow").unwrap(), "GET, HEAD");
+
+        let stream_head = app.clone().oneshot(
+            AxumRequest::builder()
+                .method("HEAD")
+                .uri("/stream")
+                .body(AxumBody::empty())
+                .unwrap(),
+        ).await.unwrap();
+        assert_eq!(stream_head.status(), StatusCode::OK);
+        assert!(stream_head.headers().get(axum::http::header::CONTENT_LENGTH).is_none());
+        let stream_bytes = axum::body::to_bytes(stream_head.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(stream_bytes.is_empty());
+        assert_eq!(pulls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let plain = app.clone().oneshot(
+            AxumRequest::builder()
+                .method("HEAD")
+                .uri("/plain")
+                .body(AxumBody::empty())
+                .unwrap(),
+        ).await.unwrap();
+        assert_eq!(plain.status(), StatusCode::OK);
+        assert!(plain.headers().get(axum::http::header::CONTENT_LENGTH).is_none());
+
+        let get_declared = app.clone().oneshot(
+            AxumRequest::builder()
+                .method("GET")
+                .uri("/declared")
+                .body(AxumBody::empty())
+                .unwrap(),
+        ).await.unwrap();
+        assert_eq!(get_declared.status(), StatusCode::OK);
+        assert_eq!(
+            get_declared.headers().get(axum::http::header::CONTENT_LENGTH).unwrap(),
+            "5"
+        );
+
+        let declared = app.oneshot(
+            AxumRequest::builder()
+                .method("HEAD")
+                .uri("/declared")
+                .body(AxumBody::empty())
+                .unwrap(),
+        ).await.unwrap();
+        assert_eq!(declared.status(), StatusCode::OK);
+        assert_eq!(
+            declared.headers().get(axum::http::header::CONTENT_LENGTH).unwrap(),
+            "5"
+        );
+    }
+
     #[tokio::test]
     async fn same_stack_two_servers_and_reload_preserves_imperative() {
         let stack = Stack::<()>::new();
@@ -493,10 +648,7 @@ mod tests {
         assert_eq!(b.fetch(Request::new("GET", "/only-a")).await.status, 404);
         // Supplied stack unmutated; direct reload has no overlay base.
         assert_eq!(
-            stack
-                .dispatch(Request::new("GET", "/only-a"), Arc::new(()))
-                .await
-                .status,
+            stack.dispatch(Request::new("GET", "/only-a"), Arc::new(())).await.status,
             404
         );
         assert!(matches!(
@@ -519,10 +671,7 @@ mod tests {
             .unwrap();
         assert!(version > 1);
         assert_eq!(
-            server
-                .fetch(Request::new("GET", "/imperative"))
-                .await
-                .text(),
+            server.fetch(Request::new("GET", "/imperative")).await.text(),
             "kept"
         );
         // Set routes replaces whole field, imperative routes included.
@@ -535,15 +684,9 @@ mod tests {
                 ..ServePatch::default()
             })
             .unwrap();
+        assert_eq!(server.fetch(Request::new("GET", "/ping")).await.text(), "pong-2");
         assert_eq!(
-            server.fetch(Request::new("GET", "/ping")).await.text(),
-            "pong-2"
-        );
-        assert_eq!(
-            server
-                .fetch(Request::new("GET", "/imperative"))
-                .await
-                .status,
+            server.fetch(Request::new("GET", "/imperative")).await.status,
             404
         );
     }
