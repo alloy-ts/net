@@ -203,6 +203,8 @@ export class Server extends NativeServer {
   #readyReject!: (error: unknown) => void;
   #readySettled = false;
   #configuredPort: number | undefined;
+  #reloadTail: Promise<void> = Promise.resolve();
+  #reloadPending = 0;
 
   constructor(
     stackOrHandlerOrOptions?: Stack | ServeHandler | ServeOptions,
@@ -468,6 +470,10 @@ export class Server extends NativeServer {
       await this.#stopping;
       return this.start();
     }
+    if (this.#state === "idle" && this.#reloadPending > 0) {
+      await this.#reloadTail;
+      return this.start();
+    }
     let resolve!: () => void;
     const promise = new Promise<void>((res) => {
       resolve = res;
@@ -491,6 +497,9 @@ export class Server extends NativeServer {
    * waits for the bind to settle, then stops. */
   override stop(): Promise<void> {
     if (this.#stopping) return this.#stopping;
+    if (this.#reloadPending > 0) {
+      return this.#reloadTail.then(() => this.stop());
+    }
     if (this.#state === "idle" && this.#stopped === undefined) {
       return Promise.resolve();
     }
@@ -530,6 +539,10 @@ export class Server extends NativeServer {
       await this.#stopping;
       return this.listen(port, host, callback);
     }
+    if (this.#state === "idle" && this.#reloadPending > 0) {
+      await this.#reloadTail;
+      return this.listen(port, host, callback);
+    }
     const options =
       typeof port === "object" && port !== null ? port : { port, host: undefined };
     const listenHost =
@@ -565,9 +578,9 @@ export class Server extends NativeServer {
    * preserves declarative and imperative entries; Set/Clear
    * replaces/clears the whole field, imperative entries included.
    * Bad patch leaves the old generation serving. Resolves after
-   * publish, not drain. Direct-stack servers throw: no overlay
-   * base to merge against. Reload during bind/stop transition
-   * throws instead of racing the binding.
+   * publish, not drain. Direct-stack servers reject: no overlay
+   * base to merge against. Calls during bind/stop queue FIFO; lifecycle
+   * changes wait for already-queued reloads to publish.
    */
   async #waitForStableLifecycle(): Promise<void> {
     while (this.#state === "binding" || this.#state === "stopping") {
@@ -643,16 +656,43 @@ export class Server extends NativeServer {
    * wait for that lifecycle transition, then commit in call order.
    * The returned promise resolves after publication, not drain.
    */
+  #enqueueReload(patch: ServeReloadOptions): Promise<this> {
+    this.#reloadPending += 1;
+    const operation = this.#reloadTail.then(async () => {
+      await this.#waitForStableLifecycle();
+      return this.#reloadNow(patch);
+    });
+    this.#reloadTail = operation.then(
+      () => {
+        this.#reloadPending -= 1;
+      },
+      () => {
+        this.#reloadPending -= 1;
+      },
+    );
+    return operation;
+  }
+
   reload(patch: ServeReloadOptions): Promise<this> {
     if (this.#direct) {
       return Promise.reject(
         new Error("reload needs an overlay config base; direct-stack server has none"),
       );
     }
-    if (this.#state === "binding" || this.#state === "stopping") {
-      return this.#waitForStableLifecycle().then(() => this.#reloadNow(patch));
+    if (
+      this.#state === "binding" ||
+      this.#state === "stopping" ||
+      this.#reloadPending > 0
+    ) {
+      return this.#enqueueReload(patch);
     }
-    return Promise.resolve().then(() => this.#reloadNow(patch));
+    try {
+      // Publish synchronously while the lifecycle is known to be stable;
+      // callers can immediately stop/rebind without overtaking this reload.
+      return Promise.resolve(this.#reloadNow(patch));
+    } catch (error) {
+      return Promise.reject(error);
+    }
   }
 }
 
