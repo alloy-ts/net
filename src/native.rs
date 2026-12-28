@@ -532,6 +532,19 @@ mod tests {
         assert_eq!(plain.status(), StatusCode::OK);
         assert!(plain.headers().get(axum::http::header::CONTENT_LENGTH).is_none());
 
+        let get_declared = app.clone().oneshot(
+            AxumRequest::builder()
+                .method("GET")
+                .uri("/declared")
+                .body(AxumBody::empty())
+                .unwrap(),
+        ).await.unwrap();
+        assert_eq!(get_declared.status(), StatusCode::OK);
+        assert_eq!(
+            get_declared.headers().get(axum::http::header::CONTENT_LENGTH).unwrap(),
+            "5"
+        );
+
         let declared = app.oneshot(
             AxumRequest::builder()
                 .method("HEAD")
