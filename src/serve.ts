@@ -194,7 +194,7 @@ export class Server extends NativeServer {
   #direct: boolean;
   #imperative: Imperative[] = [];
   #stackHandle: Stack | undefined;
-  #pendingStacks: Stack[] = [];
+  #pendingStack: Stack | undefined;
   #pendingConfigure: { port?: number; host?: string } | undefined;
   #state: Lifecycle = "idle";
   #starting: Promise<number> | undefined;
@@ -345,7 +345,7 @@ export class Server extends NativeServer {
 
   #publishStack(stack: Stack): void {
     if (this.#state === "binding" || this.#state === "stopping") {
-      this.#pendingStacks.push(stack);
+      this.#pendingStack = stack;
       return;
     }
     (this as unknown as { replaceStack(stack: Stack): bigint }).replaceStack(stack);
@@ -353,8 +353,10 @@ export class Server extends NativeServer {
 
   #flushPending(): void {
     if (this.#state === "binding" || this.#state === "stopping") return;
-    for (const stack of this.#pendingStacks.splice(0)) {
-      (this as unknown as { replaceStack(stack: Stack): bigint }).replaceStack(stack);
+    const pending = this.#pendingStack;
+    this.#pendingStack = undefined;
+    if (pending !== undefined) {
+      (this as unknown as { replaceStack(stack: Stack): bigint }).replaceStack(pending);
     }
     if (this.#pendingConfigure !== undefined) {
       const configure = this.#pendingConfigure;
