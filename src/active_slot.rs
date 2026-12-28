@@ -80,7 +80,7 @@ impl fmt::Display for ReloadError {
                 write!(f, "reload cannot clear {field}")
             }
             ReloadError::TransitionInProgress => {
-                write!(f, "reload during bind/stop transition")
+                write!(f, "reload or listener transition already in progress")
             }
             ReloadError::Invalid(message) => write!(f, "{message}"),
         }
