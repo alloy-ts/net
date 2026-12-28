@@ -57,6 +57,24 @@ pub struct Server<E> {
     drain_timeout: std::time::Duration,
 }
 
+struct LifecycleReset<E, C> {
+    core: Arc<CoreServer<E, C>>,
+}
+
+impl<E, C> Drop for LifecycleReset<E, C> {
+    fn drop(&mut self) {
+        let mut guard = self
+            .core
+            .lifecycle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.state = LifecycleState::Idle;
+        guard.bound_port = None;
+        drop(guard);
+        self.core.notify_reload_waiters();
+    }
+}
+
 impl<E: Send + Sync + 'static> Server<E> {
     pub fn new(stack: Stack<E>, env: E, host: impl Into<String>, port: u16) -> Self {
         Self {
@@ -221,23 +239,16 @@ impl<E: Send + Sync + 'static> Server<E> {
             guard.state = LifecycleState::Binding;
             guard.clone()
         };
+        // Reset lifecycle state even if the async start future is cancelled.
+        let _lifecycle_reset = LifecycleReset {
+            core: self.core.clone(),
+        };
         let listener =
             match tokio::net::TcpListener::bind((snapshot.host.as_str(), snapshot.configured_port))
                 .await
             {
                 Ok(listener) => listener,
-                Err(error) => {
-                    let mut guard = self
-                        .core
-                        .lifecycle
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    guard.state = LifecycleState::Idle;
-                    guard.bound_port = None;
-                    drop(guard);
-                    self.core.notify_reload_waiters();
-                    return Err(error);
-                }
+                Err(error) => return Err(error),
             };
         {
             let mut guard = self
@@ -282,15 +293,7 @@ impl<E: Send + Sync + 'static> Server<E> {
                 tokio::time::sleep(self.drain_timeout).await;
             } => Ok(()),
         };
-        let mut guard = self
-            .core
-            .lifecycle
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.state = LifecycleState::Idle;
-        guard.bound_port = None;
-        drop(guard);
-        self.core.notify_reload_waiters();
+        drop(_lifecycle_reset);
         result
     }
 }
@@ -476,6 +479,34 @@ mod tests {
         let options = ServeOptions::<()>::new().route("/ping", text("pong"));
         assert!(options.try_compile().is_ok());
         assert!(options.try_compile_ref().is_ok());
+    }
+
+    #[tokio::test]
+    async fn cancelling_start_resets_listener_lifecycle() {
+        let server = Arc::new(Server::new(Stack::new(), (), "127.0.0.1", 0));
+        let running_server = server.clone();
+        let task = tokio::spawn(async move {
+            running_server
+                .start_with_shutdown(std::future::pending())
+                .await
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if server.core.listener_snapshot().state == LifecycleState::Listening {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("server should bind");
+
+        task.abort();
+        let _ = task.await;
+        let snapshot = server.core.listener_snapshot();
+        assert_eq!(snapshot.state, LifecycleState::Idle);
+        assert_eq!(snapshot.bound_port, None);
     }
 
     #[tokio::test]
