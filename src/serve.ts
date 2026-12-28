@@ -46,7 +46,10 @@ export type ServeReloadOptions = {
   [K in keyof ServeOptions]?: ServeOptions[K] | null;
 };
 
-export type RouteValue = ServeHandler | Response | Partial<Record<string, ServeHandler | Response>>;
+export type RouteValue =
+  | ServeHandler
+  | Response
+  | Partial<Record<string, ServeHandler | Response>>;
 
 export interface ServeOptions {
   port?: number;
@@ -148,11 +151,7 @@ export function compileServeOptions(options: ServeOptions): Stack {
       for (const [method, handler] of Object.entries(value)) {
         if (handler === undefined) continue;
         const verb = method.toUpperCase();
-        if (
-          !["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "QUERY", "ALL"].includes(
-            verb,
-          )
-        ) {
+        if (!["GET","POST","PUT","DELETE","PATCH","HEAD","OPTIONS","QUERY","ALL"].includes(verb)) {
           throw new TypeError(`unknown route method "${method}"`);
         }
         const fn = adaptValue(handler) as never;
@@ -195,6 +194,8 @@ export class Server extends NativeServer {
   #direct: boolean;
   #imperative: Imperative[] = [];
   #stackHandle: Stack | undefined;
+  #pendingStacks: Stack[] = [];
+  #pendingConfigure: { port?: number; host?: string } | undefined;
   #state: Lifecycle = "idle";
   #starting: Promise<number> | undefined;
   #stopping: Promise<void> | undefined;
@@ -227,13 +228,8 @@ export class Server extends NativeServer {
     checkUnsupported(options);
     if (isStack) {
       for (const key of Object.keys(options)) {
-        if (
-          !["port", "host", "hostname"].includes(key) &&
-          (options as Record<string, unknown>)[key] !== undefined
-        ) {
-          throw new TypeError(
-            `serve option "${key}" cannot configure a supplied Stack; only port/host/hostname are listener options`,
-          );
+        if (!["port", "host", "hostname"].includes(key) && (options as Record<string, unknown>)[key] !== undefined) {
+          throw new TypeError(`serve option "${key}" cannot configure a supplied Stack; only port/host/hostname are listener options`);
         }
       }
     }
@@ -282,33 +278,12 @@ export class Server extends NativeServer {
     );
     const server = this;
     let lastPath = "/";
-    const routeMethods = new Set([
-      "get",
-      "post",
-      "put",
-      "delete",
-      "patch",
-      "head",
-      "options",
-      "query",
-      "all",
-    ]);
+    const routeMethods = new Set(["get", "post", "put", "delete", "patch", "head", "options", "query", "all"]);
     const kinds: Record<string, ImperativeKind> = {
-      get: "route",
-      post: "route",
-      put: "route",
-      delete: "route",
-      patch: "route",
-      head: "route",
-      options: "route",
-      query: "route",
-      all: "route",
-      on: "route",
-      route: "route",
-      mount: "route",
-      use: "middleware",
-      notFound: "notFound",
-      onError: "error",
+      get: "route", post: "route", put: "route", delete: "route",
+      patch: "route", head: "route", options: "route", query: "route",
+      all: "route", on: "route", route: "route", mount: "route",
+      use: "middleware", notFound: "notFound", onError: "error",
     };
     // Decorate a real N-API Stack instance rather than returning a Proxy:
     // native ClassInstance arguments (for route/mount) must remain unwrap-able.
@@ -334,15 +309,11 @@ export class Server extends NativeServer {
               routeMethods.has(name) && typeof args[0] === "string"
                 ? args[0]
                 : name === "on"
-                  ? Array.isArray(args[1])
-                    ? String(args[1][args[1].length - 1] ?? previousPath)
-                    : String(args[1] ?? previousPath)
+                  ? Array.isArray(args[1]) ? String(args[1][args[1].length - 1] ?? previousPath) : String(args[1] ?? previousPath)
                   : previousPath;
             server.#record(kind, (stack) => {
               const scoped = prefixes.reduce((current, prefix) => current.basePath(prefix), stack);
-              const method = (
-                scoped as unknown as Record<string, (...values: unknown[]) => unknown>
-              )[name];
+              const method = (scoped as unknown as Record<string, (...values: unknown[]) => unknown>)[name];
               // Rehydrate the view-local implicit path when a chained
               // registration omits its path after a generation swap.
               if (routeMethods.has(name) && typeof args[0] !== "string") {
@@ -353,13 +324,8 @@ export class Server extends NativeServer {
             lastPath = nextPath;
             return target;
           }
-          const scoped = prefixes.reduce(
-            (current, prefix) => current.basePath(prefix),
-            server.#current,
-          );
-          const method = (scoped as unknown as Record<string, (...values: unknown[]) => unknown>)[
-            name
-          ];
+          const scoped = prefixes.reduce((current, prefix) => current.basePath(prefix), server.#current);
+          const method = (scoped as unknown as Record<string, (...values: unknown[]) => unknown>)[name];
           const result = method!.apply(scoped, args);
           return result === scoped ? target : result;
         },
@@ -374,16 +340,37 @@ export class Server extends NativeServer {
   }
 
   override get version(): bigint {
-    return Object.getOwnPropertyDescriptor(NativeServer.prototype, "version")?.get?.call(
-      this,
-    ) as bigint;
+    return Object.getOwnPropertyDescriptor(NativeServer.prototype, "version")?.get?.call(this) as bigint;
+  }
+
+  #publishStack(stack: Stack): void {
+    if (this.#state === "binding" || this.#state === "stopping") {
+      this.#pendingStacks.push(stack);
+      return;
+    }
+    (this as unknown as { replaceStack(stack: Stack): bigint }).replaceStack(stack);
+  }
+
+  #flushPending(): void {
+    if (this.#state === "binding" || this.#state === "stopping") return;
+    for (const stack of this.#pendingStacks.splice(0)) {
+      (this as unknown as { replaceStack(stack: Stack): bigint }).replaceStack(stack);
+    }
+    if (this.#pendingConfigure !== undefined) {
+      const configure = this.#pendingConfigure;
+      this.#pendingConfigure = undefined;
+      (this as unknown as { configure(p?: number, h?: string): void }).configure(
+        configure.port,
+        configure.host,
+      );
+    }
   }
 
   #publish(): void {
     // The overlay's current Stack owns a builder separate from the
     // listener's ActiveSlot after reload. Publish every imperative
     // mutation through the listener, not only explicit reloads.
-    (this as unknown as { replaceStack(stack: Stack): number }).replaceStack(this.#current);
+    this.#publishStack(this.#current);
   }
 
   #record(kind: ImperativeKind, apply: (stack: Stack) => void): this {
@@ -477,12 +464,14 @@ export class Server extends NativeServer {
       (port) => {
         if (this.#starting === starting) this.#starting = undefined;
         if (this.#state === "binding") this.#state = "listening";
+        this.#flushPending();
         this.#readySettled = true;
         this.#readyResolve(port);
       },
       (error) => {
         if (this.#starting === starting) this.#starting = undefined;
         if (this.#state === "binding") this.#state = "idle";
+        this.#flushPending();
         this.#readySettled = true;
         this.#readyReject(error);
       },
@@ -543,6 +532,7 @@ export class Server extends NativeServer {
       }
       await (super.stop as unknown as (ms?: number) => Promise<void>)(this.#options.drainTimeoutMs);
       this.#state = "idle";
+      this.#flushPending();
       const stopped = this.#stopped;
       this.#stopped = undefined;
       this.#stopping = undefined;
@@ -565,7 +555,8 @@ export class Server extends NativeServer {
       await this.#stopping;
       return this.listen(port, host, callback);
     }
-    const options = typeof port === "object" && port !== null ? port : { port, host: undefined };
+    const options =
+      typeof port === "object" && port !== null ? port : { port, host: undefined };
     const listenHost =
       options.host ?? options.hostname ?? (typeof host === "string" ? host : undefined);
     const done = typeof host === "function" ? host : callback;
@@ -600,19 +591,18 @@ export class Server extends NativeServer {
    * replaces/clears the whole field, imperative entries included.
    * Bad patch leaves the old generation serving. Resolves after
    * publish, not drain. Direct-stack servers throw: no overlay
-   * base to merge against. Reload during bind/stop transition
-   * throws instead of racing the binding.
+   * base to merge against. Calls during bind/stop are queued in call
+   * order and published when the listener transition settles.
    */
   reload(patch: ServeReloadOptions): this {
     if (this.#direct) {
-      throw new Error("reload needs an overlay config base; direct-stack server has none");
-    }
-    if (this.#state === "binding" || this.#state === "stopping") {
-      throw new Error("reload during bind/stop transition");
+      throw new Error(
+        "reload needs an overlay config base; direct-stack server has none",
+      );
     }
     checkUnsupported(patch as ServeOptions);
     const host = patch.host ?? patch.hostname;
-    const bound = this.#state === "listening";
+    const bound = this.#state === "listening" || this.#state === "binding";
     if (bound) {
       if (
         (patch.port !== undefined &&
@@ -648,12 +638,22 @@ export class Server extends NativeServer {
     // Compile + replay before publish: failure leaves old serving.
     const compiled = compileServeOptions(merged);
     for (const entry of imperative) entry.apply(compiled);
-    (this as unknown as { replaceStack(stack: Stack): number }).replaceStack(compiled);
+    this.#publishStack(compiled);
     if (!bound && (patch.port !== undefined || host !== undefined)) {
-      (this as unknown as { configure(p?: number, h?: string): void }).configure(
-        patch.port ?? undefined,
-        host ?? undefined,
-      );
+      if (this.#state === "stopping") {
+        this.#pendingConfigure ??= {};
+        if (patch.port !== undefined && patch.port !== null) {
+          this.#pendingConfigure.port = patch.port;
+        }
+        if (host !== undefined && host !== null) {
+          this.#pendingConfigure.host = host;
+        }
+      } else {
+        (this as unknown as { configure(p?: number, h?: string): void }).configure(
+          patch.port ?? undefined,
+          host ?? undefined,
+        );
+      }
     }
     if (patch.port !== undefined && patch.port !== null) this.#configuredPort = patch.port;
     this.#options = merged;
