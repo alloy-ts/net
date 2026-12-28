@@ -639,15 +639,16 @@ mod tests {
         let result = core.reload::<ReloadError, _>(
             &PatchField::Keep,
             &PatchField::Keep,
-            move |_generation| {
+            |_generation| {
                 let worker_core = build_core.clone();
+                let worker_tx = tx.clone();
                 std::thread::spawn(move || {
                     let nested = worker_core.reload::<ReloadError, _>(
                         &PatchField::Keep,
                         &PatchField::Keep,
                         |_generation| Ok((text_stack("nested"), Some(Arc::new(())))),
                     );
-                    let _ = tx.send(nested);
+                    let _ = worker_tx.send(nested);
                 });
                 // A bounded wait makes this a regression test rather than a
                 // test-suite hang if a future change reintroduces the deadlock.
