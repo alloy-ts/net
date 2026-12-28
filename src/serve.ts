@@ -13,7 +13,7 @@
 // retained options snapshot (imperative registrations included),
 // compile, publish through the native slot. In-flight requests keep
 // their generation; the listener never rebinds. Direct-stack
-// servers have no overlay base and reload throws.
+// servers have no overlay base and reload rejects.
 //
 // Deferred, explicitly: websocket upgrade, idleTimeout, tls, unix.
 // Passing any of them throws instead of being silently ignored.
@@ -46,7 +46,10 @@ export type ServeReloadOptions = {
   [K in keyof ServeOptions]?: ServeOptions[K] | null;
 };
 
-export type RouteValue = ServeHandler | Response | Partial<Record<string, ServeHandler | Response>>;
+export type RouteValue =
+  | ServeHandler
+  | Response
+  | Partial<Record<string, ServeHandler | Response>>;
 
 export interface ServeOptions {
   port?: number;
@@ -148,11 +151,7 @@ export function compileServeOptions(options: ServeOptions): Stack {
       for (const [method, handler] of Object.entries(value)) {
         if (handler === undefined) continue;
         const verb = method.toUpperCase();
-        if (
-          !["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "QUERY", "ALL"].includes(
-            verb,
-          )
-        ) {
+        if (!["GET","POST","PUT","DELETE","PATCH","HEAD","OPTIONS","QUERY","ALL"].includes(verb)) {
           throw new TypeError(`unknown route method "${method}"`);
         }
         const fn = adaptValue(handler) as never;
@@ -204,6 +203,8 @@ export class Server extends NativeServer {
   #readyReject!: (error: unknown) => void;
   #readySettled = false;
   #configuredPort: number | undefined;
+  #reloadTail: Promise<void> = Promise.resolve();
+  #reloadPending = 0;
 
   constructor(
     stackOrHandlerOrOptions?: Stack | ServeHandler | ServeOptions,
@@ -227,13 +228,8 @@ export class Server extends NativeServer {
     checkUnsupported(options);
     if (isStack) {
       for (const key of Object.keys(options)) {
-        if (
-          !["port", "host", "hostname"].includes(key) &&
-          (options as Record<string, unknown>)[key] !== undefined
-        ) {
-          throw new TypeError(
-            `serve option "${key}" cannot configure a supplied Stack; only port/host/hostname are listener options`,
-          );
+        if (!["port", "host", "hostname"].includes(key) && (options as Record<string, unknown>)[key] !== undefined) {
+          throw new TypeError(`serve option "${key}" cannot configure a supplied Stack; only port/host/hostname are listener options`);
         }
       }
     }
@@ -282,33 +278,12 @@ export class Server extends NativeServer {
     );
     const server = this;
     let lastPath = "/";
-    const routeMethods = new Set([
-      "get",
-      "post",
-      "put",
-      "delete",
-      "patch",
-      "head",
-      "options",
-      "query",
-      "all",
-    ]);
+    const routeMethods = new Set(["get", "post", "put", "delete", "patch", "head", "options", "query", "all"]);
     const kinds: Record<string, ImperativeKind> = {
-      get: "route",
-      post: "route",
-      put: "route",
-      delete: "route",
-      patch: "route",
-      head: "route",
-      options: "route",
-      query: "route",
-      all: "route",
-      on: "route",
-      route: "route",
-      mount: "route",
-      use: "middleware",
-      notFound: "notFound",
-      onError: "error",
+      get: "route", post: "route", put: "route", delete: "route",
+      patch: "route", head: "route", options: "route", query: "route",
+      all: "route", on: "route", route: "route", mount: "route",
+      use: "middleware", notFound: "notFound", onError: "error",
     };
     // Decorate a real N-API Stack instance rather than returning a Proxy:
     // native ClassInstance arguments (for route/mount) must remain unwrap-able.
@@ -334,15 +309,11 @@ export class Server extends NativeServer {
               routeMethods.has(name) && typeof args[0] === "string"
                 ? args[0]
                 : name === "on"
-                  ? Array.isArray(args[1])
-                    ? String(args[1][args[1].length - 1] ?? previousPath)
-                    : String(args[1] ?? previousPath)
+                  ? Array.isArray(args[1]) ? String(args[1][args[1].length - 1] ?? previousPath) : String(args[1] ?? previousPath)
                   : previousPath;
             server.#record(kind, (stack) => {
               const scoped = prefixes.reduce((current, prefix) => current.basePath(prefix), stack);
-              const method = (
-                scoped as unknown as Record<string, (...values: unknown[]) => unknown>
-              )[name];
+              const method = (scoped as unknown as Record<string, (...values: unknown[]) => unknown>)[name];
               // Rehydrate the view-local implicit path when a chained
               // registration omits its path after a generation swap.
               if (routeMethods.has(name) && typeof args[0] !== "string") {
@@ -353,13 +324,8 @@ export class Server extends NativeServer {
             lastPath = nextPath;
             return target;
           }
-          const scoped = prefixes.reduce(
-            (current, prefix) => current.basePath(prefix),
-            server.#current,
-          );
-          const method = (scoped as unknown as Record<string, (...values: unknown[]) => unknown>)[
-            name
-          ];
+          const scoped = prefixes.reduce((current, prefix) => current.basePath(prefix), server.#current);
+          const method = (scoped as unknown as Record<string, (...values: unknown[]) => unknown>)[name];
           const result = method!.apply(scoped, args);
           return result === scoped ? target : result;
         },
@@ -374,9 +340,7 @@ export class Server extends NativeServer {
   }
 
   override get version(): bigint {
-    return Object.getOwnPropertyDescriptor(NativeServer.prototype, "version")?.get?.call(
-      this,
-    ) as bigint;
+    return Object.getOwnPropertyDescriptor(NativeServer.prototype, "version")?.get?.call(this) as bigint;
   }
 
   #publish(): void {
@@ -506,6 +470,10 @@ export class Server extends NativeServer {
       await this.#stopping;
       return this.start();
     }
+    if (this.#state === "idle" && this.#reloadPending > 0) {
+      await this.#reloadTail;
+      return this.start();
+    }
     let resolve!: () => void;
     const promise = new Promise<void>((res) => {
       resolve = res;
@@ -529,24 +497,30 @@ export class Server extends NativeServer {
    * waits for the bind to settle, then stops. */
   override stop(): Promise<void> {
     if (this.#stopping) return this.#stopping;
+    if (this.#reloadPending > 0) {
+      return this.#reloadTail.then(() => this.stop());
+    }
     if (this.#state === "idle" && this.#stopped === undefined) {
       return Promise.resolve();
     }
     this.#state = "stopping";
     const stopping = (async () => {
-      if (this.#starting) {
-        try {
-          await this.#starting;
-        } catch {
-          // Bind failed; nothing to stop.
+      try {
+        if (this.#starting) {
+          try {
+            await this.#starting;
+          } catch {
+            // Bind failed; nothing to stop.
+          }
         }
+        await (super.stop as unknown as (ms?: number) => Promise<void>)(this.#options.drainTimeoutMs);
+      } finally {
+        this.#state = "idle";
+        const stopped = this.#stopped;
+        this.#stopped = undefined;
+        this.#stopping = undefined;
+        stopped?.resolve();
       }
-      await (super.stop as unknown as (ms?: number) => Promise<void>)(this.#options.drainTimeoutMs);
-      this.#state = "idle";
-      const stopped = this.#stopped;
-      this.#stopped = undefined;
-      this.#stopping = undefined;
-      stopped?.resolve();
     })();
     this.#stopping = stopping;
     return stopping;
@@ -565,7 +539,12 @@ export class Server extends NativeServer {
       await this.#stopping;
       return this.listen(port, host, callback);
     }
-    const options = typeof port === "object" && port !== null ? port : { port, host: undefined };
+    if (this.#state === "idle" && this.#reloadPending > 0) {
+      await this.#reloadTail;
+      return this.listen(port, host, callback);
+    }
+    const options =
+      typeof port === "object" && port !== null ? port : { port, host: undefined };
     const listenHost =
       options.host ?? options.hostname ?? (typeof host === "string" ? host : undefined);
     const done = typeof host === "function" ? host : callback;
@@ -599,17 +578,27 @@ export class Server extends NativeServer {
    * preserves declarative and imperative entries; Set/Clear
    * replaces/clears the whole field, imperative entries included.
    * Bad patch leaves the old generation serving. Resolves after
-   * publish, not drain. Direct-stack servers throw: no overlay
-   * base to merge against. Reload during bind/stop transition
-   * throws instead of racing the binding.
+   * publish, not drain. Direct-stack servers reject: no overlay
+   * base to merge against. Calls during bind/stop queue FIFO; lifecycle
+   * changes wait for already-queued reloads to publish.
    */
-  reload(patch: ServeReloadOptions): this {
-    if (this.#direct) {
-      throw new Error("reload needs an overlay config base; direct-stack server has none");
+  async #waitForStableLifecycle(): Promise<void> {
+    while (this.#state === "binding" || this.#state === "stopping") {
+      const pending =
+        this.#state === "binding" ? this.#starting : this.#stopping;
+      if (pending) {
+        try {
+          await pending;
+        } catch {
+          // The transition has settled; its owner updates #state.
+        }
+      } else {
+        await Promise.resolve();
+      }
     }
-    if (this.#state === "binding" || this.#state === "stopping") {
-      throw new Error("reload during bind/stop transition");
-    }
+  }
+
+  #reloadNow(patch: ServeReloadOptions): this {
     checkUnsupported(patch as ServeOptions);
     const host = patch.host ?? patch.hostname;
     const bound = this.#state === "listening";
@@ -660,6 +649,50 @@ export class Server extends NativeServer {
     this.#imperative = imperative;
     this.#current = compiled;
     return this;
+  }
+
+  /**
+   * Generation transaction. Calls made during Binding or Stopping
+   * wait for that lifecycle transition, then commit in call order.
+   * The returned promise resolves after publication, not drain.
+   */
+  #enqueueReload(patch: ServeReloadOptions): Promise<this> {
+    this.#reloadPending += 1;
+    const operation = this.#reloadTail.then(async () => {
+      await this.#waitForStableLifecycle();
+      return this.#reloadNow(patch);
+    });
+    this.#reloadTail = operation.then(
+      () => {
+        this.#reloadPending -= 1;
+      },
+      () => {
+        this.#reloadPending -= 1;
+      },
+    );
+    return operation;
+  }
+
+  reload(patch: ServeReloadOptions): Promise<this> {
+    if (this.#direct) {
+      return Promise.reject(
+        new Error("reload needs an overlay config base; direct-stack server has none"),
+      );
+    }
+    if (
+      this.#state === "binding" ||
+      this.#state === "stopping" ||
+      this.#reloadPending > 0
+    ) {
+      return this.#enqueueReload(patch);
+    }
+    try {
+      // Publish synchronously while the lifecycle is known to be stable;
+      // callers can immediately stop/rebind without overtaking this reload.
+      return Promise.resolve(this.#reloadNow(patch));
+    } catch (error) {
+      return Promise.reject(error);
+    }
   }
 }
 

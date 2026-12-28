@@ -22,7 +22,7 @@ use axum::response::Response as AxumResponse;
 use axum::routing::any;
 use futures_util::StreamExt;
 
-use crate::active_slot::{CoreServer, LifecycleState, ReloadError, guard_response};
+use crate::active_slot::{CoreServer, ReloadError, guard_response};
 use crate::body::{Body, BoxByteStream, StreamError};
 use crate::context::Context;
 use crate::middleware::Middleware;
@@ -200,62 +200,27 @@ impl<E: Send + Sync + 'static> Server<E> {
         &self,
         shutdown: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> std::io::Result<()> {
-        let snapshot = {
-            let mut guard = self
-                .core
-                .lifecycle
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.state != LifecycleState::Idle {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::AlreadyExists,
-                    "server already started",
-                ));
-            }
-            if guard.address_reload_pending {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::WouldBlock,
-                    "reload in progress; retry start",
-                ));
-            }
-            guard.state = LifecycleState::Binding;
-            guard.clone()
-        };
+        let snapshot = self.core.begin_binding().map_err(|state| {
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("server cannot start while lifecycle is {state:?}"),
+            )
+        })?;
         let listener =
             match tokio::net::TcpListener::bind((snapshot.host.as_str(), snapshot.configured_port))
                 .await
             {
                 Ok(listener) => listener,
                 Err(error) => {
-                    let mut guard = self
-                        .core
-                        .lifecycle
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    guard.state = LifecycleState::Idle;
-                    guard.bound_port = None;
+                    self.core.binding_failed();
                     return Err(error);
                 }
             };
-        {
-            let mut guard = self
-                .core
-                .lifecycle
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.bound_port = listener.local_addr().ok().map(|addr| addr.port());
-            guard.state = LifecycleState::Listening;
-        }
+        self.core.binding_succeeded(listener.local_addr().ok().map(|addr| addr.port()));
         let core = self.core.clone();
         let shutdown = async move {
             shutdown.await;
-            let mut guard = core
-                .lifecycle
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.state == LifecycleState::Listening {
-                guard.state = LifecycleState::Stopping;
-            }
+            core.begin_stopping();
         };
         let app = Router::new()
             .fallback(any(dispatch::<E>))
@@ -277,13 +242,7 @@ impl<E: Send + Sync + 'static> Server<E> {
                 tokio::time::sleep(self.drain_timeout).await;
             } => Ok(()),
         };
-        let mut guard = self
-            .core
-            .lifecycle
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.state = LifecycleState::Idle;
-        guard.bound_port = None;
+        self.core.finish_stopping();
         result
     }
 }
@@ -349,7 +308,6 @@ async fn dispatch<E: Send + Sync + 'static>(
         .map(|chunk| chunk.map_err(|error| StreamError::new(error.to_string())));
     net_request.body = Body::stream(crate::body::limited(chunks, MAX_BODY_BYTES));
 
-    let head = net_request.method.eq_ignore_ascii_case("HEAD");
     // One generation lease for the whole request, held through the
     // response body by guard_response below.
     let lease = app.core.slot.load();
@@ -517,4 +475,45 @@ mod tests {
             404
         );
     }
+
+    #[tokio::test]
+    async fn http_adapter_preserves_explicit_content_length_for_head_and_get() {
+        use axum::body::Body as AxumBody;
+        use axum::http::Request as AxumRequest;
+        use tower::ServiceExt;
+
+        let stack = Stack::<()>::new();
+        stack.get("/plain", text("payload"));
+        stack.get("/explicit", |_c: Context<()>, _n: Next<()>| async {
+            Ok(crate::net::Response::new(200, b"payload".to_vec())
+                .header("content-length", "7"))
+        });
+        let app = router(stack, ());
+
+        let send = |method: &str, path: &str| {
+            let request = AxumRequest::builder()
+                .method(method)
+                .uri(path)
+                .body(AxumBody::empty())
+                .unwrap();
+            app.clone().oneshot(request)
+        };
+
+        let head_without_length = send("HEAD", "/plain").await.unwrap();
+        assert!(!head_without_length.headers().contains_key("content-length"));
+
+        let head_with_length = send("HEAD", "/explicit").await.unwrap();
+        assert_eq!(
+            head_with_length.headers().get("content-length").unwrap().to_str().unwrap(),
+            "7"
+        );
+
+        let get_with_length = send("GET", "/explicit").await.unwrap();
+        assert_eq!(
+            get_with_length.headers().get("content-length").unwrap().to_str().unwrap(),
+            "7"
+        );
+
+    }
+
 }
