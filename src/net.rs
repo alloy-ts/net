@@ -959,13 +959,17 @@ impl<E> Stack<E> {
     where
         E: Send + Sync + 'static,
     {
-        if !crate::router::has_valid_percent_encoding(&req.path) {
-            return Response::new(400, b"Bad Request".to_vec())
-                .header("content-type", "text/plain; charset=UTF-8");
-        }
-        req.path = self.adjust_path(&req.path);
         let raw_method = req.method.to_ascii_uppercase();
         let head = raw_method == "HEAD";
+        if !crate::router::has_valid_percent_encoding(&req.path) {
+            let mut response = Response::new(400, b"Bad Request".to_vec())
+                .header("content-type", "text/plain; charset=UTF-8");
+            if head {
+                response.body = Body::empty();
+            }
+            return response;
+        }
+        req.path = self.adjust_path(&req.path);
         let matched = self.inner.router.lock_recover().match_all(&req.path);
         let records = self.inner.records.lock_recover().clone();
         let mut middleware: Vec<(usize, Slot<E>)> = Vec::new();
@@ -1371,6 +1375,15 @@ mod tests {
             )
             .await;
         assert_eq!(malformed.status, 400);
+
+        let malformed_head = app
+            .dispatch(
+                Request::new("HEAD", "http://localhost/files/%GG"),
+                Arc::new(()),
+            )
+            .await;
+        assert_eq!(malformed_head.status, 400);
+        assert!(malformed_head.body.is_empty());
 
         let valid = app
             .dispatch(
