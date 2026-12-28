@@ -199,8 +199,8 @@ Semantics:
   pre-bind Set updates the configured bind. A bad patch leaves
   the old generation serving. Direct-stack servers throw on
   reload: no overlay base to merge against. Calls made during
-  Binding or Stopping are queued in invocation order and published
-  after the listener transition settles. `server.stack` is a
+  Binding or Stopping are applied in invocation order and coalesced
+  into one final generation publication after the transition settles. `server.stack` is a
   stable delegating handle: its identity survives reload, and
   registrations through a captured handle always target the
   latest generation.
