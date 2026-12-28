@@ -3307,11 +3307,6 @@ async fn axum_dispatch(
         };
         response = response.header(name, value);
     }
-    if wire.head && status != StatusCode::NO_CONTENT && status != StatusCode::NOT_MODIFIED {
-        if let Some(length) = declared_length.or(wire.head_content_length).or(wire.body.len()) {
-            response = response.header(axum::http::header::CONTENT_LENGTH, length.to_string());
-        }
-    }
     // The response body is written as it is produced.
     let body =
         if wire.head || status == StatusCode::NO_CONTENT || status == StatusCode::NOT_MODIFIED {

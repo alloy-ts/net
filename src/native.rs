@@ -390,15 +390,6 @@ async fn dispatch<E: Send + Sync + 'static>(
         };
         builder = builder.header(name, value);
     }
-    if head && status != StatusCode::NO_CONTENT && status != StatusCode::NOT_MODIFIED {
-        builder = builder.header(
-            axum::http::header::CONTENT_LENGTH,
-            declared_length
-                .or(response.head_content_length)
-                .unwrap_or(0)
-                .to_string(),
-        );
-    }
     // The response body is written as it is produced.
     let body = match response.body {
         Body::Buffered(bytes) => AxumBody::from(bytes),

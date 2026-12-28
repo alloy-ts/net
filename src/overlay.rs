@@ -391,6 +391,16 @@ impl<E> ServeOptions<E> {
     }
 
     /// Fallible compile: invalid routes return an error, never panic.
+    /// Normative public spelling; `try_compile_ref` remains as a
+    /// compatibility alias for existing callers.
+    pub fn try_compile(&self) -> Result<Stack<E>, String>
+    where
+        E: Send + Sync + 'static,
+    {
+        self.try_compile_ref()
+    }
+
+    /// Compatibility spelling for the fallible compile operation.
     pub fn try_compile_ref(&self) -> Result<Stack<E>, String>
     where
         E: Send + Sync + 'static,

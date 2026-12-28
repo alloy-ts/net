@@ -196,16 +196,19 @@ pub fn cors<E: Send + Sync + 'static>(options: CorsOptions) -> Middleware<E> {
         async move {
             let request_origin = ctx.req.header("origin").map(str::to_owned);
             let allowed_origin = match (&options.origin, &request_origin) {
-                (None, _) if options.allow_credentials => request_origin.clone(),
+                // A wildcard default is not an origin allowlist. With
+                // credentials, fail closed unless the caller names an
+                // explicit allowed origin below.
+                (None, _) if options.allow_credentials => None,
                 (None, _) => Some("*".to_owned()),
                 (Some(list), Some(origin)) if list.iter().any(|allowed| allowed == origin) => {
                     Some(origin.clone())
                 }
-                // "*" is invalid with credentials: reflect the
-                // request origin instead (Vary: Origin is set below).
+                // An explicit wildcard still does not authorize
+                // credentialed requests: never reflect an arbitrary origin.
                 (Some(list), _) if list.iter().any(|allowed| allowed == "*") => {
                     if options.allow_credentials {
-                        request_origin.clone()
+                        None
                     } else {
                         Some("*".to_owned())
                     }
@@ -916,6 +919,35 @@ mod tests {
             "credentials reflect the origin, never *"
         );
         assert!(header(&preflight, "vary").unwrap().contains("Origin"));
+    }
+
+    #[tokio::test]
+    async fn cors_credentials_without_explicit_allowlist_fail_closed() {
+        for options in [
+            CorsOptions { allow_credentials: true, ..Default::default() },
+            CorsOptions {
+                origin: Some(vec!["*".to_owned()]),
+                allow_credentials: true,
+                ..Default::default()
+            },
+        ] {
+            let app = layered(cors(options));
+            let actual = dispatch(
+                &app,
+                request("GET", "/hello", &[("origin", "https://attacker.example")]),
+            ).await;
+            assert_eq!(header(&actual, "access-control-allow-origin"), None);
+            assert_eq!(header(&actual, "access-control-allow-credentials"), None);
+            let preflight = dispatch(
+                &app,
+                request("OPTIONS", "/hello", &[
+                    ("origin", "https://attacker.example"),
+                    ("access-control-request-method", "GET"),
+                ]),
+            ).await;
+            assert_eq!(header(&preflight, "access-control-allow-origin"), None);
+            assert_eq!(header(&preflight, "access-control-allow-credentials"), None);
+        }
     }
 
     #[tokio::test]
