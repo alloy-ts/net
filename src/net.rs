@@ -921,7 +921,6 @@ impl<E> Stack<E> {
         })
         .await;
         if head && response.status == 504 {
-            response.head_content_length = response.body.len();
             response.body = Body::empty();
         }
         response
@@ -1050,16 +1049,14 @@ impl<E> Stack<E> {
             set_header(&mut response.headers, name, value, false);
         }
         if head {
-            // Preserve declared/buffered length, strip body, and drop
-            // (cancel) an unread stream instead of starting it.
-            let declared = response
+            // Preserve an explicitly declared Content-Length, but never
+            // infer one from a buffered body. Drop (cancel) an unread
+            // stream instead of starting it.
+            response.head_content_length = response
                 .headers
                 .iter()
                 .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
                 .and_then(|(_, value)| value.parse::<usize>().ok());
-            response.head_content_length = declared
-                .or_else(|| response.body.len())
-                .or(response.head_content_length);
             response.body = Body::empty();
         }
         response
@@ -1401,7 +1398,7 @@ mod tests {
         let head = get("HEAD", "/posts").await;
         assert_eq!(head.status, 200);
         assert!(head.body.is_empty());
-        assert_eq!(head.head_content_length, Some(4));
+        assert_eq!(head.head_content_length, None);
         // No path match still reaches not_found.
         assert_eq!(get("GET", "/nope").await.status, 404);
         // Snapshot is immutable against later registration.
