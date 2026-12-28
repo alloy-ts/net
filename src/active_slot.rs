@@ -295,6 +295,9 @@ impl ListenerConfig {
 struct ReloadQueue {
     next_ticket: u64,
     serving_ticket: u64,
+    /// Thread currently compiling the active ticket. A nested synchronous
+    /// reload on that thread must fail instead of waiting on itself.
+    owner_thread: Option<std::thread::ThreadId>,
 }
 
 pub struct CoreServer<E, C = ()> {
@@ -309,7 +312,11 @@ impl<E, C> CoreServer<E, C> {
         Self {
             slot: Arc::new(ActiveSlot::new(stack, config)),
             lifecycle: Mutex::new(ListenerConfig::new(host, port)),
-            reload_queue: Mutex::new(ReloadQueue { next_ticket: 0, serving_ticket: 0 }),
+            reload_queue: Mutex::new(ReloadQueue {
+                next_ticket: 0,
+                serving_ticket: 0,
+                owner_thread: None,
+            }),
             reload_ready: Condvar::new(),
         }
     }
@@ -389,6 +396,10 @@ impl<E, C> CoreServer<E, C> {
             .reload_queue
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let current_thread = std::thread::current().id();
+        if queue.owner_thread == Some(current_thread) {
+            return Err(Err::from(ReloadError::TransitionInProgress));
+        }
         let ticket = queue.next_ticket;
         queue.next_ticket = queue.next_ticket.wrapping_add(1);
 
@@ -423,6 +434,7 @@ impl<E, C> CoreServer<E, C> {
             match Self::validate_address_patch(&guard, host, port) {
                 Ok(next) => {
                     guard.address_reload_pending = true;
+                    queue.owner_thread = Some(current_thread);
                     drop(guard);
                     drop(queue);
                     break next;
@@ -456,6 +468,7 @@ impl<E, C> CoreServer<E, C> {
             .reload_queue
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        queue.owner_thread = None;
         queue.serving_ticket = queue.serving_ticket.wrapping_add(1);
         self.reload_ready.notify_all();
         drop(queue);
@@ -554,6 +567,33 @@ mod tests {
         let snapshot = core.listener_snapshot();
         assert!(!snapshot.address_reload_pending);
         assert_eq!(snapshot.host, "127.0.0.2");
+    }
+
+    #[test]
+    fn reentrant_reload_on_build_thread_fails_without_deadlocking() {
+        let core = CoreServer::<(), ()>::new(
+            text_stack("old"),
+            Some(Arc::new(())),
+            "127.0.0.1",
+            3000,
+        );
+        let nested_core = Arc::new(core);
+        let outer_core = nested_core.clone();
+        let result = outer_core.reload::<ReloadError, _>(
+            &PatchField::Keep,
+            &PatchField::Keep,
+            move |_generation| {
+                let nested = nested_core.reload::<ReloadError, _>(
+                    &PatchField::Keep,
+                    &PatchField::Keep,
+                    |_generation| Ok((text_stack("nested"), Some(Arc::new(())))),
+                );
+                assert_eq!(nested, Err(ReloadError::TransitionInProgress));
+                Ok((text_stack("outer"), Some(Arc::new(()))))
+            },
+        );
+        assert_eq!(result, Ok(1));
+        assert_eq!(outer_core.slot.version(), 1);
     }
 
     #[test]
