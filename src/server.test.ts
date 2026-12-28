@@ -218,6 +218,19 @@ test("reload queues during stopping and preserves ordered patches", async () => 
   }
 });
 
+test("a stable reload validates before an immediately following stop", async () => {
+  const server = new Server({
+    port: 0,
+    host: "127.0.0.1",
+    routes: { "/before": () => new Response("before") },
+  });
+  await server.listen();
+  const invalid = server.reload({ port: server.port + 1 });
+  const stopping = server.stop();
+  await expect(invalid).rejects.toThrow(/bound port or host/);
+  await stopping;
+});
+
 test("the packaged Rocket server keeps a standalone Node process alive", async () => {
   const entry = fileURLToPath(new URL("../dist/index.mjs", import.meta.url));
   const script = `import { Stack, Response } from ${JSON.stringify(entry)};
