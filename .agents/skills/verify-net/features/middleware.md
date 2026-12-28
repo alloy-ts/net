@@ -1,4 +1,5 @@
 # middleware — verified
+
 Drive: `net.cors({origin,maxAge})`, `net.secureHeaders()`, `net.requestId()`,
 `net.etag()`, `net.logger(fn)`, `net.bearerAuth("token-123")`,
 `net.bodyLimit(4)` via server.use("/*", ...).

@@ -1,6 +1,15 @@
 import { expect, test } from "vite-plus/test";
 import { once } from "node:events";
-import { compat, connectSocket, Socket, NetServer, nodeNet, createHttpServer, http, fs } from "./main.ts";
+import {
+  compat,
+  connectSocket,
+  Socket,
+  NetServer,
+  nodeNet,
+  createHttpServer,
+  http,
+  fs,
+} from "./main.ts";
 import * as main from "./main.ts";
 import * as native from "../dist/index.js";
 
@@ -92,7 +101,9 @@ test("exported Socket/NetServer are native, Node facade stays under nodeNet", as
   const accepted = server.accept();
   const client = await connectSocket(port, "127.0.0.1");
   const peer = await accepted;
-  await client.destroy(); await peer.destroy(); await server.close();
+  await client.destroy();
+  await peer.destroy();
+  await server.close();
 });
 test("destroy during pending connect is not undone", async () => {
   const socket = new Socket();

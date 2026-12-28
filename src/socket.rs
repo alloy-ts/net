@@ -17,7 +17,6 @@ use tokio::sync::Mutex;
 
 use crate::block_list::BlockList;
 
-
 /// A TCP socket wrapping independent read and write halves.
 #[napi(namespace = "net")]
 pub struct Socket {
@@ -46,8 +45,8 @@ impl Socket {
             let value = options.get_named_property::<Unknown>("blockList")?;
             if value.get_type()? != ValueType::Undefined {
                 // SAFETY: cast validates instance type; mismatch is Err.
-                let block_list = unsafe { value.cast::<ClassInstance<BlockList>>() }
-                    .map_err(|_| {
+                let block_list =
+                    unsafe { value.cast::<ClassInstance<BlockList>>() }.map_err(|_| {
                         napi::Error::from_reason(
                             "ERR_INVALID_ARG_TYPE: options.blockList must be a BlockList",
                         )

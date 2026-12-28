@@ -1,4 +1,5 @@
 # web-primitives — verified
+
 Drive: new Request(url,{method,body}), new Response(body,{status,headers}),
 new Blob(["abc"],{type}), new Headers({...}), new File(path,{type}).
 Observe: method/body round-trip; status/headers; blob size 3 text "abc";

@@ -31,20 +31,46 @@ pub const PRIVATE_RANGES: [&str; 8] = [
 /// Extended deny set for SSRF policy: every non-global-unicast range.
 /// Separate from Node-parity `PRIVATE_RANGES`.
 pub const NON_PUBLIC_RANGES: &[&str] = &[
-    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
-    "169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24",
-    "192.88.99.0/24", "192.168.0.0/16", "198.18.0.0/15",
-    "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4",
+    "0.0.0.0/8",
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.0.0.0/24",
+    "192.0.2.0/24",
+    "192.88.99.0/24",
+    "192.168.0.0/16",
+    "198.18.0.0/15",
+    "198.51.100.0/24",
+    "203.0.113.0/24",
+    "224.0.0.0/4",
+    "240.0.0.0/4",
     "255.255.255.255/32",
     // No "::ffff:0:0/96" blanket entry: mapped addresses are judged
     // by their embedded IPv4 (see is_global_unicast), so listing it
     // would block ::ffff:8.8.8.8. "::/96" is the deprecated
     // IPv4-compatible prefix (::127.0.0.1) and IS blanket-denied.
-    "::/96", "::/128", "::1/128", "64:ff9b::/96",
-    "64:ff9b:1::/48", "100::/64", "100:0:0:1::/64", "2001::/32",
-    "2001:2::/48", "2001:10::/28", "2001:20::/28", "2001:30::/28",
-    "2001:db8::/32", "2002::/16", "3fff::/20", "5f00::/16",
-    "fc00::/7", "fe80::/10", "fec0::/10", "ff00::/8",
+    "::/96",
+    "::/128",
+    "::1/128",
+    "64:ff9b::/96",
+    "64:ff9b:1::/48",
+    "100::/64",
+    "100:0:0:1::/64",
+    "2001::/32",
+    "2001:2::/48",
+    "2001:10::/28",
+    "2001:20::/28",
+    "2001:30::/28",
+    "2001:db8::/32",
+    "2002::/16",
+    "3fff::/20",
+    "5f00::/16",
+    "fc00::/7",
+    "fe80::/10",
+    "fec0::/10",
+    "ff00::/8",
 ];
 
 /// True only for globally routable unicast. IPv4-mapped IPv6 is
@@ -679,9 +705,8 @@ impl BlockList {
     pub fn from_json(&self, value: Either<Vec<String>, String>) -> napi::Result<()> {
         let values: Vec<String> = match value {
             Either::A(values) => values,
-            Either::B(json) => serde_json::from_str(&json).map_err(|e| {
-                napi::Error::from_reason(format!("Invalid blockList JSON: {e}"))
-            })?,
+            Either::B(json) => serde_json::from_str(&json)
+                .map_err(|e| napi::Error::from_reason(format!("Invalid blockList JSON: {e}")))?,
         };
         self.from_rules(&values).map_err(napi::Error::from_reason)
     }
@@ -797,7 +822,26 @@ mod tests {
 
     #[test]
     fn non_public_and_global_unicast() {
-        for blocked in ["0.0.0.1","100.64.0.1","192.0.2.1","192.88.99.1","224.0.0.1","::","::127.0.0.1","::a9fe:a9fe","64:ff9b::a00:1","::ffff:127.0.0.1","fe80::1","100:0:0:1::1","2001:2::1","2001:10::1","2001:20::1","2001:30::1","3fff::1","5f00::1"] {
+        for blocked in [
+            "0.0.0.1",
+            "100.64.0.1",
+            "192.0.2.1",
+            "192.88.99.1",
+            "224.0.0.1",
+            "::",
+            "::127.0.0.1",
+            "::a9fe:a9fe",
+            "64:ff9b::a00:1",
+            "::ffff:127.0.0.1",
+            "fe80::1",
+            "100:0:0:1::1",
+            "2001:2::1",
+            "2001:10::1",
+            "2001:20::1",
+            "2001:30::1",
+            "3fff::1",
+            "5f00::1",
+        ] {
             assert!(!is_global_unicast(ip(blocked)), "{blocked}");
         }
         assert!(is_global_unicast(ip("8.8.8.8")));
@@ -810,14 +854,14 @@ mod tests {
         // Embedded loopback/private must not pass via translation,
         // and even a public embedded IPv4 is excluded outright.
         for blocked in [
-            "64:ff9b::7f00:1",     // NAT64 -> 127.0.0.1
-            "64:ff9b::a00:1",      // NAT64 -> 10.0.0.1
-            "64:ff9b::808:808",    // NAT64 -> 8.8.8.8, still excluded
-            "64:ff9b:1::7f00:1",   // NAT64 local-use -> 127.0.0.1
-            "64:ff9b:1::808:808",  // local-use, public embedded
-            "2002:7f00:1::",       // 6to4, 127.0.0.1 in bits 16-47
-            "2002:808:808::",      // 6to4, public embedded
-            "2002:a00:1::1",       // 6to4 -> 10.0.0.1
+            "64:ff9b::7f00:1",    // NAT64 -> 127.0.0.1
+            "64:ff9b::a00:1",     // NAT64 -> 10.0.0.1
+            "64:ff9b::808:808",   // NAT64 -> 8.8.8.8, still excluded
+            "64:ff9b:1::7f00:1",  // NAT64 local-use -> 127.0.0.1
+            "64:ff9b:1::808:808", // local-use, public embedded
+            "2002:7f00:1::",      // 6to4, 127.0.0.1 in bits 16-47
+            "2002:808:808::",     // 6to4, public embedded
+            "2002:a00:1::1",      // 6to4 -> 10.0.0.1
         ] {
             assert!(!is_global_unicast(ip(blocked)), "{blocked}");
         }

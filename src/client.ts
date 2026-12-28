@@ -30,13 +30,9 @@ export class Client {
     }
     this.stack.all("/*", async (c) => {
       const parsed = new URL(c.req.url, "http://localhost");
-      const url = baseUrl
-        ? `${baseUrl}${parsed.pathname}${parsed.search}`
-        : c.req.url;
+      const url = baseUrl ? `${baseUrl}${parsed.pathname}${parsed.search}` : c.req.url;
       const body =
-        c.req.method === "GET" || c.req.method === "HEAD"
-          ? undefined
-          : await c.req.arrayBuffer();
+        c.req.method === "GET" || c.req.method === "HEAD" ? undefined : await c.req.arrayBuffer();
       const headers = Object.fromEntries(
         Object.entries(c.req.header()).filter(
           ([name]) =>

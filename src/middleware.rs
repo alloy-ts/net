@@ -162,9 +162,12 @@ fn append_vary(response: &mut Response, value: &str) {
 /// any origin (`*`), the usual methods, request headers reflected.
 #[derive(Clone, Debug)]
 pub struct CorsOptions {
-    /// Allowed origins. `None` allows any origin (`*`, or the request
-    /// origin reflected when credentials are enabled, since `*` is
-    /// invalid with credentials).
+    /// Allowed origins. `None` (or a list containing only `"*"`)
+    /// allows any origin as `*` — but only without credentials.
+    /// With `allow_credentials`, a wildcard never reflects the
+    /// request origin: credentials require an explicit origin
+    /// allowlist, and a wildcard configuration fails closed (no
+    /// CORS headers) rather than trusting arbitrary origins.
     pub origin: Option<Vec<String>>,
     pub allow_methods: Vec<String>,
     /// `None` reflects `Access-Control-Request-Headers`.
@@ -196,19 +199,22 @@ pub fn cors<E: Send + Sync + 'static>(options: CorsOptions) -> Middleware<E> {
         async move {
             let request_origin = ctx.req.header("origin").map(str::to_owned);
             let allowed_origin = match (&options.origin, &request_origin) {
-                (None, _) if options.allow_credentials => request_origin.clone(),
-                (None, _) => Some("*".to_owned()),
-                (Some(list), Some(origin)) if list.iter().any(|allowed| allowed == origin) => {
+                // Explicit allowlist match: reflect that exact origin.
+                // This is the only path that may carry credentials.
+                (Some(list), Some(origin))
+                    if origin != "*" && list.iter().any(|allowed| allowed == origin) =>
+                {
                     Some(origin.clone())
                 }
-                // "*" is invalid with credentials: reflect the
-                // request origin instead (Vary: Origin is set below).
-                (Some(list), _) if list.iter().any(|allowed| allowed == "*") => {
-                    if options.allow_credentials {
-                        request_origin.clone()
-                    } else {
-                        Some("*".to_owned())
-                    }
+                // Wildcard (`None` or "*") without credentials: "*".
+                // With credentials it fails closed — reflecting an
+                // arbitrary request origin with credentials would let
+                // any site read authenticated responses.
+                (None, _) if !options.allow_credentials => Some("*".to_owned()),
+                (Some(list), _)
+                    if !options.allow_credentials && list.iter().any(|allowed| allowed == "*") =>
+                {
+                    Some("*".to_owned())
                 }
                 _ => None,
             };
@@ -891,31 +897,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cors_credentials_never_emits_star() {
-        let app = layered(cors(CorsOptions {
-            origin: Some(vec!["*".to_owned()]),
-            allow_credentials: true,
-            ..Default::default()
-        }));
-        let preflight = dispatch(
+    async fn cors_credentials_wildcard_fails_closed() {
+        // "*" or None with credentials must never reflect an
+        // arbitrary request origin; explicit allowlist required.
+        for origin in [Some(vec!["*".to_owned()]), None] {
+            let app = layered(cors(CorsOptions {
+                origin,
+                allow_credentials: true,
+                ..Default::default()
+            }));
+            let preflight = dispatch(
+                &app,
+                request(
+                    "OPTIONS",
+                    "/hello",
+                    &[
+                        ("origin", "https://evil.example"),
+                        ("access-control-request-method", "GET"),
+                    ],
+                ),
+            )
+            .await;
+            assert_eq!(preflight.status, 204);
+            assert_eq!(
+                header(&preflight, "access-control-allow-origin"),
+                None,
+                "wildcard + credentials must not reflect origin"
+            );
+            assert_eq!(header(&preflight, "access-control-allow-credentials"), None);
+            let actual = dispatch(
+                &app,
+                request("GET", "/hello", &[("origin", "https://evil.example")]),
+            )
+            .await;
+            assert_eq!(header(&actual, "access-control-allow-origin"), None);
+            assert_eq!(header(&actual, "access-control-allow-credentials"), None);
+        }
+        // Wildcard without credentials still emits "*".
+        let app = layered(cors(CorsOptions::default()));
+        let actual = dispatch(
             &app,
-            request(
-                "OPTIONS",
-                "/hello",
-                &[
-                    ("origin", "https://example.com"),
-                    ("access-control-request-method", "GET"),
-                ],
-            ),
+            request("GET", "/hello", &[("origin", "https://example.com")]),
         )
         .await;
-        assert_eq!(preflight.status, 204);
-        assert_eq!(
-            header(&preflight, "access-control-allow-origin"),
-            Some("https://example.com"),
-            "credentials reflect the origin, never *"
-        );
-        assert!(header(&preflight, "vary").unwrap().contains("Origin"));
+        assert_eq!(header(&actual, "access-control-allow-origin"), Some("*"));
+        assert_eq!(header(&actual, "access-control-allow-credentials"), None);
     }
 
     #[tokio::test]

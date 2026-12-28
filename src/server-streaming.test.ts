@@ -38,9 +38,7 @@ describe("streamed bodies", () => {
     const response = await stack.request("/stream");
     expect(response.status).toBe(200);
     expect(response.body).toBeInstanceOf(ReadableStream);
-    expect(await readAll(response.body as ReadableStream<Uint8Array>)).toBe(
-      "chunkchunkchunk",
-    );
+    expect(await readAll(response.body as ReadableStream<Uint8Array>)).toBe("chunkchunkchunk");
   });
 
   test("a Response with a ReadableStream body is adopted, not buffered", async () => {
@@ -61,9 +59,7 @@ describe("streamed bodies", () => {
       const client = connect(port, "127.0.0.1");
       const chunks: Buffer[] = [];
       client.on("data", (chunk: Buffer) => chunks.push(chunk));
-      client.write(
-        "GET /stream HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-      );
+      client.write("GET /stream HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
       await once(client, "end");
       client.destroy();
       const raw = Buffer.concat(chunks).toString();
@@ -175,5 +171,4 @@ describe("streamed bodies", () => {
       await server.stop();
     }
   });
-
 });

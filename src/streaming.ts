@@ -52,7 +52,7 @@ export function streamSSE(
   let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
   let cancelled = false;
   let closing = false;
-  
+
   let terminalError: unknown;
   let capacityWaiter: (() => void) | undefined;
 
@@ -108,9 +108,7 @@ export function streamSSE(
     }
     if (pendingWrites >= 2) {
       return observeWrite(
-        Promise.reject(
-          new Error("too many pending SSE writes; await writeSSE/heartbeat"),
-        ),
+        Promise.reject(new Error("too many pending SSE writes; await writeSSE/heartbeat")),
       );
     }
     pendingWrites += 1;
@@ -126,7 +124,9 @@ export function streamSSE(
     }
     const run = async (): Promise<void> => {
       while (!cancelled && !terminalError && controller && (controller.desiredSize ?? 0) <= 0) {
-        await new Promise<void>((resolve) => { capacityWaiter = resolve; });
+        await new Promise<void>((resolve) => {
+          capacityWaiter = resolve;
+        });
         // Let a producer failure/cancel landing in the same tick win
         // over enqueueing a queued frame.
         await Promise.resolve();
@@ -138,8 +138,12 @@ export function streamSSE(
     const mine = inFlight.then(run, run);
     inFlight = mine;
     void mine.then(
-      () => { pendingWrites -= 1; },
-      () => { pendingWrites -= 1; },
+      () => {
+        pendingWrites -= 1;
+      },
+      () => {
+        pendingWrites -= 1;
+      },
     );
     return observeWrite(mine);
   };
@@ -167,9 +171,7 @@ export function streamSSE(
         // SSE line prefixes/UTF-8 expansion are conservatively budgeted at
         // eight output bytes per UTF-16 code unit plus fixed framing.
         const inputUnits =
-          (event.data?.length ?? 0) +
-          (event.event?.length ?? 0) +
-          (event.id?.length ?? 0);
+          (event.data?.length ?? 0) + (event.event?.length ?? 0) + (event.id?.length ?? 0);
         if (inputUnits > MAX_SSE_FRAME_BYTES) {
           throw new RangeError("SSE event fields exceed the frame input budget");
         }
@@ -181,7 +183,9 @@ export function streamSSE(
       });
     },
     heartbeat() {
-      return write(() => Uint8Array.from(net.sseFrame({ comment: "heartbeat" }) as unknown as Uint8Array));
+      return write(() =>
+        Uint8Array.from(net.sseFrame({ comment: "heartbeat" }) as unknown as Uint8Array),
+      );
     },
     close,
   };

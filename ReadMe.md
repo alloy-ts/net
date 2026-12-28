@@ -117,8 +117,8 @@ const server = serve({
   fetch: (c) => c.text("not found", 404),
   error: (error) => new Response("handled", { status: 500 }),
 });
-await server.ready;          // bound port; binding is async
-server.reload({ routes });   // swap routes, listener stays bound
+await server.ready; // bound port; binding is async
+server.reload({ routes }); // swap routes, listener stays bound
 await server.stop();
 
 // Or host an existing stack / single handler, listen when ready:

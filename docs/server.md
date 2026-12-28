@@ -11,11 +11,11 @@ Each adapter only converts between its platform's request/response
 types and the core's buffered types, and supplies a timer when a
 timeout is configured.
 
-| Adapter | Entry point | Transport |
-| --- | --- | --- |
-| Native Rust | `alloy_net::native::serve(app, env, host, port)` | Axum listener |
-| Node (N-API) | `new Stack(options)`, `await app.serve({port}).start()` | Axum listener, JS handlers |
-| Cloudflare Worker | `alloy_net::worker::dispatch(&app, req, env)` | `#[event(fetch)]`, wasm32 |
+| Adapter           | Entry point                                             | Transport                  |
+| ----------------- | ------------------------------------------------------- | -------------------------- |
+| Native Rust       | `alloy_net::native::serve(app, env, host, port)`        | Axum listener              |
+| Node (N-API)      | `new Stack(options)`, `await app.serve({port}).start()` | Axum listener, JS handlers |
+| Cloudflare Worker | `alloy_net::worker::dispatch(&app, req, env)`           | `#[event(fetch)]`, wasm32  |
 
 ## Core API
 
@@ -103,26 +103,29 @@ caller already has.
 import { serve, Server } from "@alloy-ts/net";
 
 const server = serve({
-  port: 0,                    // default 3000
-  hostname: "127.0.0.1",      // alias: host
-  middleware: [layer],        // first is outermost
+  port: 0, // default 3000
+  hostname: "127.0.0.1", // alias: host
+  middleware: [layer], // first is outermost
   routes: {
     "/ping": (c) => c.text("pong"),
     "/users/:id": (c) => new Response(c.req.param("id")),
-    "/status": () => new Response("OK"),    // factory per request
-    "/posts": { GET: list, POST: create },  // per-method map
+    "/status": () => new Response("OK"), // factory per request
+    "/posts": { GET: list, POST: create }, // per-method map
   },
   fetch: (c) => c.text("not found", 404),
   error: (error) => new Response("handled", { status: 500 }),
-  timeoutMs: 5000,            // handler timeout budget
+  timeoutMs: 5000, // handler timeout budget
 });
-await server.ready;           // resolves with the bound port
-server.listening; server.port; server.host; server.url;
-server.reload({ routes });    // swap compiled stack, no rebind
-await server.stop();          // alias: close()
+await server.ready; // resolves with the bound port
+server.listening;
+server.port;
+server.host;
+server.url;
+server.reload({ routes }); // swap compiled stack, no rebind
+await server.stop(); // alias: close()
 
-const other = new Server(app);          // existing stack, or one handler
-await other.listen(3000, "127.0.0.1");  // not listening until here
+const other = new Server(app); // existing stack, or one handler
+await other.listen(3000, "127.0.0.1"); // not listening until here
 ```
 
 Semantics:

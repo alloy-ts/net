@@ -70,7 +70,9 @@ describe("streamSSE", () => {
     let responseBody: ReadableStream<Uint8Array> | undefined;
     let secondWriteRejected = false;
     let secondWriteStarted!: () => void;
-    const started = new Promise<void>((resolve) => { secondWriteStarted = resolve; });
+    const started = new Promise<void>((resolve) => {
+      secondWriteStarted = resolve;
+    });
     streamSSE(
       { body: (body) => ((responseBody = body as ReadableStream<Uint8Array>), body) },
       async (stream) => {
@@ -89,7 +91,6 @@ describe("streamSSE", () => {
     await new Promise((resolve) => setTimeout(resolve, 10));
     expect(secondWriteRejected).toBe(true);
   });
-
 
   test("rejects oversized frames before they enter the stream queue", async () => {
     let responseBody: ReadableStream<Uint8Array> | undefined;
@@ -111,8 +112,12 @@ describe("streamSSE", () => {
 
   test("accepts a 2017-char data frame under the 16 KiB limit", async () => {
     let responseBody: ReadableStream<Uint8Array> | undefined;
-    streamSSE({ body: (body) => ((responseBody = body as ReadableStream<Uint8Array>), body) },
-      async (stream) => { await stream.writeSSE({ data: "x".repeat(2017) }); });
+    streamSSE(
+      { body: (body) => ((responseBody = body as ReadableStream<Uint8Array>), body) },
+      async (stream) => {
+        await stream.writeSSE({ data: "x".repeat(2017) });
+      },
+    );
     const reader = responseBody!.getReader();
     const first = await reader.read();
     expect(first.value!.byteLength).toBeGreaterThan(2017);

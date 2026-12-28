@@ -111,7 +111,9 @@ describe("Stack platform surface", () => {
 
     const flag = new native.net.AbortFlag();
     flag.abort();
-    await expect(new native.net.Request("http://127.0.0.1:1/").start(flag)).rejects.toThrow(/abort/i);
+    await expect(new native.net.Request("http://127.0.0.1:1/").start(flag)).rejects.toThrow(
+      /abort/i,
+    );
   });
 
   test("fetch rejects an aborted in-flight request", async () => {

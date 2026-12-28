@@ -178,8 +178,7 @@ impl<T: Clone> Router<T> for RegExpRouter<T> {
             });
         }
         matched.sort_by(|a, b| {
-            cmp_specificity(&a.specificity, &b.specificity)
-                .then(a.index.cmp(&b.index))
+            cmp_specificity(&a.specificity, &b.specificity).then(a.index.cmp(&b.index))
         });
         matched
     }
@@ -282,8 +281,7 @@ impl<T: Clone> Router<T> for TrieRouter<T> {
             })
             .collect();
         matched.sort_by(|a, b| {
-            cmp_specificity(&a.specificity, &b.specificity)
-                .then(a.index.cmp(&b.index))
+            cmp_specificity(&a.specificity, &b.specificity).then(a.index.cmp(&b.index))
         });
         matched
     }

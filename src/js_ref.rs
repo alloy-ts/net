@@ -127,7 +127,9 @@ fn queue_for(env: &Env) -> Result<Arc<CleanupQueue>> {
                 sys::ThreadsafeFunctionReleaseMode::abort,
             );
         }
-        return Err(Error::from_reason("failed to register JavaScript environment cleanup hook"));
+        return Err(Error::from_reason(
+            "failed to register JavaScript environment cleanup hook",
+        ));
     }
     lock(registry()).insert(key, queue.clone());
     Ok(queue)
@@ -174,7 +176,9 @@ impl JsRef {
             ));
         }
         if !*lock(&self.0.queue.alive) {
-            return Err(Error::from_reason("JavaScript reference environment is shutting down"));
+            return Err(Error::from_reason(
+                "JavaScript reference environment is shutting down",
+            ));
         }
         let mut result = std::ptr::null_mut();
         check_status!(unsafe {

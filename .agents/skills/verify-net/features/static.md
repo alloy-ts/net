@@ -1,4 +1,5 @@
 # static — verified (example server)
+
 Drive: `createStaticServer(dir,{port:0})` from examples/server-static.ts;
 fetch /data.json, /, /missing.json.
 Observe: application/json content-type; the JSON body round-trips;

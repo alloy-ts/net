@@ -46,10 +46,7 @@ export type ServeReloadOptions = {
   [K in keyof ServeOptions]?: ServeOptions[K] | null;
 };
 
-export type RouteValue =
-  | ServeHandler
-  | Response
-  | Partial<Record<string, ServeHandler | Response>>;
+export type RouteValue = ServeHandler | Response | Partial<Record<string, ServeHandler | Response>>;
 
 export interface ServeOptions {
   port?: number;
@@ -151,7 +148,11 @@ export function compileServeOptions(options: ServeOptions): Stack {
       for (const [method, handler] of Object.entries(value)) {
         if (handler === undefined) continue;
         const verb = method.toUpperCase();
-        if (!["GET","POST","PUT","DELETE","PATCH","HEAD","OPTIONS","QUERY","ALL"].includes(verb)) {
+        if (
+          !["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "QUERY", "ALL"].includes(
+            verb,
+          )
+        ) {
           throw new TypeError(`unknown route method "${method}"`);
         }
         const fn = adaptValue(handler) as never;
@@ -226,8 +227,13 @@ export class Server extends NativeServer {
     checkUnsupported(options);
     if (isStack) {
       for (const key of Object.keys(options)) {
-        if (!["port", "host", "hostname"].includes(key) && (options as Record<string, unknown>)[key] !== undefined) {
-          throw new TypeError(`serve option "${key}" cannot configure a supplied Stack; only port/host/hostname are listener options`);
+        if (
+          !["port", "host", "hostname"].includes(key) &&
+          (options as Record<string, unknown>)[key] !== undefined
+        ) {
+          throw new TypeError(
+            `serve option "${key}" cannot configure a supplied Stack; only port/host/hostname are listener options`,
+          );
         }
       }
     }
@@ -276,12 +282,33 @@ export class Server extends NativeServer {
     );
     const server = this;
     let lastPath = "/";
-    const routeMethods = new Set(["get", "post", "put", "delete", "patch", "head", "options", "query", "all"]);
+    const routeMethods = new Set([
+      "get",
+      "post",
+      "put",
+      "delete",
+      "patch",
+      "head",
+      "options",
+      "query",
+      "all",
+    ]);
     const kinds: Record<string, ImperativeKind> = {
-      get: "route", post: "route", put: "route", delete: "route",
-      patch: "route", head: "route", options: "route", query: "route",
-      all: "route", on: "route", route: "route", mount: "route",
-      use: "middleware", notFound: "notFound", onError: "error",
+      get: "route",
+      post: "route",
+      put: "route",
+      delete: "route",
+      patch: "route",
+      head: "route",
+      options: "route",
+      query: "route",
+      all: "route",
+      on: "route",
+      route: "route",
+      mount: "route",
+      use: "middleware",
+      notFound: "notFound",
+      onError: "error",
     };
     // Decorate a real N-API Stack instance rather than returning a Proxy:
     // native ClassInstance arguments (for route/mount) must remain unwrap-able.
@@ -307,11 +334,15 @@ export class Server extends NativeServer {
               routeMethods.has(name) && typeof args[0] === "string"
                 ? args[0]
                 : name === "on"
-                  ? Array.isArray(args[1]) ? String(args[1][args[1].length - 1] ?? previousPath) : String(args[1] ?? previousPath)
+                  ? Array.isArray(args[1])
+                    ? String(args[1][args[1].length - 1] ?? previousPath)
+                    : String(args[1] ?? previousPath)
                   : previousPath;
             server.#record(kind, (stack) => {
               const scoped = prefixes.reduce((current, prefix) => current.basePath(prefix), stack);
-              const method = (scoped as unknown as Record<string, (...values: unknown[]) => unknown>)[name];
+              const method = (
+                scoped as unknown as Record<string, (...values: unknown[]) => unknown>
+              )[name];
               // Rehydrate the view-local implicit path when a chained
               // registration omits its path after a generation swap.
               if (routeMethods.has(name) && typeof args[0] !== "string") {
@@ -322,8 +353,13 @@ export class Server extends NativeServer {
             lastPath = nextPath;
             return target;
           }
-          const scoped = prefixes.reduce((current, prefix) => current.basePath(prefix), server.#current);
-          const method = (scoped as unknown as Record<string, (...values: unknown[]) => unknown>)[name];
+          const scoped = prefixes.reduce(
+            (current, prefix) => current.basePath(prefix),
+            server.#current,
+          );
+          const method = (scoped as unknown as Record<string, (...values: unknown[]) => unknown>)[
+            name
+          ];
           const result = method!.apply(scoped, args);
           return result === scoped ? target : result;
         },
@@ -338,7 +374,9 @@ export class Server extends NativeServer {
   }
 
   override get version(): bigint {
-    return Object.getOwnPropertyDescriptor(NativeServer.prototype, "version")?.get?.call(this) as bigint;
+    return Object.getOwnPropertyDescriptor(NativeServer.prototype, "version")?.get?.call(
+      this,
+    ) as bigint;
   }
 
   #publish(): void {
@@ -527,8 +565,7 @@ export class Server extends NativeServer {
       await this.#stopping;
       return this.listen(port, host, callback);
     }
-    const options =
-      typeof port === "object" && port !== null ? port : { port, host: undefined };
+    const options = typeof port === "object" && port !== null ? port : { port, host: undefined };
     const listenHost =
       options.host ?? options.hostname ?? (typeof host === "string" ? host : undefined);
     const done = typeof host === "function" ? host : callback;
@@ -568,9 +605,7 @@ export class Server extends NativeServer {
    */
   reload(patch: ServeReloadOptions): this {
     if (this.#direct) {
-      throw new Error(
-        "reload needs an overlay config base; direct-stack server has none",
-      );
+      throw new Error("reload needs an overlay config base; direct-stack server has none");
     }
     if (this.#state === "binding" || this.#state === "stopping") {
       throw new Error("reload during bind/stop transition");

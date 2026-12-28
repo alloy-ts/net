@@ -100,10 +100,13 @@ describe("MDN Request conformance — native NAPI class", () => {
     expect(withPolicy.referrerPolicy).toBe("no-referrer");
     expect(new native.net.Request(withPolicy).referrerPolicy).toBe("no-referrer");
     expect(
-      new native.net.Request(url, { referrerPolicy: "strict-origin-when-cross-origin" }).referrerPolicy,
+      new native.net.Request(url, { referrerPolicy: "strict-origin-when-cross-origin" })
+        .referrerPolicy,
     ).toBe("strict-origin-when-cross-origin");
 
-    expect(() => new native.net.Request(url, { referrerPolicy: "invalid" })).toThrow(/referrerPolicy/);
+    expect(() => new native.net.Request(url, { referrerPolicy: "invalid" })).toThrow(
+      /referrerPolicy/,
+    );
   });
 
   test("signal is the native abort handle and stops start()", async () => {

@@ -142,4 +142,3 @@ impl<E> Context<E> {
             .header("cache-control", "no-cache")
     }
 }
-

@@ -24,14 +24,14 @@ Could not resolve host: github.com
 
 As a result, dependencies could not be installed and no test commands were run.
 
-| Command | Result |
-|---|---|
-| `npm ci --ignore-scripts` | BLOCKED — checkout unavailable |
-| `npm run ci -- build check test` | NOT RUN |
-| `npm run check` | NOT RUN |
-| `npm test` | NOT RUN |
-| Native-addon HTTP/stream cancellation tests | NOT RUN |
-| Cross-target N-API builds | NOT RUN |
+| Command                                     | Result                         |
+| ------------------------------------------- | ------------------------------ |
+| `npm ci --ignore-scripts`                   | BLOCKED — checkout unavailable |
+| `npm run ci -- build check test`            | NOT RUN                        |
+| `npm run check`                             | NOT RUN                        |
+| `npm test`                                  | NOT RUN                        |
+| Native-addon HTTP/stream cancellation tests | NOT RUN                        |
+| Cross-target N-API builds                   | NOT RUN                        |
 
 ## Interpretation
 

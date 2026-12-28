@@ -1,6 +1,9 @@
 # serve-overlay — verified by conformance suites below:
+
 # cargo 54/54, TS 119/119 (19 files), build/types/wasm32 exit 0,
+
 # 2026-12-27 on feat/activeslot-specificity.
+
 Drive: `src/serve-overlay.test.ts` conformance suite — specificity
 (static beats param), 405 + Allow "GET, HEAD, POST", OPTIONS 405,
 HEAD stripped, body-bearing static Response throws (factory rule),

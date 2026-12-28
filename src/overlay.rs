@@ -88,9 +88,7 @@ impl<E> Clone for Imperative<E> {
                 path: path.clone(),
                 handler: handler.clone(),
             },
-            Imperative::Middleware(middleware) => {
-                Imperative::Middleware(middleware.clone())
-            }
+            Imperative::Middleware(middleware) => Imperative::Middleware(middleware.clone()),
             Imperative::NotFound(handler) => Imperative::NotFound(handler.clone()),
             Imperative::Error(handler) => Imperative::Error(handler.clone()),
         }
@@ -271,12 +269,7 @@ impl<E> ServeOptions<E> {
         });
     }
 
-    pub(crate) fn imperative_route(
-        &mut self,
-        method: String,
-        path: String,
-        handler: HandlerFn<E>,
-    ) {
+    pub(crate) fn imperative_route(&mut self, method: String, path: String, handler: HandlerFn<E>) {
         self.imperative.push(Imperative::Route {
             method,
             path,

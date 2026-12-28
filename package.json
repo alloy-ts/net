@@ -3,10 +3,10 @@
   "version": "0.0.0",
   "description": "Hono-style HTTP server for alloy-ts, implemented in Rust on Axum over N-API.",
   "keywords": [
+    "axum",
     "hono",
     "http",
     "napi",
-    "axum",
     "server"
   ],
   "license": "Unlicense",
@@ -49,6 +49,7 @@
     "@oxc-node/core": "^0.1.7",
     "@types/node": "^26.6.5",
     "emnapi": "^1.11.3",
+    "typescript": "^7.0.2",
     "vite-plus": "1.6.0"
   },
   "peerDependencies": {

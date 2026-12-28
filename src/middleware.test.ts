@@ -17,9 +17,7 @@ describe("built-in middleware (net namespace)", () => {
       },
     });
     expect(preflight.status).toBe(204);
-    expect(preflight.headers.get("access-control-allow-origin")).toBe(
-      "https://example.com",
-    );
+    expect(preflight.headers.get("access-control-allow-origin")).toBe("https://example.com");
     expect(preflight.headers.get("access-control-max-age")).toBe("600");
 
     const actual = await stack.request("/hello", {
@@ -27,11 +25,20 @@ describe("built-in middleware (net namespace)", () => {
     });
     expect(actual.status).toBe(200);
     expect(await actual.text()).toBe("hello");
-    expect(actual.headers.get("access-control-allow-origin")).toBe(
-      "https://example.com",
-    );
+    expect(actual.headers.get("access-control-allow-origin")).toBe("https://example.com");
     expect(actual.headers.get("x-content-type-options")).toBe("nosniff");
     expect(actual.headers.get("x-request-id")).toMatch(/^req-\d+$/);
+  });
+
+  test("cors credentials without explicit origin fails closed", async () => {
+    const stack = new Stack();
+    stack.use("/*", net.cors({ allowCredentials: true }));
+    stack.get("/hello", (c) => c.text("hello"));
+    const res = await stack.request("/hello", {
+      headers: { origin: "https://evil.example" },
+    });
+    expect(res.headers.get("access-control-allow-origin")).toBeNull();
+    expect(res.headers.get("access-control-allow-credentials")).toBeNull();
   });
 
   test("etag 304 and bearer auth", async () => {

@@ -141,10 +141,7 @@ impl StreamRegistry {
         if !self.terminal.swap(true, Ordering::SeqCst)
             && let Some(abort) = self.abort.lock_recover().clone()
         {
-            abort.call(
-                reason.to_owned(),
-                ThreadsafeFunctionCallMode::NonBlocking,
-            );
+            abort.call(reason.to_owned(), ThreadsafeFunctionCallMode::NonBlocking);
         }
     }
 }
@@ -258,7 +255,7 @@ impl JsHandler {
                 Err(_) => {
                     ctx.env.streams.abort_once("Handler timeout");
                     return Err(net::Error::timeout());
-                },
+                }
             },
             None => call.await,
         };
@@ -725,7 +722,10 @@ impl Stack {
             listening: AtomicBool::new(false),
             slot: Arc::new(ActiveSlot::new(
                 net_server.snapshot(),
-                Some(Arc::new(JsGeneration { not_found: None, timeout })),
+                Some(Arc::new(JsGeneration {
+                    not_found: None,
+                    timeout,
+                })),
             )),
             net: net_server.clone(),
             not_found_js: StdMutex::new(None),
@@ -898,7 +898,13 @@ impl Stack {
                     false,
                 )?;
                 if let Some(extra) = &extra {
-                    self.add_route(&env, &route_method.to_ascii_uppercase(), route_path, extra, false)?;
+                    self.add_route(
+                        &env,
+                        &route_method.to_ascii_uppercase(),
+                        route_path,
+                        extra,
+                        false,
+                    )?;
                 }
             }
         }
@@ -1111,7 +1117,10 @@ impl Stack {
 
     /// Wrap this stack in a server (listener). Does not start it:
     /// `await stack.serve({ port: 0 }).start()`.
-    #[napi(ts_args_type = "options?: { port?: number; host?: string }", ts_return_type = "Server")]
+    #[napi(
+        ts_args_type = "options?: { port?: number; host?: string }",
+        ts_return_type = "Server"
+    )]
     pub fn serve(&self, options: Option<Object>) -> Result<Server> {
         Server::from_stack(self, options)
     }
@@ -1182,8 +1191,7 @@ impl Server {
     pub fn replace_stack(&self, stack: ClassInstance<Stack>) -> u64 {
         *self.view.inner.not_found_js.lock_recover() =
             stack.view.inner.not_found_js.lock_recover().clone();
-        *self.view.inner.timeout.lock_recover() =
-            *stack.view.inner.timeout.lock_recover();
+        *self.view.inner.timeout.lock_recover() = *stack.view.inner.timeout.lock_recover();
         let builder = stack.view.inner.net.clone();
         let config = Arc::new(JsGeneration {
             not_found: self.view.inner.not_found_js.lock_recover().clone(),
@@ -1210,7 +1218,10 @@ impl Server {
             return;
         }
         if let Some(port) = port {
-            self.view.inner.configured_port.store(port, Ordering::SeqCst);
+            self.view
+                .inner
+                .configured_port
+                .store(port, Ordering::SeqCst);
         }
         if let Some(host) = host {
             *self.view.inner.host.lock_recover() = host;
@@ -1289,18 +1300,12 @@ fn publish_generation(inner: &Arc<Inner>) {
 /// generation config. Only explicit config mutations replace fields;
 /// ordinary route/middleware registration must not resurrect stale
 /// per-Server copies when multiple direct servers share one slot.
-fn publish_generation_with(
-    inner: &Arc<Inner>,
-    update: impl FnOnce(&mut JsGeneration),
-) {
+fn publish_generation_with(inner: &Arc<Inner>, update: impl FnOnce(&mut JsGeneration)) {
     let builder = inner.net.clone();
     let _ = inner.slot.transact(|generation| {
         let mut config = generation.config.as_deref().cloned().unwrap_or_default();
         update(&mut config);
-        Ok::<_, crate::active_slot::ReloadError>((
-            builder.snapshot(),
-            Some(Arc::new(config)),
-        ))
+        Ok::<_, crate::active_slot::ReloadError>((builder.snapshot(), Some(Arc::new(config))))
     });
 }
 
@@ -1682,9 +1687,8 @@ fn signal_object(env: &Env, ctx: &NetContext<JsEnv>) -> Result<Unknown<'static>>
     let timeout_active = ctx.env.streams.timeout_active.clone();
     let controller_ref = create_js_ref(env, &controller)?;
     let abort_ref = controller_ref.clone();
-    let abort_callback: Function<String, ()> = env.create_function_from_closure(
-        "abortRequestSignal",
-        move |ctx| {
+    let abort_callback: Function<String, ()> =
+        env.create_function_from_closure("abortRequestSignal", move |ctx| {
             let reason: String = ctx.first_arg()?;
             if let Ok(controller) = abort_ref.get(ctx.env) {
                 let object: Object =
@@ -1694,8 +1698,7 @@ fn signal_object(env: &Env, ctx: &NetContext<JsEnv>) -> Result<Unknown<'static>>
                 }
             }
             Ok(())
-        },
-    )?;
+        })?;
     let abort = Arc::new(
         abort_callback
             .build_threadsafe_function::<String>()
@@ -1726,9 +1729,8 @@ fn signal_object(env: &Env, ctx: &NetContext<JsEnv>) -> Result<Unknown<'static>>
             remaining.as_millis().min(u32::MAX as u128) as u32,
         )))?;
         let timer_ref = StdMutex::new(Some(create_js_ref(env, &timer)?));
-        let cleanup_fn: Function<(), ()> = env.create_function_from_closure(
-            "clearRequestTimeout",
-            move |ctx| {
+        let cleanup_fn: Function<(), ()> =
+            env.create_function_from_closure("clearRequestTimeout", move |ctx| {
                 if let Some(timer_ref) = timer_ref.lock_recover().take() {
                     if let Ok(global) = ctx.env.get_global()
                         && let Ok(clear) =
@@ -1740,8 +1742,7 @@ fn signal_object(env: &Env, ctx: &NetContext<JsEnv>) -> Result<Unknown<'static>>
                     let _ = timer_ref.unref(ctx.env);
                 }
                 Ok(())
-            },
-        )?;
+            })?;
         let cleanup = cleanup_fn
             .build_threadsafe_function::<()>()
             .callee_handled::<false>()
@@ -1792,9 +1793,9 @@ fn build_context(env: &Env, ctx: &NetContext<JsEnv>) -> Result<Object<'static>> 
     attach_body_method(env, &mut req_object, "formData")?;
     object.set_named_property("req", req_object)?;
     match ctx.env.env_value.as_ref().and_then(|r| r.get(env).ok()) {
-            Some(value) => object.set_named_property("env", value)?,
-            None => object.set_named_property("env", undefined(env)?)?,
-        }
+        Some(value) => object.set_named_property("env", value)?,
+        None => object.set_named_property("env", undefined(env)?)?,
+    }
     let execution = state
         .lock_recover()
         .execution
@@ -2320,9 +2321,8 @@ fn is_readable_stream(env: &Env, value: &Unknown) -> Result<bool> {
 /// A response reader whose drop cancels the JavaScript source. Axum drops
 /// this stream when the HTTP peer disconnects before the body is exhausted.
 struct CancelOnDropStream {
-    inner: Pin<
-        Box<dyn futures_core::Stream<Item = std::result::Result<Bytes, StreamError>> + Send>,
-    >,
+    inner:
+        Pin<Box<dyn futures_core::Stream<Item = std::result::Result<Bytes, StreamError>> + Send>>,
     cancel: Option<napi::bindgen_prelude::ReaderCancelHandle>,
     abort: Option<Arc<AbortFn>>,
     terminal: Arc<AtomicBool>,
@@ -2331,10 +2331,7 @@ struct CancelOnDropStream {
 impl futures_core::Stream for CancelOnDropStream {
     type Item = std::result::Result<Bytes, StreamError>;
 
-    fn poll_next(
-        self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-    ) -> Poll<Option<Self::Item>> {
+    fn poll_next(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
         let result = futures_core::Stream::poll_next(this.inner.as_mut(), cx);
         if matches!(result, Poll::Ready(None)) {
@@ -2359,7 +2356,9 @@ impl Drop for CancelOnDropStream {
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
             runtime.spawn(async move {
-                let _ = cancel.cancel(Some("HTTP response body dropped".to_owned())).await;
+                let _ = cancel
+                    .cancel(Some("HTTP response body dropped".to_owned()))
+                    .await;
             });
         }
     }
@@ -2805,7 +2804,10 @@ async fn call_legacy(
         return Ok(None);
     };
     let id = inner.pending.next_id.fetch_add(1, Ordering::Relaxed);
-    let streams = Arc::new(StreamRegistry::for_request(prepared.method.eq_ignore_ascii_case("HEAD"), false));
+    let streams = Arc::new(StreamRegistry::for_request(
+        prepared.method.eq_ignore_ascii_case("HEAD"),
+        false,
+    ));
     inner
         .pending
         .legacy
@@ -3179,9 +3181,10 @@ async fn axum_start(inner: Arc<Inner>, extra: Router) -> Result<u16> {
         .lock_recover()
         .parse::<std::net::IpAddr>()
         .map_err(|error| Error::from_reason(error.to_string()))?;
-    let listener = tokio::net::TcpListener::bind((address, inner.configured_port.load(Ordering::SeqCst)))
-        .await
-        .map_err(|error| Error::from_reason(error.to_string()))?;
+    let listener =
+        tokio::net::TcpListener::bind((address, inner.configured_port.load(Ordering::SeqCst)))
+            .await
+            .map_err(|error| Error::from_reason(error.to_string()))?;
     let bound = listener
         .local_addr()
         .map_err(|error| Error::from_reason(error.to_string()))?
@@ -3256,7 +3259,11 @@ async fn axum_dispatch(
             inner.bound_port.load(Ordering::SeqCst)
         )
     } else {
-        format!("{}:{}", inner.host.lock_recover(), inner.bound_port.load(Ordering::SeqCst))
+        format!(
+            "{}:{}",
+            inner.host.lock_recover(),
+            inner.bound_port.load(Ordering::SeqCst)
+        )
     };
     let authority = parts
         .headers
@@ -3308,7 +3315,10 @@ async fn axum_dispatch(
         response = response.header(name, value);
     }
     if wire.head && status != StatusCode::NO_CONTENT && status != StatusCode::NOT_MODIFIED {
-        if let Some(length) = declared_length.or(wire.head_content_length).or(wire.body.len()) {
+        if let Some(length) = declared_length
+            .or(wire.head_content_length)
+            .or(wire.body.len())
+        {
             response = response.header(axum::http::header::CONTENT_LENGTH, length.to_string());
         }
     }
@@ -3334,10 +3344,7 @@ async fn axum_stop(inner: Arc<Inner>, drain: std::time::Duration) -> Result<()> 
     let mut running = inner.running.lock().await;
     if let Some(mut server) = running.take() {
         let _ = server.shutdown.send(());
-        if tokio::time::timeout(drain, &mut server.task)
-            .await
-            .is_err()
-        {
+        if tokio::time::timeout(drain, &mut server.task).await.is_err() {
             server.task.abort();
             let _ = server.task.await;
         }
