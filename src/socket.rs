@@ -181,6 +181,14 @@ impl Socket {
             }
         };
 
+        self.install_connected(stream, generation).await
+    }
+
+    /// Install a successfully connected stream, unless destroy()
+    /// landed while connect was in flight. Split out so the
+    /// destroyed/generation recheck is deterministically testable
+    /// without forcing a connect/destroy interleaving from JS.
+    async fn install_connected(&self, stream: TcpStream, generation: u64) -> napi::Result<()> {
         if self.destroyed.load(Ordering::SeqCst)
             || self.generation.load(Ordering::SeqCst) != generation
         {
@@ -423,4 +431,42 @@ pub async fn connect_socket(port: u16, host: Option<String>) -> napi::Result<Soc
     let sock = Socket::new();
     sock.connect(port, host).await?;
     Ok(sock)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn connected_pair() -> (TcpListener, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).await.unwrap();
+        let (_peer, _) = listener.accept().await.unwrap();
+        (listener, client)
+    }
+
+    #[tokio::test]
+    async fn install_connected_rejects_after_destroy() {
+        // Successful TCP connect, then destroy() lands before install:
+        // halves must never be installed on the destroyed socket.
+        let (_listener, stream) = connected_pair().await;
+        let socket = Socket::new();
+        let generation = socket.generation.load(Ordering::SeqCst);
+        socket.destroy().await.unwrap();
+        assert!(socket.install_connected(stream, generation).await.is_err());
+        assert!(socket.read_half.lock().await.is_none());
+        assert!(socket.write_half.lock().await.is_none());
+        assert!(socket.destroyed());
+    }
+
+    #[tokio::test]
+    async fn install_connected_accepts_live_socket() {
+        let (_listener, stream) = connected_pair().await;
+        let socket = Socket::new();
+        let generation = socket.generation.load(Ordering::SeqCst);
+        socket.install_connected(stream, generation).await.unwrap();
+        assert!(socket.read_half.lock().await.is_some());
+        assert!(socket.write_half.lock().await.is_some());
+        socket.destroy().await.unwrap();
+    }
 }

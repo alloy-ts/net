@@ -126,17 +126,29 @@ describe("streamSSE", () => {
 
   test("rejects a third unawaited write instead of queueing frames", async () => {
     let responseBody: ReadableStream<Uint8Array> | undefined;
-    let third: Promise<void> | undefined;
+    let writes: Promise<void>[] = [];
+    let producerDone: Promise<void> | undefined;
     streamSSE(
       { body: (body) => ((responseBody = body as ReadableStream<Uint8Array>), body) },
       (stream) => {
-        void stream.writeSSE({ data: "one" });
-        void stream.writeSSE({ data: "two" });
-        third = stream.writeSSE({ data: "three" });
-        return new Promise<void>(() => {});
+        writes = [
+          stream.writeSSE({ data: "one" }),
+          stream.writeSSE({ data: "two" }),
+          stream.writeSSE({ data: "three" }),
+        ];
+        // Producer settles on cancellation; nothing left unresolved.
+        producerDone = new Promise<void>((resolve) => {
+          stream.signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+        return producerDone;
       },
     );
-    await expect(third).rejects.toThrow(/too many pending SSE writes/);
+    await expect(writes[2]).rejects.toThrow(/too many pending SSE writes/);
     await responseBody!.cancel();
+    await producerDone;
+    // First frame was queued (resolves); capacity-blocked second
+    // rejects on cancel. Every write promise is observed.
+    await expect(writes[0]).resolves.toBeUndefined();
+    await expect(writes[1]).rejects.toThrow(/SSE stream is closed/);
   });
 });

@@ -8,6 +8,11 @@ import { net } from "../dist/index.js";
 
 // With a one-chunk queue, this also caps queued + producer-held frame bytes.
 const MAX_SSE_FRAME_BYTES = 16 * 1024;
+// Pending-write cap is derived from the stream queue size: one frame
+// queued per high-water-mark slot, plus one producer-held frame
+// waiting for capacity. Keep the two numbers tied, never literals.
+const SSE_HIGH_WATER_MARK = 1;
+const MAX_PENDING_SSE_WRITES = SSE_HIGH_WATER_MARK + 1;
 
 /** One Server-Sent Event. */
 export interface SSEEventInit {
@@ -83,7 +88,7 @@ export function streamSSE(
         wakeCapacityWaiter();
       },
     },
-    { highWaterMark: 1 },
+    { highWaterMark: SSE_HIGH_WATER_MARK },
   );
 
   const observeWrite = (promise: Promise<void>): Promise<void> => {
@@ -106,7 +111,7 @@ export function streamSSE(
     if (cancelled || closing) {
       return observeWrite(Promise.reject(new Error("SSE stream is closed")));
     }
-    if (pendingWrites >= 2) {
+    if (pendingWrites >= MAX_PENDING_SSE_WRITES) {
       return observeWrite(
         Promise.reject(new Error("too many pending SSE writes; await writeSSE/heartbeat")),
       );
