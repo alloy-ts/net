@@ -295,9 +295,10 @@ impl ListenerConfig {
 struct ReloadQueue {
     next_ticket: u64,
     serving_ticket: u64,
-    /// Thread currently compiling the active ticket. A nested synchronous
-    /// reload on that thread must fail instead of waiting on itself.
-    owner_thread: Option<std::thread::ThreadId>,
+    /// True while a ticket is compiling/publishing. New reload calls fail
+    /// fast during this window: waiting from a worker joined by the build
+    /// closure would otherwise deadlock the active ticket.
+    build_in_progress: bool,
 }
 
 pub struct CoreServer<E, C = ()> {
@@ -315,7 +316,7 @@ impl<E, C> CoreServer<E, C> {
             reload_queue: Mutex::new(ReloadQueue {
                 next_ticket: 0,
                 serving_ticket: 0,
-                owner_thread: None,
+                build_in_progress: false,
             }),
             reload_ready: Condvar::new(),
         }
@@ -380,8 +381,10 @@ impl<E, C> CoreServer<E, C> {
 
     /// Reload transaction with address validation. Calls are ticketed
     /// in arrival order and wait through Binding/Stopping transitions.
-    /// A reservation prevents a new bind from starting while compilation
-    /// and publication are in progress.
+    /// Once compilation starts, new calls fail fast with TransitionInProgress
+    /// rather than queueing behind the active build (which could deadlock if
+    /// that build synchronously waits for a worker attempting another reload).
+    /// A reservation prevents a new bind from starting during publication.
     pub fn reload<Err, F>(
         &self,
         host: &PatchField<String>,
@@ -396,8 +399,11 @@ impl<E, C> CoreServer<E, C> {
             .reload_queue
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let current_thread = std::thread::current().id();
-        if queue.owner_thread == Some(current_thread) {
+        // Do not enqueue while another ticket is compiling. In particular,
+        // a build closure may synchronously join a worker that attempts a
+        // nested reload; queuing that worker behind this ticket deadlocks.
+        // Calls already queued during bind/stop transitions retain FIFO order.
+        if queue.build_in_progress {
             return Err(Err::from(ReloadError::TransitionInProgress));
         }
         let ticket = queue.next_ticket;
@@ -434,7 +440,7 @@ impl<E, C> CoreServer<E, C> {
             match Self::validate_address_patch(&guard, host, port) {
                 Ok(next) => {
                     guard.address_reload_pending = true;
-                    queue.owner_thread = Some(current_thread);
+                    queue.build_in_progress = true;
                     drop(guard);
                     drop(queue);
                     break next;
@@ -468,7 +474,7 @@ impl<E, C> CoreServer<E, C> {
             .reload_queue
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        queue.owner_thread = None;
+        queue.build_in_progress = false;
         queue.serving_ticket = queue.serving_ticket.wrapping_add(1);
         self.reload_ready.notify_all();
         drop(queue);
@@ -617,6 +623,39 @@ mod tests {
         );
         assert_eq!(result, Ok(1));
         assert_eq!(outer_core.slot.version(), 1);
+    }
+
+    #[test]
+    fn cross_thread_reentrant_reload_fails_without_deadlocking() {
+        let core = Arc::new(CoreServer::<(), ()>::new(
+            text_stack("old"),
+            Some(Arc::new(())),
+            "127.0.0.1",
+            3000,
+        ));
+        let build_core = core.clone();
+        let result = core.reload::<ReloadError, _>(
+            &PatchField::Keep,
+            &PatchField::Keep,
+            move |_generation| {
+                let worker_core = build_core.clone();
+                let worker = std::thread::spawn(move || {
+                    worker_core.reload::<ReloadError, _>(
+                        &PatchField::Keep,
+                        &PatchField::Keep,
+                        |_generation| Ok((text_stack("nested"), Some(Arc::new(())))),
+                    )
+                });
+                assert_eq!(
+                    worker.join().unwrap(),
+                    Err(ReloadError::TransitionInProgress),
+                    "nested worker reload must fail fast rather than wait behind its caller",
+                );
+                Ok((text_stack("outer"), Some(Arc::new(()))))
+            },
+        );
+        assert_eq!(result, Ok(1));
+        assert_eq!(core.slot.version(), 1);
     }
 
     #[test]
