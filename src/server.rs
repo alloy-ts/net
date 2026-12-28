@@ -2640,7 +2640,6 @@ struct Wire {
     headers: Vec<(String, String)>,
     body: net::Body,
     head: bool,
-    head_content_length: Option<usize>,
     execution: Option<JsRef>,
 }
 
@@ -2699,7 +2698,6 @@ async fn dispatch_inner(
         headers: response.headers,
         body: response.body,
         head,
-        head_content_length: response.head_content_length,
         execution,
     })
 }
@@ -2843,7 +2841,6 @@ async fn call_legacy(
             headers,
             body: net::Body::from(body.to_vec()),
             head: prepared.method.eq_ignore_ascii_case("HEAD"),
-            head_content_length: None,
             execution: None,
         })),
         "stream" => {
@@ -2855,7 +2852,6 @@ async fn call_legacy(
                 headers,
                 body: stream,
                 head: prepared.method.eq_ignore_ascii_case("HEAD"),
-                head_content_length: None,
                 execution: None,
             }))
         }
@@ -2984,16 +2980,6 @@ fn finish_wire(env: &Env, wire: Wire) -> Result<Unknown<'static>> {
     }
     let mut headers = wire.headers;
     let body = if wire.head {
-        if !headers
-            .iter()
-            .any(|(key, _)| key.eq_ignore_ascii_case("content-length"))
-        {
-            let length = wire
-                .head_content_length
-                .or(wire.body.len())
-                .unwrap_or_default();
-            headers.push(("content-length".into(), length.to_string()));
-        }
         net::Body::empty()
     } else {
         wire.body
