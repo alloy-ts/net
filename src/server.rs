@@ -3287,10 +3287,11 @@ async fn axum_dispatch(
     };
     let status = StatusCode::from_u16(wire.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut response = HttpResponse::builder().status(status);
-    let mut declared_length = None;
     for (name, value) in &wire.headers {
         if name.eq_ignore_ascii_case("content-length") {
-            declared_length = value.parse::<usize>().ok();
+            if wire.head {
+                response = response.header(axum::http::header::CONTENT_LENGTH, value.as_str());
+            }
             continue;
         }
         if matches!(

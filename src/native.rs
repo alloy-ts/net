@@ -372,10 +372,11 @@ async fn dispatch<E: Send + Sync + 'static>(
     let response = guard_response(response, lease);
     let status = StatusCode::from_u16(response.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut builder = AxumResponse::builder().status(status);
-    let mut declared_length = None;
     for (name, value) in &response.headers {
         if name.eq_ignore_ascii_case("content-length") {
-            declared_length = value.parse::<usize>().ok();
+            if head {
+                builder = builder.header(axum::http::header::CONTENT_LENGTH, value.as_str());
+            }
             continue;
         }
         if name.eq_ignore_ascii_case("transfer-encoding") || name.eq_ignore_ascii_case("connection")
