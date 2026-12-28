@@ -536,7 +536,54 @@ mod tests {
                 Ok(crate::net::Response::new(200, Body::stream(Box::pin(body))))
             }
         });
+        stack.get("/explicit", text("get"));
+        stack.head("/explicit", |c: Context<()>, _n: Next<()>| async move {
+            Ok(c.text("head", 200).header("x-route", "head").header("content-length", "4"))
+        });
+        stack.options("/explicit", text("options"));
+        stack.get("/get-only", text("get"));
         let app = router(stack, ());
+
+        for path in ["/hello/%+5", "/hello/a%20b%GG", "/hello/%41%2"] {
+            let malformed = app.clone().oneshot(
+                AxumRequest::builder()
+                    .uri(path)
+                    .body(AxumBody::empty())
+                    .unwrap(),
+            ).await.unwrap();
+            assert_eq!(malformed.status(), StatusCode::BAD_REQUEST, "path: {path}");
+        }
+
+        let explicit_head = app.clone().oneshot(
+            AxumRequest::builder()
+                .method("HEAD")
+                .uri("/explicit")
+                .body(AxumBody::empty())
+                .unwrap(),
+        ).await.unwrap();
+        assert_eq!(explicit_head.status(), StatusCode::OK);
+        assert_eq!(explicit_head.headers().get("x-route").unwrap(), "head");
+        assert_eq!(explicit_head.headers().get(axum::http::header::CONTENT_LENGTH).unwrap(), "4");
+        assert!(axum::body::to_bytes(explicit_head.into_body(), usize::MAX).await.unwrap().is_empty());
+
+        let explicit_options = app.clone().oneshot(
+            AxumRequest::builder()
+                .method("OPTIONS")
+                .uri("/explicit")
+                .body(AxumBody::empty())
+                .unwrap(),
+        ).await.unwrap();
+        assert_eq!(explicit_options.status(), StatusCode::OK);
+
+        let implicit_options = app.clone().oneshot(
+            AxumRequest::builder()
+                .method("OPTIONS")
+                .uri("/get-only")
+                .body(AxumBody::empty())
+                .unwrap(),
+        ).await.unwrap();
+        assert_eq!(implicit_options.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(implicit_options.headers().get("allow").unwrap(), "GET, HEAD");
 
         let stream_head = app.clone().oneshot(
             AxumRequest::builder()
