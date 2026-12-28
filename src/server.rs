@@ -2661,7 +2661,8 @@ async fn dispatch_inner(
         .timeout_duration()
         .or(generation_config.timeout)
         .map(|timeout| tokio::time::Instant::now() + timeout);
-    if !generation_stack.has_match(&prepared.method, &prepared.path)
+    if crate::router::has_valid_percent_encoding(&prepared.path)
+        && !generation_stack.has_match(&prepared.method, &prepared.path)
         && let Some(wire) = call_legacy(&inner, &prepared, deadline).await?
     {
         return Ok(wire);
