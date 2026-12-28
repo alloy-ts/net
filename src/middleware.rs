@@ -162,9 +162,9 @@ fn append_vary(response: &mut Response, value: &str) {
 /// any origin (`*`), the usual methods, request headers reflected.
 #[derive(Clone, Debug)]
 pub struct CorsOptions {
-    /// Allowed origins. `None` allows any origin (`*`, or the request
-    /// origin reflected when credentials are enabled, since `*` is
-    /// invalid with credentials).
+    /// Allowed origins. `None` means wildcard without credentials;
+    /// with credentials it fails closed. Credentialed requests require
+    /// an explicit origin match (a wildcard is never reflected).
     pub origin: Option<Vec<String>>,
     pub allow_methods: Vec<String>,
     /// `None` reflects `Access-Control-Request-Headers`.
