@@ -5,12 +5,11 @@
 //! transactions serialized by one gate; request dispatch never takes
 //! that gate, only a brief read lock to clone the generation `Arc`.
 //!
-//! Lock order, never held across `.await`:
-//! reload_queue -> lifecycle -> current. Reload waits on the condition
-//! variable with the queue lock released, then reserves lifecycle
-//! metadata while compiling and publishing. Dispatch only takes a brief
-//! read lock to clone the current generation. The retired generation
-//! is dropped outside every lock.
+//! Lock order: reload_queue -> lifecycle -> current. The queue mutex is
+//! held only to assign/advance tickets and while waiting; it is released
+//! during compilation so lifecycle notifications are never blocked by a
+//! slow build. Dispatch only takes a brief read lock to clone the current
+//! generation. The retired generation is dropped outside every lock.
 //!
 //! Zero new dependencies: `std::sync` only, wasm32-clean.
 
