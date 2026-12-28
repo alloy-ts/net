@@ -605,6 +605,105 @@ mod tests {
         assert_eq!(snapshot.host, "127.0.0.2");
     }
 
+    #[test]
+    fn reload_waits_for_binding_and_stopping_to_finish() {
+        let core = Arc::new(CoreServer::<(), ()>::new(
+            text_stack("v0"),
+            Some(Arc::new(())),
+            "127.0.0.1",
+            3000,
+        ));
+
+        {
+            let mut state = core.lifecycle.lock().unwrap();
+            state.state = LifecycleState::Binding;
+        }
+        let build_started = Arc::new(AtomicBool::new(false));
+        let seen = build_started.clone();
+        let queued = core.clone();
+        let binding_reload = std::thread::spawn(move || {
+            queued.reload::<ReloadError, _>(
+                &PatchField::Keep,
+                &PatchField::Keep,
+                move |_generation| {
+                    seen.store(true, Ordering::SeqCst);
+                    Ok((text_stack("after-binding"), Some(Arc::new(()))))
+                },
+            )
+        });
+        while core.next_reload_ticket.load(Ordering::SeqCst) != 1 {
+            std::thread::yield_now();
+        }
+        assert!(!build_started.load(Ordering::SeqCst));
+        core.binding_succeeded(Some(3000));
+        assert_eq!(binding_reload.join().unwrap(), Ok(1));
+        assert!(build_started.load(Ordering::SeqCst));
+
+        core.begin_stopping();
+        let stopping_started = Arc::new(AtomicBool::new(false));
+        let seen = stopping_started.clone();
+        let queued = core.clone();
+        let stopping_reload = std::thread::spawn(move || {
+            queued.reload::<ReloadError, _>(
+                &PatchField::Keep,
+                &PatchField::Keep,
+                move |_generation| {
+                    seen.store(true, Ordering::SeqCst);
+                    Ok((text_stack("after-stopping"), Some(Arc::new(()))))
+                },
+            )
+        });
+        while core.next_reload_ticket.load(Ordering::SeqCst) != 2 {
+            std::thread::yield_now();
+        }
+        assert!(!stopping_started.load(Ordering::SeqCst));
+        core.finish_stopping();
+        assert_eq!(stopping_reload.join().unwrap(), Ok(2));
+        assert!(stopping_started.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn queued_reloads_commit_in_ticket_order_without_lost_updates() {
+        let core = Arc::new(CoreServer::<(), Vec<String>>::new(
+            text_stack("v0"),
+            Some(Arc::new(Vec::new())),
+            "127.0.0.1",
+            3000,
+        ));
+        {
+            let mut state = core.lifecycle.lock().unwrap();
+            state.state = LifecycleState::Binding;
+        }
+
+        let mut threads = Vec::new();
+        for index in 0..3 {
+            let queued = core.clone();
+            threads.push(std::thread::spawn(move || {
+                queued.reload::<ReloadError, _>(
+                    &PatchField::Keep,
+                    &PatchField::Keep,
+                    move |generation| {
+                        let mut config = generation.config.as_ref().unwrap().as_ref().clone();
+                        config.push(index.to_string());
+                        Ok((text_stack("queued"), Some(Arc::new(config))))
+                    },
+                )
+            }));
+            while core.next_reload_ticket.load(Ordering::SeqCst) != index + 1 {
+                std::thread::yield_now();
+            }
+        }
+
+        core.binding_succeeded(Some(3000));
+        let mut versions: Vec<u64> = threads.into_iter().map(|thread| thread.join().unwrap().unwrap()).collect();
+        versions.sort_unstable();
+        assert_eq!(versions, vec![1, 2, 3]);
+        assert_eq!(
+            core.slot.load().generation().config.as_ref().unwrap().as_ref(),
+            &vec!["0".to_owned(), "1".to_owned(), "2".to_owned()]
+        );
+    }
+
     #[tokio::test]
     async fn failed_reload_keeps_live_generation() {
         let slot = ActiveSlot::<(), ()>::new(text_stack("old"), Some(Arc::new(())));

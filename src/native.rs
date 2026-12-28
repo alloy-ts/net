@@ -22,7 +22,7 @@ use axum::response::Response as AxumResponse;
 use axum::routing::any;
 use futures_util::StreamExt;
 
-use crate::active_slot::{CoreServer, LifecycleState, ReloadError, guard_response};
+use crate::active_slot::{CoreServer, ReloadError, guard_response};
 use crate::body::{Body, BoxByteStream, StreamError};
 use crate::context::Context;
 use crate::middleware::Middleware;
