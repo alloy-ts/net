@@ -634,26 +634,37 @@ mod tests {
             3000,
         ));
         let build_core = core.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut nested_result = None;
         let result = core.reload::<ReloadError, _>(
             &PatchField::Keep,
             &PatchField::Keep,
             move |_generation| {
                 let worker_core = build_core.clone();
-                let worker = std::thread::spawn(move || {
-                    worker_core.reload::<ReloadError, _>(
+                std::thread::spawn(move || {
+                    let nested = worker_core.reload::<ReloadError, _>(
                         &PatchField::Keep,
                         &PatchField::Keep,
                         |_generation| Ok((text_stack("nested"), Some(Arc::new(())))),
-                    )
+                    );
+                    let _ = tx.send(nested);
                 });
-                assert_eq!(
-                    worker.join().unwrap(),
-                    Err(ReloadError::TransitionInProgress),
-                    "nested worker reload must fail fast rather than wait behind its caller",
-                );
+                // A bounded wait makes this a regression test rather than a
+                // test-suite hang if a future change reintroduces the deadlock.
+                nested_result = rx.recv_timeout(std::time::Duration::from_millis(250)).ok();
                 Ok((text_stack("outer"), Some(Arc::new(()))))
             },
         );
+        if nested_result.is_none() {
+            // If the nested call was incorrectly queued, the outer build has
+            // now released its ticket and the worker can finish; observe its
+            // wrong success result without leaving a blocked test thread.
+            nested_result = Some(
+                rx.recv_timeout(std::time::Duration::from_secs(2))
+                    .expect("nested worker should finish after the outer ticket advances"),
+            );
+        }
+        assert_eq!(nested_result, Some(Err(ReloadError::TransitionInProgress)));
         assert_eq!(result, Ok(1));
         assert_eq!(core.slot.version(), 1);
     }
